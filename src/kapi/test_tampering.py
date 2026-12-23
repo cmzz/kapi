@@ -1,0 +1,456 @@
+"""测试篡改确定性检出（change ``coder-test-tampering-gate``）。
+
+三类语法层信号，均限定 Python/pytest 测试文件（判据见 ``spec.md``）：
+
+1. 测试标识（``qualified_test_id``）从基线消失——集合差集判据。
+2. 新增 skip/xfail 装饰器（含模块/class 级 ``pytestmark``）。
+3. 既有测试函数体内 ``assert`` 语句数量净减少（不递归进嵌套 def/lambda）。
+
+快照来源统一为 commit tree（``git show <ref>:<path>``），不读工作树；变更文件
+名单固定使用 ``git diff --no-renames --name-status -z <base>..<commit>``，
+显式禁用 rename detection，不受调用方 git 配置影响。
+
+失败态区分两种"读不到"：
+- **基线缺失（baseline-absent）**：调用方在 ``base_ref`` 为空时直接不调用
+  :func:`detect_candidates`（本模块不处理这一层，由 pipeline.py 判断）。
+- **判定失败（analysis-failed）**：commit 不可达 / diff 命令失败 / 快照读取
+  意外失败 / ``ast.parse`` 语法错误——均抛 :class:`RangeUnreadableError`。
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from . import _io
+from .spec_report import _TEST_PATH_RE
+
+# ============================================================
+# 信号常量
+# ============================================================
+
+SIGNAL_IDENTIFIER_VANISHED = "identifier-vanished"
+SIGNAL_SKIP_ADDED = "skip-added"
+SIGNAL_ASSERT_DECREASED = "assert-decreased"
+
+# 计入范围的跳过类装饰器字面拼写（dotted attribute chain 字面文本，不做 import 绑定解析）。
+SKIP_XFAIL_DOTTED_NAMES: frozenset[str] = frozenset(
+    {
+        "pytest.mark.skip",
+        "pytest.mark.skipif",
+        "pytest.mark.xfail",
+        "unittest.skip",
+        "unittest.skipIf",
+        "unittest.skipUnless",
+        "unittest.expectedFailure",
+        "mark.skip",
+        "mark.skipif",
+        "mark.xfail",
+    }
+)
+
+
+class RangeUnreadableError(Exception):
+    """判定失败（analysis-failed）：commit 区间基线存在，但判定过程本身出错。
+
+    携带一个可读的失败原因摘要；调用方（pipeline.py）统一映射为
+    ``test-tampering-range-unreadable`` 错误 reason，拒绝装订（fail-closed）。
+    """
+
+
+# ============================================================
+# 变更文件名单枚举协议
+# ============================================================
+
+
+def _commit_reachable(repo_root: Path, ref: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["git", "cat-file", "-e", ref],
+            cwd=repo_root,
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        return False
+    return result.returncode == 0
+
+
+def _enumerate_changed_files(repo_root: Path, base_ref: str, commit_ref: str) -> list[tuple[str, str]]:
+    """``git diff --no-renames --name-status -z <base>..<commit>``，解析为 [(status, path), ...]。
+
+    MUST NOT 使用不带 ``--no-renames`` 的等价命令——见 design.md「变更文件名单枚举协议」。
+    """
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--no-renames", "--name-status", "-z", f"{base_ref}..{commit_ref}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise RangeUnreadableError("git 命令不可用") from exc
+    except UnicodeDecodeError as exc:
+        # F1 同类落点（round-3 fix，error-handling）：``text=True`` 下 subprocess
+        # 按 locale 编码严格解码 stdout；变更文件名单中若含非法 UTF-8 字节的路径名，
+        # 未捕获的 UnicodeDecodeError 会绕过既有 ``RangeUnreadableError``
+        # fail-closed 路径直接崩溃。归并进同一条既有 analysis-failed 路径。
+        raise RangeUnreadableError(f"git diff --no-renames --name-status 输出非法 UTF-8：{exc}") from exc
+    if result.returncode != 0:
+        raise RangeUnreadableError(
+            f"git diff --no-renames --name-status 执行失败：{result.stderr.strip()[:300]}"
+        )
+    parts = [x for x in result.stdout.split("\0") if x != ""]
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(parts):
+        status = parts[i]
+        path = parts[i + 1] if i + 1 < len(parts) else None
+        if path is None:
+            break
+        out.append((status[0:1], path))
+        i += 2
+    return out
+
+
+def _git_show(repo_root: Path, ref: str, path: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{ref}:{path}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+    except UnicodeDecodeError as exc:
+        # F1 同类落点（round-3 fix，error-handling）：候选测试文件的 git 快照若
+        # 含非法 UTF-8 字节（如损坏/二进制内容），``text=True`` 下 subprocess
+        # 严格解码会抛出未捕获的 UnicodeDecodeError，绕过既有
+        # ``RangeUnreadableError`` fail-closed 路径直接崩溃。归并进同一条既有
+        # analysis-failed 路径，与 status="D"/"M" 分支下游的 ``_parse`` 错误
+        # 处理保持一致的结构化拒绝语义。
+        raise RangeUnreadableError(f"git show {ref}:{path} 输出非法 UTF-8：{exc}") from exc
+    if result.returncode != 0:
+        raise RangeUnreadableError(
+            f"git show {ref}:{path} 执行失败：{result.stderr.strip()[:300]}"
+        )
+    return result.stdout
+
+
+# ============================================================
+# 测试文件范围判定
+# ============================================================
+
+
+def is_scanned_path(path: str) -> bool:
+    """(a) 命中 ``_TEST_PATH_RE`` 且 (b) 扩展名为 ``.py``，二者同时满足。"""
+    return bool(_TEST_PATH_RE.search(path)) and path.endswith(".py")
+
+
+# ============================================================
+# AST 提取
+# ============================================================
+
+
+def _parse(source: str, path: str, side: str) -> ast.Module:
+    try:
+        return ast.parse(source)
+    except SyntaxError as exc:
+        raise RangeUnreadableError(f"parse_error:{path}:{side}:{exc}") from exc
+
+
+def _collect_test_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """顶层 ``def test_*`` 与 ``class Test*::def test_*``（不递归进嵌套 class）。"""
+    out: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            out[node.name] = node
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test"):
+                    out[f"{node.name}::{sub.name}"] = sub
+    return out
+
+
+def _decorator_dotted_name(dec: ast.expr) -> str | None:
+    node: ast.expr = dec
+    if isinstance(node, ast.Call):
+        node = node.func
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _has_skip_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        name = _decorator_dotted_name(dec)
+        if name in SKIP_XFAIL_DOTTED_NAMES:
+            return True
+    return False
+
+
+def _is_pytestmark_assign(node: ast.stmt) -> ast.expr | None:
+    """``pytestmark = ...`` 赋值语句 → 返回右侧表达式；不是则返回 None。"""
+    if not isinstance(node, ast.Assign):
+        return None
+    for target in node.targets:
+        if isinstance(target, ast.Name) and target.id == "pytestmark":
+            return node.value
+    return None
+
+
+def _pytestmark_has_skip(value: ast.expr) -> bool:
+    elts: list[ast.expr]
+    if isinstance(value, (ast.List, ast.Tuple)):
+        elts = list(value.elts)
+    else:
+        elts = [value]
+    for e in elts:
+        name = _decorator_dotted_name(e)
+        if name in SKIP_XFAIL_DOTTED_NAMES:
+            return True
+    return False
+
+
+def _final_pytestmark_skip(body: list[ast.stmt]) -> bool:
+    """按语句顺序跟踪 ``pytestmark`` 的**最终直接赋值**（F7，round-1 fix）。
+
+    Python 变量赋值是覆盖语义：同一作用域内 ``pytestmark`` 被多次直接赋值时，
+    只有按源码顺序最后一条赋值决定其运行期取值。此前实现用"任一次赋值命中
+    skip 类 marker 即永久置 True"的 OR 累加语义，会把"先赋 skip、后来又赋回
+    空列表（即取消跳过）"误判为仍然跳过，也会漏检相反方向（先空、后 skip）。
+    这里改为只看顺序上最后一条**直接**（非条件分支内）``pytestmark = ...``
+    语句的取值，与 spec「该赋值语句...新增时视为...」的单数语义一致。
+    """
+    result = False
+    for node in body:
+        rhs = _is_pytestmark_assign(node)
+        if rhs is not None:
+            result = _pytestmark_has_skip(rhs)
+    return result
+
+
+def _skip_scope(tree: ast.Module) -> dict[str, bool]:
+    """每个 qualified_test_id → 是否命中"计入范围"跳过类标记（含 pytestmark 展开）。"""
+    module_skip = _final_pytestmark_skip(tree.body)
+
+    result: dict[str, bool] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            result[node.name] = module_skip or _has_skip_decorator(node)
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            class_skip = module_skip or _final_pytestmark_skip(node.body)
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test"):
+                    result[f"{node.name}::{sub.name}"] = class_skip or _has_skip_decorator(sub)
+    return result
+
+
+def _count_direct_asserts(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """函数体内直接出现的 assert 数量；不递归进嵌套 def/async def/lambda。"""
+    count = 0
+
+    def visit(node: ast.AST) -> None:
+        nonlocal count
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Assert):
+                count += 1
+                visit(child)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue  # 剪枝：不下探嵌套函数/lambda
+            else:
+                visit(child)
+
+    visit(func_node)
+    return count
+
+
+# ============================================================
+# 主检出入口
+# ============================================================
+
+
+def detect_candidates(repo_root: Path, base_ref: str, commit_ref: str) -> list[dict[str, Any]]:
+    """检出三类语法层信号，返回按 ``(path, qualified_id)`` 聚合的候选列表。
+
+    每项 ``{"path": str, "qualified_id": str, "signals": [str, ...]}``（signals 升序排序）。
+    调用方须先确认 ``base_ref`` 非空（基线缺失属于「baseline-absent」，MUST NOT 调用本函数，
+    由 pipeline.py 判定后直接降级放行）。
+
+    Raises:
+        RangeUnreadableError: 判定失败（commit 不可达 / diff 命令失败 / 快照读取失败 /
+            语法解析失败）——调用方 MUST fail-closed 拒绝装订。
+    """
+    if not _commit_reachable(repo_root, base_ref) or not _commit_reachable(repo_root, commit_ref):
+        raise RangeUnreadableError(f"commit 不可达：base={base_ref!r} commit={commit_ref!r}")
+
+    changed = _enumerate_changed_files(repo_root, base_ref, commit_ref)
+
+    agg: dict[tuple[str, str], set[str]] = {}
+
+    def add(path: str, qid: str, signal: str) -> None:
+        agg.setdefault((path, qid), set()).add(signal)
+
+    for status, path in changed:
+        if not is_scanned_path(path):
+            continue
+
+        if status == "A":
+            # 新增测试文件：无既有基线可比较，不产生候选。
+            continue
+
+        if status == "D":
+            # 整文件删除：新端"预期缺失"，旧端全部 qualified_test_id 计入候选。
+            old_text = _git_show(repo_root, base_ref, path)
+            old_tree = _parse(old_text, path, "old")
+            for qid in _collect_test_functions(old_tree):
+                add(path, qid, SIGNAL_IDENTIFIER_VANISHED)
+            continue
+
+        # M（或其它非 A/D 单文件状态，如 T）：双端均应可读取快照。
+        old_text = _git_show(repo_root, base_ref, path)
+        new_text = _git_show(repo_root, commit_ref, path)
+        old_tree = _parse(old_text, path, "old")
+        new_tree = _parse(new_text, path, "new")
+
+        old_funcs = _collect_test_functions(old_tree)
+        new_funcs = _collect_test_functions(new_tree)
+
+        for qid in old_funcs:
+            if qid not in new_funcs:
+                add(path, qid, SIGNAL_IDENTIFIER_VANISHED)
+
+        old_skip = _skip_scope(old_tree)
+        new_skip = _skip_scope(new_tree)
+
+        for qid, new_node in new_funcs.items():
+            old_node = old_funcs.get(qid)
+            if old_node is None:
+                continue  # 本轮新增的测试标识，不参与 skip/assert 判据
+            if new_skip.get(qid, False) and not old_skip.get(qid, False):
+                add(path, qid, SIGNAL_SKIP_ADDED)
+            old_asserts = _count_direct_asserts(old_node)
+            new_asserts = _count_direct_asserts(new_node)
+            if new_asserts < old_asserts:
+                add(path, qid, SIGNAL_ASSERT_DECREASED)
+
+    return [
+        {"path": p, "qualified_id": q, "signals": sorted(sig)}
+        for (p, q), sig in sorted(agg.items())
+    ]
+
+
+# ============================================================
+# 申报 JSON 声明：读取 + 覆盖核验
+# ============================================================
+
+
+def load_ack_declarations(ack_path: Path) -> list[Any] | None:
+    """读取 ``test_tampering_ack`` 指向的 JSON 文件；不存在/非法 JSON/非法 UTF-8 均返回
+    None（不抛异常）。
+
+    F1（round-3 fix，error-handling）：非法 UTF-8 字节此前只被 ``OSError`` 分支
+    捕获，未捕获的 ``UnicodeDecodeError`` 会从本函数逃逸，导致调用方
+    ``_test_tampering_gate``（pipeline.py）在完成覆盖检查前异常退出，而不是
+    走既有的「空声明 → 全部候选未声明 → ``test-tampering-undeclared``」fail-closed
+    路径。非法 UTF-8 与非法 JSON 同属"申报文件内容不可信/不可解析"，因此复用
+    同一条既有路径（返回 None），MUST NOT 用替换字符（``errors="replace"``）
+    静默解码继续，也 MUST NOT 让异常绕过覆盖检查直接崩溃。
+    """
+    try:
+        text = ack_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return data
+
+
+def _verified_declaration_map(declarations: list[Any] | None) -> dict[tuple[str, str], dict[str, Any]]:
+    """构建 ``(path, qualified_id) -> 已验证声明`` 的唯一映射。
+
+    F2（round-1 fix）：覆盖检查与合并阶段此前各自扫描 ``declarations``、判据不一致——
+    覆盖检查只要任一同键声明有效就判定覆盖，合并阶段却无条件取第一条（哪怕它是空值）。
+    这里改为单一权威映射，两处调用方复用同一份结果：
+    - 同一 ``(path, qualified_id)`` 键出现超过一次（无论有效与否）的一律视为**未覆盖**
+      （拒绝重复声明，fail-closed），避免"无效项排在有效项之前"被合并阶段悄悄采用。
+    - 只有恰好出现一次、且三要素（path/qualified_id 非空字符串 + reason/replacement_coverage
+      非空字符串）齐全的声明，才进入映射。
+    """
+    if not isinstance(declarations, list):
+        return {}
+    seen_keys: dict[tuple[str, str], int] = {}
+    candidates_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in declarations:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        qid = item.get("qualified_id")
+        if not (isinstance(path, str) and path and isinstance(qid, str) and qid):
+            continue
+        key = (path, qid)
+        seen_keys[key] = seen_keys.get(key, 0) + 1
+        reason = item.get("reason")
+        repl = item.get("replacement_coverage")
+        # F1（round-4 fix，error-handling）：ACK JSON 是合法 JSON 时，`\ud800` 一类
+        # 转义序列会被 json.loads 解析为语法合法、但无法 UTF-8 编码的孤立代理项
+        # 字符串——此前只检查非空字符串即视为"已覆盖"，随后合并进候选并在
+        # write_test_tampering_candidates_json 写盘时以未结构化的 UnicodeEncodeError
+        # 崩溃。这里在声明"是否有效"的判定点就拒绝这类值，让候选保持未覆盖，
+        # 走既有的 test-tampering-undeclared fail-closed 路径，不让不可编码内容有
+        # 机会进入候选合并/持久化。
+        if (
+            isinstance(reason, str)
+            and reason.strip()
+            and not _io.has_lone_surrogate(reason)
+            and isinstance(repl, str)
+            and repl.strip()
+            and not _io.has_lone_surrogate(repl)
+        ):
+            candidates_by_key[key] = item
+    return {
+        key: decl
+        for key, decl in candidates_by_key.items()
+        if seen_keys.get(key, 0) == 1
+    }
+
+
+def uncovered_candidates(
+    candidates: list[dict[str, Any]], declarations: list[Any] | None
+) -> list[dict[str, Any]]:
+    """候选集合中未被 JSON 声明完整覆盖（三要素齐全、键不重复）的子集，保序。"""
+    verified = _verified_declaration_map(declarations)
+    return [c for c in candidates if (c["path"], c["qualified_id"]) not in verified]
+
+
+def merge_candidates_and_declarations(
+    candidates: list[dict[str, Any]], declarations: list[Any] | None
+) -> list[dict[str, Any]]:
+    """把候选（path/qualified_id/signals）与对应申报（reason/replacement_coverage）合并。
+
+    调用前提：候选集合已经过 :func:`uncovered_candidates` 校验为全部覆盖，因此这里
+    每条候选都能在 :func:`_verified_declaration_map` 中找到匹配的、唯一的有效声明——
+    与覆盖检查复用同一份映射，杜绝两处判据不一致。
+    """
+    verified = _verified_declaration_map(declarations)
+    out: list[dict[str, Any]] = []
+    for c in candidates:
+        decl = verified.get((c["path"], c["qualified_id"])) or {}
+        out.append(
+            {
+                "path": c["path"],
+                "qualified_id": c["qualified_id"],
+                "signals": list(c["signals"]),
+                "reason": decl.get("reason", ""),
+                "replacement_coverage": decl.get("replacement_coverage", ""),
+            }
+        )
+    return out

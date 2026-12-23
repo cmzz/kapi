@@ -1,0 +1,20 @@
+{
+  "name": "kapi",
+  "version": "1.0.1",
+  "description": "Zero-trust agent harness for Claude Code: dual-loop spec & code verification, 6-stage durable goals, Orca multi-harness parallelism, and evidence-gated self-evolution.",
+  "author": {
+    "name": "Kapi Contributors"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/cmzz/kapi",
+  "repository": "https://github.com/cmzz/kapi",
+  "keywords": [
+    "harness",
+    "autonomous",
+    "orchestration",
+    "openspec",
+    "code-review",
+    "subagent",
+    "kapi"
+  ]
+}

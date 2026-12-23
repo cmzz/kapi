@@ -1,0 +1,56 @@
+---
+name: kapi-goal
+description: 用独立验收和持久预算创建、接管或检查同一个 OpenSpec 目标。
+category: Workflow
+---
+
+# 跨宿主目标
+
+`kapi daemon` 持有调度权。设置 HOST 为本宿主映射中的来源标识。每次目标操作都传入该来源。本入口负责把需求和授权交给它，展示实际进展。不要启动第二个调度循环、用聊天轮询或复制另一宿主的私有会话。直接从 Claude Code 命令进入时使用 `--host claude`。其他入口按自身的宿主映射填写来源。
+
+## 1. 先识别请求
+
+- 已有目标先执行 `kapi goal show --host "$HOST" --goal-id "$GOAL_ID"` 和 `kapi goal digest --host "$HOST" --goal-id "$GOAL_ID" --format markdown`。只读请求到此结束。使用原仓库、目标库和原授权。换宿主不会改动 worker。
+- 新目标检查 `kapi --version`、`kapi goal create --help` 和 `kapi router list`。在目标仓库读取已有项目配置，预填可推导的变更、验收命令、允许写入范围、金额和执行端。只询问确实缺失的决策。无法确认的必验项、无法执行的判据和未知上游均应列明，不得自动换工具或退回未绑定方式。
+- 复用原请求标识。没有原请求时生成一次新标识，记录到交接信息。不要把密钥、私有对话或隐藏样本放进目标。
+
+## 2. 预览及授权
+
+选择一个 OpenSpec 变更。先用预览检查起始提交、场景清单、排除项、独立验收、范围、执行与复审上游、总预算和单日上限。例如在已填好变量的 Bash 环境使用以下参数。
+
+```bash
+args=(--host "$HOST" --change "$CHANGE" --request-id "$REQUEST_ID"
+  --title "$TITLE" --objective "$OBJECTIVE" --write-scope "$SCOPE"
+  --verifier-cmd "$ORACLE" --protected-path "$CHECK_FILE"
+  --generator "$WORKER" --verifier "$REVIEWER" --budget-policy "$POLICY"
+  --total-budget-usd "$TOTAL" --daily-budget-usd "$DAILY")
+kapi goal create "${args[@]}" --preview
+```
+
+- 只读时省略写入范围，多个范围分别传入。需要时加 `--target-metric`、`--metric-direction`、`--planner`、`--holdout-dir`、`--verifier-review` 等可选项。使用独立项目验收命令和结构化回执。启用模型复审须有异源、无工具能力。计划建议不构成通过证明。
+- 只采用用户授权的预算。`hard` 为默认策略，付费且不能强制硬上限的工具需明确授权 `soft`。软策略会预留并在确认超支后停止，不能确保供应商账单事前封顶。无法计量时保留预留额。
+- 用户确认后，以相同参数和预览返回的摘要执行 `kapi goal create "${args[@]}" --expect-digest "$DIGEST"` 并记录目标标识。如摘要已变，重新展示差异。用户选择现有未绑定兼容目标时，保持其原有口径，不能追认逐项通过。
+
+### 2.1 继续同一产品目标的下一项变更
+
+- 用户要追加或调整承诺时，先从原目标运行 `kapi goal series --host "$HOST" --goal-id "$GOAL_ID"`，查看 `latest` 和累计费用。沿用原仓库与库。先核对已部署版本的 `goal create --help` 中有 `--continue-from`。首个成功接续会升级整个库到 40，先停旧进程、对账和备份。仅查看无需升级。
+- 用最新的已验或已暂停且结清的版本运行 `kapi goal create --host "$HOST" --change "$NEXT" --continue-from "$LATEST" --preview`。展示父提交、有效承诺、退出和改义、非目标、写入范围与剩余额度。判据不兼容时停下说明缺口。不得以 `--parent-goal` 或新建独立目标代替接续。
+- 用户同意后用相同参数把 `--preview` 换成 `--expect-digest "$DIGEST" --request-id "$REQUEST_ID"`。仅当 `preview.series.requires_acceptance` 为真且用户明确同意替换时追加 `--accept-replacements`。后续以返回的新目标 ID 登记和启动。
+- 预测和旧证据仅供参照。终验检查新版完整场景。汇报当前系列时只引用 `series` 顶层 `delivery_sha`，其为空时展示最新版缺口。旧版的通过记录不能用于新版结案。
+
+## 3. 登记和启动
+
+4.2 首次规划可读取本项目已通过独立验证的建议。仅在实际规划者可确认与目标登记的执行配置完全一致时，调用 `kapi learn plan --repo "$REPO" --goal-id "$GOAL_ID" --profile "$PLANNER"` 并沿用该目标库。只在返回 `offered` 时将正文作为本次规划的参考。未启用、旧版、不匹配或无法核实均沿用原流程。材料不得扩大授权、改变验收口径或传给裁判。不要将正文复制进子任务描述。
+
+用稳定的步骤键逐项执行 `kapi goal add-task --host "$HOST" --goal-id "$GOAL_ID" --task-key "$KEY" --subject "$SUBJECT" --description "$DESC"`。按需追加可重复的 `--scenario`、`--depends-on`、`--write-scope` 或显式 `--optional`。中断后以原键重放，不能随机换键。当前版本可能已经满足要求，允许空计划验现状。
+
+```bash
+kapi goal show --host "$HOST" --goal-id "$GOAL_ID"
+kapi goal start --host "$HOST" --goal-id "$GOAL_ID" --plan-digest "$PLAN_DIGEST" --start-key "$START_KEY"
+```
+
+核对初始计划完整性后使用 show 返回的计划摘要和原启动键。优先交给已有 daemon，否则由授权的运行环境托管 `kapi daemon run --goal-id "$GOAL_ID"`。仅试跑一次时使用 `--once`。外部进程中断后重新启动会从持久记录恢复。
+
+## 4. 交接和停止条件
+
+`kapi goal digest --host "$HOST" --goal-id "$GOAL_ID" --format json` 提供可复查记录。回报当前提交、已验收版本、必验缺口、实付与预留、下次唤醒或待决事项。审批前先核对当前待批项，明确授权后才调用 `kapi goal approve`、`kapi goal pause`、`kapi goal resume` 或 `kapi goal set-worker` 对应操作。暂停、恢复或审批均附上 `--host "$HOST" --revision "$REVISION"`，审批还需同一待批项的 `--approval-id` 和明确决定。若版本变化，先重读。更换执行端先执行 `kapi goal set-worker --host "$HOST" --goal-id "$GOAL_ID" --revision "$REVISION" --worker "$WORKER" --preview`，核对上游和费用后将预览参数替换为 `--expect-digest "$DIGEST"`。已有权限不足时停止并说明。日限等待、正常复审补证和对账由 daemon 接续。ZCode 仅按显式交接处理。禁止将未运行的复审、模拟试验或人工交接标为自动完成。终验通过交回证据，不自动发布、合并或归档。

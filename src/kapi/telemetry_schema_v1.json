@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kapi.local/telemetry/events-v1.json",
+  "title": "kapi telemetry events.ndjson record (v1)",
+  "description": "每行一条紧凑 JSON：写到 ~/task_log/_telemetry/events.ndjson。原始事件已在 run.events.jsonl，这里只存优化决策需要的派生指标 + 反查指针。",
+  "type": "object",
+  "required": ["schema_version", "ts", "kind", "proj_key"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "telemetry schema 版本号"
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time",
+      "description": "事件发生时间（ISO 8601，本地时区偏移）"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "phase.exit",
+        "review.round",
+        "spec_review.round",
+        "archive.done",
+        "agent.spawn",
+        "agent.timeout",
+        "merge_enqueued",
+        "merge_done",
+        "merge_evicted",
+        "merge_evict_limit",
+        "auto_decide.decision",
+        "run.finalize"
+      ],
+      "description": "事件类型；phase.exit 用于 implement/fix/archive 等通用 phase 结束，review.round 是 pipeline.run_review_round 的高层信号，spec_review.round 是 spec_pipeline.spec_review_run 每轮结束（成功/门失败/引擎失败均 emit 一次，见 change kapi-spec-writer）；merge_* 是并行 merge queue 事件"
+    },
+    "proj_key": {
+      "type": "string",
+      "description": "工程 mangle key（与 task_log 子目录同名）；worktree 模式下为 per-worktree 存储键"
+    },
+    "canonical_proj_key": {
+      "type": "string",
+      "description": "主 checkout 的 proj_key；worktree 模式下等于 run.json 的 canonical_proj_key，非 worktree 模式下等于 proj_key；用于跨 run 逻辑工程聚合"
+    },
+    "run_ts": {
+      "type": ["string", "null"],
+      "description": "本次 run 的时间戳（YYYY-MM-DD-HHMM）"
+    },
+    "change_seq": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "change_id": {
+      "type": ["string", "null"]
+    },
+    "phase": {
+      "type": ["string", "null"],
+      "description": "phase 名：implement / review-rN / fix-rN / archive"
+    },
+    "status": {
+      "type": ["string", "null"],
+      "enum": ["done", "failed", null]
+    },
+    "duration_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "tokens": {
+      "type": ["object", "null"],
+      "description": "token 估算（非精确）；prompt/output 文件不存在时为 null",
+      "additionalProperties": true,
+      "properties": {
+        "prompt_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "output_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "est_input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "est_output_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "method": {"type": "string", "description": "估算方法，如 bytes_div_4"}
+      }
+    },
+    "verdict": {
+      "type": ["string", "null"],
+      "enum": [
+        "pass", "should-fix", "must-fix",
+        "approve", "passed-with-advisory", "changes-requested",
+        null
+      ],
+      "description": "pass/should-fix/must-fix 为 code review（review.round）判定；approve/passed-with-advisory/changes-requested 为 spec review（spec_review.round）判定，见 SPEC_REVIEW_SCHEMA"
+    },
+    "blocking_count": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "blocking_categories": {
+      "type": ["array", "null"],
+      "items": {"type": "string"}
+    },
+    "spec_attribution_counts": {
+      "type": ["object", "null"],
+      "description": "review.round 携带的 spec 归因分布：spec-silent/spec-ambiguous/spec-contradicted/impl-deviation/unknown 各自计数；由 kapi telemetry agg 聚合为 spec_attributable_blocking_rate",
+      "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "round": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "retry_count": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "outcome_reason": {
+      "type": ["string", "null"],
+      "description": "failed 时的 reason；如 implementer / commit-not-found / openspec-validate-failed"
+    },
+    "engine": {
+      "type": ["string", "null"],
+      "description": "review 引擎；codex / claude"
+    },
+    "archive_commit": {
+      "type": ["string", "null"]
+    },
+    "dag_layer": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "并行 DAG 分层编号（0 = 第一层）"
+    },
+    "merge_evictions": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "该 change 的 merge queue 驱逐次数"
+    },
+    "eviction_count": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "当前事件时的驱逐次数"
+    },
+    "serialization_reason": {
+      "type": ["object", "null"],
+      "description": "各 change 的串行化原因映射",
+      "additionalProperties": true
+    },
+    "parallelizable_fraction": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "可并行 change 占总数的比例"
+    },
+    "total_rounds": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "gate_failed": {
+      "type": ["string", "null"],
+      "enum": ["openspec_validate", "gate_cmd", null],
+      "description": "spec_review.round 专有：门失败时标识失败的门（openspec_validate / gate_cmd）；未失败或非 spec review 事件为 null"
+    },
+    "gate_skipped": {
+      "type": ["boolean", "null"],
+      "description": "spec_review.round 专有：[spec_review].gate_cmd 未配置时为 true（该门跳过，非失败）"
+    },
+    "gate_rule_hits": {
+      "type": ["object", "null"],
+      "description": "spec_review.round 专有：gate_cmd stdout JSON 的 rule_hits 透传，kapi 不持有其规则语义",
+      "additionalProperties": true
+    },
+    "pointer": {
+      "type": ["object", "null"],
+      "description": "给 meta-agent 反查的指针（绝对路径）",
+      "additionalProperties": true,
+      "properties": {
+        "state_json": {"type": ["string", "null"]},
+        "run_events": {"type": ["string", "null"]},
+        "per_change_events": {"type": ["string", "null"]},
+        "summary_md": {"type": ["string", "null"]},
+        "review_json": {"type": ["string", "null"]},
+        "spec_review_json": {"type": ["string", "null"]},
+        "focus_md": {"type": ["string", "null"]},
+        "prompt_md": {"type": ["string", "null"]}
+      }
+    }
+  }
+}

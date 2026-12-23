@@ -1,0 +1,20 @@
+{
+  "name": "kapi",
+  "interface": {
+    "displayName": "Kapi"
+  },
+  "plugins": [
+    {
+      "name": "kapi",
+      "source": {
+        "source": "local",
+        "path": "./plugins/kapi"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Engineering"
+    }
+  ]
+}

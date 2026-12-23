@@ -1,0 +1,26 @@
+{
+  "name": "kapi",
+  "version": "1.0.1",
+  "description": "Zero-trust agent harness for Codex: dual-loop spec & code verification, 6-stage durable goals, Orca multi-harness parallelism, and evidence-gated self-evolution.",
+  "author": {
+    "name": "Kapi Contributors"
+  },
+  "homepage": "https://github.com/cmzz/kapi",
+  "repository": "https://github.com/cmzz/kapi",
+  "license": "MIT",
+  "interface": {
+    "displayName": "Kapi",
+    "shortDescription": "Zero-trust agent harness & independent verification in Codex",
+    "longDescription": "Dual-loop spec and code verification, 6-stage durable goals, isolated worktrees, Orca multi-harness parallelism, and evidence-gated self-evolution natively in Codex. Codex-generated code and specs are reviewed independently.",
+    "developerName": "Kapi Contributors",
+    "category": "Developer Tools",
+    "defaultPrompt": "Use Kapi to create or inspect a goal, run, specify, or analyze this project.",
+    "capabilities": [
+      "skills",
+      "hooks",
+      "coding",
+      "code-review"
+    ]
+  },
+  "skills": "./skills/"
+}

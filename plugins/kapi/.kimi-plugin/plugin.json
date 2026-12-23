@@ -1,0 +1,31 @@
+{
+  "name": "kapi",
+  "version": "1.0.1",
+  "description": "Zero-trust agent harness for Kimi Code: dual-loop spec & code verification, 6-stage durable goals, Orca multi-harness parallelism, and evidence-gated self-evolution.",
+  "author": {
+    "name": "Kapi Contributors"
+  },
+  "homepage": "https://github.com/cmzz/kapi",
+  "repository": "https://github.com/cmzz/kapi",
+  "license": "MIT",
+  "interface": {
+    "displayName": "Kapi",
+    "shortDescription": "Zero-trust agent harness & independent verification in Kimi Code",
+    "longDescription": "Dual-loop spec and code verification, 6-stage durable goals, isolated worktrees, Orca multi-harness parallelism, and evidence-gated self-evolution natively in Kimi Code. Kimi-generated code and specs are reviewed independently.",
+    "developerName": "Kapi Contributors"
+  },
+  "skills": "./skills/",
+  "hooks": [
+    {
+      "event": "SessionStart",
+      "command": "bash \"$KIMI_PLUGIN_ROOT/hooks/index-session.sh\" --runtime-host kimi",
+      "timeout": 10
+    },
+    {
+      "event": "SubagentStop",
+      "matcher": "coder",
+      "command": "bash \"$KIMI_PLUGIN_ROOT/hooks/verify-subagent-result.sh\"",
+      "timeout": 15
+    }
+  ]
+}

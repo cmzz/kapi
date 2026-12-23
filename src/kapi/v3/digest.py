@@ -1,0 +1,473 @@
+"""Kapi executive digest and read-only loopback dashboard."""
+from __future__ import annotations
+
+import html
+import json
+import time
+from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from kapi import __version__
+from . import oracle, policy, series
+from .store import NotFoundError, KapiStore
+
+
+_LEASED = {"reserved", "running", "verifying"}
+
+
+def _safe_attempt_projection(att: dict[str, Any], now: float) -> dict[str, Any]:
+    """Preserve the recorded status. Only reconciliation can close an expired lease."""
+    lease = {}
+    if att["status"] in _LEASED:
+        expiry = att["lease_expires_at"]
+        lease = {
+            "lease_expires_at": expiry,
+            "health": "lease_expired" if expiry <= now else "lease_current",
+        }
+        if att["status"] != "verifying":
+            lease["dispatch_deadline"] = att.get("dispatch_deadline")
+    return {
+        **lease,
+        "attempt_id": att["attempt_id"],
+        "task_id": att["task_id"],
+        "provider": att["provider"],
+        "identity": att.get("generator_vendor"),
+        "profile_hash": att.get("profile_hash"),
+        "settlement": att.get("usage_source"),
+        "external_kind": att.get("external_kind"),
+        "review": {key: value for key, value in (att.get("evidence_review") or {}).items()
+                   if key in ("status", "verifier_profile", "verifier_model", "verdict", "candidate_commit")},
+        "model": att["model"],
+        "status": att["status"],
+        "candidate_commit": att.get("candidate_commit"),
+        "reserved_usd": att.get("reserved_usd"),
+        "actual_usd": att.get("actual_usd"),
+        "rejection_reason": att.get("rejection_reason"),
+        "created_at": att.get("created_at"),
+        "updated_at": att.get("updated_at"),
+    }
+
+
+def build_digest_data(store: KapiStore, goal_id: str) -> dict[str, Any]:
+    # Do not let a concurrent add-task give a short list the digest of a longer plan.
+    with store._ro() as conn:
+        conn.execute("BEGIN")
+        return _snapshot(_Snapshot(conn), goal_id)
+
+
+def series_report(store: KapiStore, goal_id: str) -> dict[str, Any]:
+    with store._ro() as conn:
+        conn.execute("BEGIN")
+        return series.report(_Snapshot(conn), goal_id)
+
+
+class _Snapshot(KapiStore):
+    def __init__(self, conn):
+        self.conn = conn
+
+    def _ro(self):
+        return nullcontext(self.conn)
+
+
+def _summary(goal, tasks, attempts, checkpoints, approvals, now):
+    current = checkpoints[-1]["commit_sha"] if checkpoints else goal["base_sha"]
+    contract = goal["contract"]
+    required = set(contract["scenario_ids"]) if contract else set()
+    proof = {}
+    final = False
+    review = None
+    reviewed = {}
+    for att in attempts:
+        receipt = att.get("oracle_receipt")
+        task = tasks.get(att["task_id"])
+        if (not contract or not task or task["status"] != "verified" or att["status"] != "verified"
+                or att.get("candidate_commit") != current or att.get("rejection_reason") is not None
+                or not isinstance(receipt, dict) or receipt.get("passed") is not True):
+            continue
+        scope = "final" if task["kind"] == "final" else "stage"
+        if scope == "final" and not oracle.final_bound(goal, task, att, current):
+            continue
+        ids = task["scenario_ids"]
+        try:
+            oracle.validate_receipt(contract, receipt, scope=scope, candidate_commit=current, scenario_ids=ids)
+        except (KeyError, TypeError, ValueError):
+            continue
+        for check in receipt["checks"]:
+            if check["passed"] and check["id"] not in proof:
+                proof[check["id"]] = {"attempt_id": att["attempt_id"], **check}
+        if scope == "final":
+            final = True
+        if att.get("evidence_review") and not review:
+            reviewed = _safe_attempt_projection(att, now)["review"]
+            review = reviewed.get("status")
+    verified = goal["phase"] == "verified" and (final if contract else bool(current))
+    # Use all attempts, not just the newest 20 shown in the activity feed.
+    expiries = [a["lease_expires_at"] for a in attempts if a["status"] in _LEASED]
+    expired = sum(expiry <= now for expiry in expiries)
+    waiting = goal["wait_kind"]
+    if approvals:
+        action = "approval_required"
+    elif goal["phase"] in ("paused", "aborted", "needs_human"):
+        action = goal["blocked_code"] or goal["phase"]
+    elif verified:
+        action = "release_requires_authorization"
+    elif goal["phase"] == "verified":
+        action = "inspect_receipt"
+    elif waiting:
+        action = waiting
+    elif contract and not goal["start_key"]:
+        action = "confirm_plan"
+    elif expired:
+        action = "reconcile"
+    elif goal["generator_profile"] == "zcode":
+        action = "handoff"
+    else:
+        action = "daemon"
+    return {
+        "scope": contract["change"] if contract else "unbound",
+        "current_sha": current, "delivery_sha": current if verified else None,
+        "required": len(required) if contract else None, "passed": len(proof) if contract else None,
+        "missing": sorted(required - proof.keys()), "proof": proof,
+        "baseline": (goal["baseline"] or {}).get("metric_value"), "target": goal["target_metric"],
+        "next_action": action, "wake_at": goal["wake_at"], "reason": goal["blocked_message"],
+        "expired_leases": expired, "lease_expires_at": min(expiries, default=None),
+        "verification": ("accepted" if verified else "incomplete") if contract else "legacy_unbound",
+        "model_review": "disabled" if goal["verifier_review_mode"] == "off" else (review or "not_reviewed"),
+        "review_result": reviewed, "release": "not_authorized",
+        "elapsed_sec": max(0, int((goal["updated_at"] if goal["phase"] in ("verified", "aborted")
+                                    else now) - goal["created_at"])),
+    }
+
+
+def _snapshot(store, goal_id):
+    goal = store.get_goal(goal_id)
+    budget = store.get_budget_snapshot(goal_id).to_dict()
+    tasks = store.list_tasks(goal_id)
+    checkpoints = store.list_checkpoints(goal_id)
+    approvals = store.list_approvals(goal_id, status="pending")
+    falsified = store.list_evidence(goal_id, kind="falsified_route", limit=10)
+    records = store.list_attempts(goal_id)
+    now = time.time()
+    summary = _summary(goal, {t["task_id"]: t for t in tasks}, records, checkpoints, approvals, now)
+    attempts = [_safe_attempt_projection(a, now) for a in records[:20]]
+    events = [{"kind": ev["kind"], "at": ev["created_at"], "host": ev["payload"].get("host"),
+               **({"change": ev["payload"]} if ev["kind"] == "goal.worker_changed" else {})}
+              for ev in store.list_events(goal_id) if ev["kind"].startswith(("host.", "goal.", "approval."))]
+    if goal["contract"]:
+        goal["contract"].pop("sources", None)
+    goal.pop("holdout_hashes", None)
+    goal.pop("holdout_dir", None)
+    goal.pop("start_key", None)
+
+    task_counts: dict[str, int] = {}
+    for t in tasks:
+        task_counts[t["status"]] = task_counts.get(t["status"], 0) + 1
+
+    return {
+        "summary": summary, "history": events, "goal": goal,
+        "plan_digest": store.plan_digest(goal_id) if goal["contract"] else None,
+        "required_tasks": policy.required(store.conn, goal_id) if goal["contract"] else None,
+        "budget": budget,
+        "task_counts": task_counts,
+        "tasks": tasks,
+        "checkpoints": checkpoints,
+        "pending_approvals": approvals,
+        "recent_falsified_routes": falsified,
+        "recent_attempts": attempts,
+    }
+
+
+def _lease_notice(summary: dict[str, Any]) -> str:
+    expiry = summary["lease_expires_at"]
+    if expiry is None:
+        return ""
+    state = f"{summary['expired_leases']} expired" if summary["expired_leases"] else "current"
+    return f"Lease · {state} · earliest expiry {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(expiry))}"
+
+
+def render_digest_markdown(store: KapiStore, goal_id: str) -> str:
+    d = build_digest_data(store, goal_id)
+    g = d["goal"]
+    b = d["budget"]
+    s = d["summary"]
+    history = (g["contract"] or {}).get("series")
+    lines = [
+        f"# Kapi {__version__} Executive Digest — {g['title']}",
+        "",
+        f"- **Goal ID**: `{g['goal_id']}` (rev `{g['revision']}`) | **Phase**: `{g['phase']}`",
+        f"- **Scope** {s['scope']} · current {s['current_sha']} · delivery {s['delivery_sha']}",
+        f"- **Acceptance** {s['verification']} · {s['passed']}/{s['required']} · gaps {', '.join(s['missing']) or '—'}",
+        f"- **Baseline** {s['baseline']} · target {s['target']} · model review {s['model_review']}",
+        f"- **Spend** ${b['total_committed_usd']:.6f} committed + ${b['total_reserved_usd']:.6f} reserved",
+        f"- **Next** {s['next_action']} · wake {s['wake_at']} · {s['reason'] or ''}",
+        f"- **Worker** {g['generator_profile']} · created by {g['created_by'] or 'legacy'}",
+        f"- **Best Verified Metric**: `{g['best_metric']}` (direction=`{g['metric_direction']}`, target=`{g['target_metric']}`)",
+        f"- **Rounds**: `{g['rounds_completed']}/{g['max_rounds']}` | **No-Progress Streak**: `{g['no_progress_streak']}/{g['max_no_progress_rounds']}`",
+        f"- **Budget (Total)**: `${b['total_used_usd']:.4f} / ${b['total_budget_usd']:.2f}` | **Today ({b['utc_day']})**: `${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}`",
+        "",
+        "## Task Summary",
+    ]
+    if notice := _lease_notice(s):
+        lines.insert(4, "- " + notice)
+    if history:
+        lines.insert(3, "- **Changes** " + " → ".join(history["changes"]))
+    for st, cnt in sorted(d["task_counts"].items()):
+        lines.append(f"- `{st}`: {cnt}")
+
+    if d["pending_approvals"]:
+        lines.append("")
+        lines.append("## Action Required (Pending Human Sign-Off)")
+        for a in d["pending_approvals"]:
+            lines.append(f"- **`{a['approval_id']}`** [{a['kind']}]: {a['title']}")
+
+    if d["checkpoints"]:
+        lines.append("")
+        lines.append("## Verified Checkpoints (Hill-Climbing Trajectory)")
+        for cp in d["checkpoints"][-10:]:
+            lines.append(
+                f"- `{cp['checkpoint_id']}` commit=`{cp['commit_sha'][:10]}` metric=`{cp['metric_value']}`"
+            )
+
+    if d["recent_falsified_routes"]:
+        lines.append("")
+        lines.append("## Recent Falsified Routes")
+        for ev in d["recent_falsified_routes"][:5]:
+            lines.append(f"- `{ev.get('commit_sha') or '-'}` — {ev['summary']}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _render_svg_chart(checkpoints: list[dict[str, Any]]) -> str:
+    pts = [
+        (i, float(cp["metric_value"]))
+        for i, cp in enumerate(checkpoints)
+        if cp.get("metric_value") is not None
+    ]
+    if not pts:
+        return "<p class='meta'>No verified metric checkpoints yet.</p>"
+    w, h, pad = 560, 160, 24
+    ys = [p[1] for p in pts]
+    ymin, ymax = min(ys), max(ys)
+    span = (ymax - ymin) if ymax > ymin else 1.0
+    coords = []
+    for idx, val in pts:
+        x = pad + (idx / max(1, len(pts) - 1)) * (w - 2 * pad)
+        y = h - pad - ((val - ymin) / span) * (h - 2 * pad)
+        coords.append((round(x, 1), round(y, 1), val))
+    poly = " ".join(f"{x},{y}" for x, y, _ in coords)
+    dots = "".join(
+        f"<circle cx='{x}' cy='{y}' r='4' fill='#0071e3'><title>{val}</title></circle>"
+        for x, y, val in coords
+    )
+    return (
+        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto'>"
+        f"<polyline fill='none' stroke='#0071e3' stroke-width='2.5' points='{poly}'/>"
+        f"{dots}</svg>"
+    )
+
+
+def _render_compounding_card_html(store: KapiStore, repo_root: str) -> str:
+    """Render read-only project compounding & learning summary without mutating DB."""
+    from . import experience, learning, outcomes
+
+    repo_out = outcomes.project_repo_outcomes(store, repo_root)["summary"]
+    learn_stat = learning.status(store, repo_root)
+    exps = experience.list_experiences(store, repo_root)
+    active_exps = sum(1 for e in exps if e.get("state") in ("active", "canary"))
+    shadow_exps = sum(1 for e in exps if e.get("state") == "shadow")
+    active_skills = sum(1 for c in learn_stat.get("candidates", []) if c.get("state") == "active")
+    c_eff = (
+        f"${repo_out['effective_cost_per_accepted_usd']:.4f}"
+        if repo_out["effective_cost_per_accepted_usd"] is not None
+        else "unsettled / pending"
+    )
+    med_t = (
+        f"{repo_out['median_time_to_verified_sec']:.1f}s"
+        if repo_out["median_time_to_verified_sec"] is not None
+        else "—"
+    )
+    fp_pct = f"{repo_out['first_pass_rate'] * 100:.1f}%"
+    return (
+        "<div class='card'><h3>Project Compounding &amp; Learning Ledger</h3>"
+        "<div class='metrics-row'>"
+        f"<div><span class='meta'>Accepted Goals</span><div class='stat'>{repo_out['accepted_count']}/{repo_out['goal_count']}</div></div>"
+        f"<div><span class='meta'>First-Pass Rate</span><div class='stat'>{html.escape(fp_pct)}</div></div>"
+        f"<div><span class='meta'>Effective Cost / Accepted</span><div class='stat'>{html.escape(c_eff)}</div></div>"
+        f"<div><span class='meta'>Median Time to Verified</span><div class='stat'>{html.escape(med_t)}</div></div>"
+        "</div>"
+        f"<p class='meta'>Active/Canary Experiences: <b>{active_exps}</b> · Shadow: <b>{shadow_exps}</b> · "
+        f"Active Skills: <b>{active_skills}</b> · Learning Overhead: <b>${repo_out['total_learning_overhead_usd']:.4f}</b> · "
+        f"Challenge Regressions: <b>{repo_out['challenge_regressions']}</b></p>"
+        "</div>"
+    )
+
+
+def render_dashboard_html(store: KapiStore, goal_id: str | None = None) -> str:
+    with store._ro() as conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        snap = _Snapshot(conn)
+        goals = snap.list_goals()
+        selected = None
+        if goal_id:
+            selected = _snapshot(snap, goal_id)
+        elif goals:
+            selected = _snapshot(snap, goals[0]["goal_id"])
+        compounding_html = (
+            _render_compounding_card_html(snap, str(selected["goal"]["repo_root"]))
+            if selected is not None
+            else ""
+        )
+
+    if selected is None:
+        body = "<div class='card'><p>No Kapi goals yet. Run <code>kapi goal create ...</code> to start.</p></div>"
+    else:
+        g = selected["goal"]
+        b = selected["budget"]
+        s = selected["summary"]
+        trace = html.escape(json.dumps({"elapsed_sec": s["elapsed_sec"], "history": selected["history"],
+            "attempts": selected["recent_attempts"], "evidence": s["proof"]}, ensure_ascii=False, indent=2))
+        chart = _render_svg_chart(selected["checkpoints"])
+        notice = _lease_notice(s)
+        lease_html = f"<p class='warn-text'>{html.escape(notice)}</p>" if notice else ""
+        tasks_rows = "".join(
+            f"<tr><td><code>{html.escape(str(t['task_id']))}</code></td>"
+            f"<td>{html.escape(str(t['subject']))}</td>"
+            f"<td><span class='badge'>{html.escape(str(t['status']))}</span></td>"
+            f"<td>{int(t['retry_count'])}/{int(t['max_retries'])}</td></tr>"
+            for t in selected["tasks"]
+        )
+        approvals_html = "".join(
+            f"<div class='card warn'><b>{html.escape(str(a['title']))}</b> "
+            f"(<code>{html.escape(str(a['approval_id']))}</code>)</div>"
+            for a in selected["pending_approvals"]
+        ) or "<p class='meta'>No pending human approvals.</p>"
+        verif_str = (
+            f"{s['verification']} · {s['passed']}/{s['required']} · Missing {', '.join(s['missing']) or '—'}"
+            if s["required"] is not None
+            else f"{s['verification']} · Unbound contract"
+        )
+        baseline_str = "—" if s["baseline"] is None else str(s["baseline"])
+        next_parts = [f"Next {s['next_action']}"]
+        if s["wake_at"] is not None:
+            next_parts.append(f"wake {s['wake_at']}")
+        if s["reason"]:
+            next_parts.append(str(s["reason"]))
+        next_line = " · ".join(next_parts)
+        body = f"""
+        <div class='grid'>
+          <div class='card'>
+            <h3>{html.escape(str(g['title']))} <span class='badge'>{html.escape(str(g['phase']))}</span></h3>
+            <p class='meta'>Goal <code>{html.escape(str(g['goal_id']))}</code> · rev {int(g['revision'])} ·
+            Worker <code>{html.escape(str(g['generator_profile']))}</code></p>
+            <p>Current <code>{html.escape(str(s['current_sha'] or '—'))}</code><br>
+            Delivery <code>{html.escape(str(s['delivery_sha'] or '—'))}</code></p>
+            <p>{html.escape(verif_str)}</p>
+            <p>Baseline {html.escape(baseline_str)} · target {html.escape(str(s['target']))} · model review {html.escape(str(s['model_review']))}</p>
+          </div>
+          <div class='card'>
+            <h3>Budget Ledger</h3>
+            <p>Committed ${b['total_committed_usd']:.6f} · Reserved ${b['total_reserved_usd']:.6f}</p>
+            {lease_html}
+            <p>{html.escape(next_line)}</p>
+            <p class='big'>${b['total_used_usd']:.4f} <span class='meta'>/ ${b['total_budget_usd']:.2f} total</span></p>
+            <p class='meta'>Today ({html.escape(str(b['utc_day']))}): ${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}</p>
+          </div>
+        </div>
+        {compounding_html}
+        <details class="card"><summary>Evidence, worker and host history</summary><pre>{trace}</pre></details>
+        <div class='card'><h3>Hill-Climbing Trajectory (Best: {html.escape(str(g['best_metric']))})</h3>{chart}</div>
+        <div class='card'><h3>Pending Human Sign-Off</h3>{approvals_html}</div>
+        <div class='card'><h3>Task Ready-Queue &amp; DAG</h3>
+          <div class='table-scroll'><table><thead><tr><th>ID</th><th>Subject</th><th>Status</th><th>Retries</th></tr></thead>
+          <tbody>{tasks_rows}</tbody></table></div>
+        </div>
+        """
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kapi {__version__} Mission Control</title>
+<style>
+:root{{
+  color-scheme:light dark;
+  --bg:#f5f5f7;--surface:#ffffff;--text:#1d1d1f;--muted:#6e6e73;
+  --accent:#0071e3;--badge-bg:#e8f0fe;--border:#e5e5ea;--warn:#ff9f0a;
+  --shadow:0 1px 4px rgba(0,0,0,.06);
+}}
+@media (prefers-color-scheme: dark){{
+  :root{{
+    --bg:#000000;--surface:#1c1c1e;--text:#f5f5f7;--muted:#98989d;
+    --accent:#0a84ff;--badge-bg:rgba(10,132,255,.18);--border:#2c2c2e;--warn:#ffd60a;
+    --shadow:0 2px 8px rgba(0,0,0,.45);
+  }}
+}}
+*{{box-sizing:border-box}}
+body{{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;background:var(--bg);color:var(--text);margin:0;padding:24px;line-height:1.45}}
+pre,code{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}}
+.wrap{{max-width:980px;margin:0 auto}}
+.grid{{display:grid;grid-template-columns:2fr 1fr;gap:16px}}
+.metrics-row{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:10px 0}}
+.stat{{font-size:18px;font-weight:600;margin-top:2px}}
+.card{{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}}
+.warn{{border-left:4px solid var(--warn)}}
+.warn-text{{color:var(--warn);font-weight:500}}
+.badge{{background:var(--badge-bg);color:var(--accent);padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500}}
+.meta{{color:var(--muted);font-size:13px}}
+.big{{font-size:24px;font-weight:600;margin:6px 0}}
+.table-scroll{{overflow-x:auto}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+th,td{{text-align:left;padding:8px;border-bottom:1px solid var(--border)}}
+@media (max-width: 820px){{
+  body{{padding:14px}}
+  .grid{{grid-template-columns:1fr}}
+  .metrics-row{{grid-template-columns:repeat(2,minmax(0,1fr))}}
+}}
+</style></head><body><div class="wrap">
+<h1>Kapi {__version__} · Mission Control</h1>{body}
+</div></body></html>"""
+
+
+def make_dashboard_server(
+    store: KapiStore, host: str = "127.0.0.1", port: int = 8765
+) -> ThreadingHTTPServer:
+    """Create a loopback-only HTTP Mission Control server (caller calls ``serve_forever``)."""
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"Mission Control dashboard only binds loopback hosts, got {host!r}")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/goals":
+                public = [{k: g[k] for k in ("goal_id", "phase", "title", "revision")} for g in store.list_goals()]
+                data = json.dumps({"goals": public}, ensure_ascii=False).encode("utf-8")
+                self._send(200, data, "application/json; charset=utf-8")
+                return
+            if parsed.path.startswith("/api/goals/"):
+                gid = parsed.path.split("/")[3]
+                try:
+                    data = json.dumps(build_digest_data(store, gid), ensure_ascii=False).encode("utf-8")
+                    self._send(200, data, "application/json; charset=utf-8")
+                except NotFoundError:
+                    self._send(404, b'{"error":"not_found"}', "application/json")
+                return
+            try:
+                gid = parse_qs(parsed.query).get("goal_id", [None])[0]
+                page = render_dashboard_html(store, gid).encode("utf-8")
+            except NotFoundError:
+                self._send(404, b'{"error":"not_found"}', "application/json")
+                return
+            self._send(200, page, "text/html; charset=utf-8")
+
+    return ThreadingHTTPServer((host, port), Handler)

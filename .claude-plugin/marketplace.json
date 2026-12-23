@@ -1,0 +1,21 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "kapi",
+  "description": "kapi 的 Claude Code marketplace —— 分发自主 harness plugin（kapi-run / kapi-coder / kapi-analyze），由 kapi CLI 提供确定性执行底座。",
+  "owner": {
+    "name": "alpha"
+  },
+  "plugins": [
+    {
+      "name": "kapi",
+      "description": "本地自主 harness：长时运行、自主决策、逐个 change 跑 implement→review→fix→archive，主 session 只调度、coder subagent 只执行，全轨迹落 ~/task_log 供后续分析迭代。需配套 kapi CLI（uv tool install --force --from . kapi）。",
+      "author": {
+        "name": "alpha"
+      },
+      "category": "workflow",
+      "source": "./plugins/kapi",
+      "homepage": "https://github.com/cmzz/kapi",
+      "keywords": ["harness", "autonomous", "orchestration", "openspec", "code-review", "kapi"]
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Install OpenSpec CLI & provision PATH shims for mocked agent CLIs
+        run: |
+          npm install -g @fission-ai/openspec
+          mkdir -p "$RUNNER_TEMP/ci-bin" "$HOME/.local/bin"
+          for bin in claude codex orca; do
+            printf '#!/usr/bin/env bash\nexit 0\n' > "$RUNNER_TEMP/ci-bin/$bin"
+            chmod +x "$RUNNER_TEMP/ci-bin/$bin"
+          done
+          printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$HOME/.local/bin/portable-timeout"
+          chmod +x "$HOME/.local/bin/portable-timeout"
+          echo "$RUNNER_TEMP/ci-bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run test suite
+        run: >-
+          uv run pytest -q
+          --ignore=tests/test_v5_evaluation_and_luna_holdout.py
+          --ignore=tests/test_v5_experience.py
+          -k "not test_os_sandbox_blocks_writes_and_network_and_fails_closed_when_unavailable"
+
+      - name: Run zero-credential quickstart demo
+        run: uv run python examples/quickstart/run_demo.py
+
+      - name: Verify documentation references
+        run: |
+          uv tool install --from . kapi
+          export PATH="$HOME/.local/bin:$PATH"
+          bash scripts/check-doc-refs.sh
