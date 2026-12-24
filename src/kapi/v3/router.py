@@ -317,7 +317,7 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
     "agy": ModelProfile(
         name="agy", vendor="google", adapter="cli", tier="premium",
         model="gemini-4-neon-high", cli_bin="agy",
-        cli_args=("--mode", "accept-edits", "--sandbox", "--output-format", "json", "--print"),
+        cli_args=("--mode", "auto", "--sandbox", "--output-format", "json", "--print"),
         input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
     ),
     "qoder": ModelProfile(
@@ -6690,8 +6690,13 @@ def _dispatch_cli(
         if scratch_dir is not None:
             pos = cmd.index("-") if "-" in cmd else len(cmd)
             cmd[pos:pos] = ["--add-dir", str(scratch_dir.resolve())]
-    elif protocol == "claude" and scratch_dir is not None and "--add-dir" not in cmd:
-        opt_end_ad = cmd.index("--") if "--" in cmd else len(cmd)
+    elif protocol in ("claude", "agy") and scratch_dir is not None and "--add-dir" not in cmd:
+        if "--" in cmd:
+            opt_end_ad = cmd.index("--")
+        elif protocol == "agy" and "--print" in cmd:
+            opt_end_ad = cmd.index("--print")
+        else:
+            opt_end_ad = len(cmd)
         cmd[opt_end_ad:opt_end_ad] = ["--add-dir", str(scratch_dir.resolve())]
     if protocol == "opencode" and not _cli_requests_json_output(profile.cli_args):
         cmd[2:2] = ["--format", "json"]
