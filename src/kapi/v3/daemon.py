@@ -1417,6 +1417,8 @@ def reconcile_goal(
     now = now_ts if now_ts is not None else time.time()
     goal = store.get_goal(goal_id)
     repo_root = Path(goal["repo_root"])
+    if (goal.get("contract") or {}).get("allow_kapi_source_edits"):
+        contracts.assert_external_kapi_install(repo_root)
     if profiles is None:
         profiles = _router.load_goal_profiles(repo_root)
     actions: list[dict[str, Any]] = []
@@ -1737,7 +1739,7 @@ def reconcile_goal(
                 )
                 terminal_transitioned = True
                 if (
-                    exp_action.get("reconciled") in ("orca_not_dispatched", "orca_stopped")
+                    exp_action.get("reconciled") in ("orca_not_dispatched", "orca_stopped", "external_not_dispatched")
                     and att.get("worktree_path")
                     and not store.is_worktree_locked(aid)
                 ):
@@ -3663,7 +3665,10 @@ def run_tick(
     orca_client: Any = None,
 ) -> dict[str, Any]:
     """Execute one deterministic outer-loop tick for a goal."""
-    if store.get_goal(goal_id).get("execution_runtime") == "orca":
+    _g_init = store.get_goal(goal_id)
+    if (_g_init.get("contract") or {}).get("allow_kapi_source_edits"):
+        contracts.assert_external_kapi_install(_g_init["repo_root"])
+    if _g_init.get("execution_runtime") == "orca":
         from . import external_backend as _ext_backend
 
         return _ext_backend.tick_orca_goal(
@@ -5060,11 +5065,39 @@ def run_daemon(
     use_worktree: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_failure: Callable[[dict[str, Any]], None] | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    notify_config: Any | None = None,
     exit_on_block: bool = False,
 ) -> list[dict[str, Any]]:
     """Schedule independent goals and report failures even in a never-ending run."""
     results: list[dict[str, Any]] = []
     max_results_buffer = 200
+    hb_monitor = None
+    if notify_config is not None:
+        from . import notifications as _notifications
+
+        hb_monitor = _notifications.HeartbeatMonitor(notify_config)
+
+    def _pump_notifications_and_heartbeat() -> None:
+        if notify_config is None:
+            return
+        try:
+            from . import notifications as _notifications
+
+            if notify_config.has_channels():
+                _notifications.drain_outbox(store, notify_config)
+            if hb_monitor is not None:
+                hb_monitor.maybe_ping()
+        except Exception:
+            # Outbound notifications & heartbeat are strictly non-blocking and must never crash scheduling.
+            pass
+
+    def _emit_progress(event: dict[str, Any]) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(event)
+            except Exception:
+                pass
 
     def record(result: dict[str, Any]) -> None:
         # Older tick implementations report some configuration failures as
@@ -5074,6 +5107,7 @@ def run_daemon(
         results.append(result)
         if len(results) > max_results_buffer:
             del results[:-max_results_buffer]
+        _emit_progress(result)
         if result.get("ok") is False and on_failure is not None:
             on_failure(result)
 
@@ -5088,10 +5122,12 @@ def run_daemon(
             # Exception messages can contain private paths or provider data.
             record({"ok": False, "goal_id": gid, "action": "reconcile_exception",
                     "error": type(exc).__name__})
+    _pump_notifications_and_heartbeat()
 
     tick = 0
     while max_ticks is None or tick < max_ticks:
         tick += 1
+        _pump_notifications_and_heartbeat()
         target_ids = (
             [goal_id]
             if goal_id
@@ -5131,6 +5167,7 @@ def run_daemon(
             elif act in ("verification_deferred", "branch_reconcile_retry", "git_lookup_retry"):
                 has_pending_retry = True
 
+        _pump_notifications_and_heartbeat()
         if max_ticks is None:
             learning.optional(learning.drain,store)
         if goal_id and (max_ticks is None or exit_on_block):

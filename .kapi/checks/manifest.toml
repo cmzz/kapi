@@ -1,0 +1,34 @@
+version = 1
+
+[[checks]]
+id = "no-unapproved-shell-true-in-src"
+layer = "L3"
+engine = "invariant-test"
+status = "active"
+files = ["tests/invariants/test_kapi_ratchet_invariants.py"]
+command = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_no_unapproved_shell_true_in_src"]
+budget_ms = 5000
+proof_mode = "fixture_red"
+origin_change = "project-check-ratchet"
+
+[[checks]]
+id = "no-unapproved-git-add-all-in-src"
+layer = "L3"
+engine = "invariant-test"
+status = "active"
+files = ["tests/invariants/test_kapi_ratchet_invariants.py"]
+command = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_no_unapproved_git_add_all_in_src"]
+budget_ms = 5000
+proof_mode = "fixture_red"
+origin_change = "project-check-ratchet"
+
+[[checks]]
+id = "ratchet-telemetry-contract-registered"
+layer = "L3"
+engine = "invariant-test"
+status = "active"
+files = ["tests/invariants/test_kapi_ratchet_invariants.py"]
+command = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_ratchet_telemetry_contract_registered"]
+budget_ms = 5000
+proof_mode = "fixture_red"
+origin_change = "project-check-ratchet"

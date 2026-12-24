@@ -113,8 +113,9 @@ def _inside(path: str, parent: str) -> bool:
 
 def _reserved(contract: dict, path: str) -> bool:
     # Check case-insensitively as well on macOS and other folding filesystems.
+    allow_self = bool(contract.get("allow_kapi_source_edits"))
     protected = [
-        "src/kapi",
+        *([] if allow_self else ["src/kapi"]),
         *_legacy.spec_snapshot_dirs(),
         *contract["protected_paths"],
         *contract["sources"],
@@ -670,6 +671,14 @@ def verify_and_remove_exposed_snapshot(contract: dict, worktree: Path) -> None:
         raise SnapshotCleanupError("contract_snapshot_cleanup_failed:root_not_empty") from exc
 
 
+def assert_external_kapi_install(repo_root: str | Path) -> None:
+    """Zero-Trust self-iteration guard: live Kapi package must be installed strictly outside repo_root."""
+    repo = Path(repo_root).resolve()
+    running_kapi_file = Path(__file__).resolve()
+    if running_kapi_file.is_relative_to(repo):
+        raise ValueError("contract_self_edit_requires_external_kapi_install")
+
+
 def compile_contract(
     repo_root: str | Path,
     change: str,
@@ -687,6 +696,7 @@ def compile_contract(
     coverage_mode: str = "strict_v2",
     policy: dict | None = None,
     predecessor: dict | None = None,
+    allow_kapi_source_edits: bool = False,
 ) -> dict[str, Any]:
     """Preview or confirm a snapshot, resolving the base ref only once per call."""
     from . import oracle
@@ -709,6 +719,8 @@ def compile_contract(
     if scan_secrets(oracle_cmd) or scan_secrets(json.dumps(policy)):
         raise ValueError("contract_sensitive_configuration")
     repo = Path(repo_root).resolve()
+    if allow_kapi_source_edits:
+        assert_external_kapi_install(repo)
     sha = resolve_base(repo, base_branch)
     parent = None
     if predecessor is not None:
@@ -818,6 +830,8 @@ def compile_contract(
             "policy_version": 2,
             "policy": policy or {},
         }
+        if allow_kapi_source_edits:
+            contract["allow_kapi_source_edits"] = True
         if predecessor is not None:
             if contract["oracle_digest"] != parent["oracle_digest"] or (
                 str(holdout or "") != (predecessor.get("holdout_dir") or "")

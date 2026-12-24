@@ -314,3 +314,108 @@ def test_merge_does_not_mutate_inputs():
 def test_merge_non_list_findings_raises():
     with pytest.raises(ValueError):
         _review.merge_review_passes({"findings": "nope"}, {"findings": []})
+
+
+# ============================================================
+# Project Check Ratchet: check_proposal / skip_check_reason 契约
+# ============================================================
+
+
+def test_parse_review_check_proposal_valid_and_fixer_render():
+    from kapi import fixer as _fixer
+
+    data = {
+        "verdict": "changes-requested",
+        "findings": [
+            {
+                "id": "F1",
+                "severity": "high",
+                "category": "security",
+                "title": "ban shell=True",
+                "file": "src/a.py",
+                "line_range": "10",
+                "detail": "shell injection",
+                "recommendation": "use argv",
+                "in_scope": True,
+                "spec_attribution": "impl-deviation",
+                "check_proposal": {
+                    "layer": "L2",
+                    "engine": "ast-grep",
+                    "rule_intent": "ban shell=True in subprocess calls",
+                    "red_repro": "scan base commit",
+                    "valid_control": "subprocess.run(['echo'], shell=False)",
+                },
+                "skip_check_reason": None,
+            }
+        ],
+    }
+    out = _review.parse_review(data, strict_check_proposal=True)
+    assert out["check_proposals_count"] == 1
+    assert out["check_proposals"][0]["layer"] == "L2"
+    rendered = _fixer.render_findings(out["blocking_findings"])
+    assert "Check-Proposal: [L2][ast-grep]" in rendered
+    assert "Red-Repro: scan base commit" in rendered
+
+
+def test_parse_review_strict_rejects_both_empty_or_both_present():
+    base = {
+        "id": "F1",
+        "severity": "critical",
+        "category": "validation",
+        "title": "x",
+        "file": "a.py",
+        "line_range": "1",
+        "detail": "d",
+        "recommendation": "r",
+        "in_scope": True,
+    }
+    with pytest.raises(ValueError, match="missing_check_proposal_or_skip_reason"):
+        _review.parse_review({"verdict": "changes-requested", "findings": [base]}, strict_check_proposal=True)
+
+    both_null = {**base, "check_proposal": None, "skip_check_reason": None}
+    with pytest.raises(ValueError, match="missing_check_proposal_or_skip_reason"):
+        _review.parse_review({"verdict": "changes-requested", "findings": [both_null]})
+
+    both_set = {
+        **base,
+        "check_proposal": {
+            "layer": "L4",
+            "engine": "regression-test",
+            "rule_intent": "intent",
+            "red_repro": "repro",
+            "valid_control": "ctrl",
+        },
+        "skip_check_reason": "one-off-typo",
+    }
+    with pytest.raises(ValueError, match="missing_check_proposal_or_skip_reason"):
+        _review.parse_review({"verdict": "changes-requested", "findings": [both_set]})
+
+
+def test_merge_review_passes_preserves_check_proposal():
+    p1 = {"findings": []}
+    p2 = {
+        "findings": [
+            {
+                "id": "A1",
+                "severity": "high",
+                "category": "security",
+                "title": "t",
+                "file": "x.py",
+                "line_range": "5",
+                "detail": "d",
+                "recommendation": "r",
+                "in_scope": True,
+                "check_proposal": {
+                    "layer": "L3",
+                    "engine": "invariant-test",
+                    "rule_intent": "enforce invariant",
+                    "red_repro": "repro",
+                    "valid_control": "ctrl",
+                },
+                "skip_check_reason": None,
+            }
+        ]
+    }
+    merged, stats = _review.merge_review_passes(p1, p2)
+    assert stats["adversarial_blocking_count"] == 1
+    assert merged["findings"][0]["check_proposal"]["layer"] == "L3"

@@ -183,3 +183,51 @@ def test_ensure_schema_reused_for_spec_review_schema(tmp_path):
 
     created_again = _schema.ensure_schema(target, _schema.SPEC_REVIEW_SCHEMA)
     assert created_again is False
+
+
+# ============================================================
+# Project Check Ratchet: check_proposal & skip_check_reason
+# ============================================================
+
+
+def test_review_schema_check_proposal_strict_codex_compatible():
+    strict = _schema.to_codex_strict_schema(_schema.REVIEW_SCHEMA)
+    finding = strict["properties"]["findings"]["items"]
+    assert "check_proposal" in finding["required"]
+    assert "skip_check_reason" in finding["required"]
+    assert finding["additionalProperties"] is False
+    cp_variants = finding["properties"]["check_proposal"]["anyOf"]
+    obj_schema = next(v for v in cp_variants if v.get("type") == "object")
+    assert obj_schema["additionalProperties"] is False
+    assert set(obj_schema["required"]) == {
+        "layer", "engine", "rule_intent", "red_repro", "valid_control",
+    }
+    assert None in finding["properties"]["skip_check_reason"]["enum"]
+
+
+def test_review_schema_accepts_check_proposal_and_skip_reason():
+    base_finding = {
+        "id": "F1",
+        "severity": "high",
+        "category": "security",
+        "title": "no shell=True",
+        "file": "src/a.py",
+        "line_range": "10",
+        "detail": "shell injection",
+        "recommendation": "use argv",
+        "in_scope": True,
+        "spec_attribution": "impl-deviation",
+        "check_proposal": {
+            "layer": "L2",
+            "engine": "ast-grep",
+            "rule_intent": "ban subprocess shell=True",
+            "red_repro": "scan src/a.py before fix",
+            "valid_control": "subprocess.run(['ls'], shell=False)",
+        },
+        "skip_check_reason": None,
+    }
+    jsonschema.validate({"verdict": "changes-requested", "findings": [base_finding]}, _schema.REVIEW_SCHEMA)
+    jsonschema.validate(
+        {"verdict": "changes-requested", "findings": [base_finding]},
+        _schema.to_codex_strict_schema(_schema.REVIEW_SCHEMA),
+    )

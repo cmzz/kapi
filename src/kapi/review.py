@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import _io
+from . import _io, schema as _schema
 
 
 BLOCKING_SEVERITIES = {"critical", "high"}
@@ -25,14 +25,54 @@ SPEC_ATTRIBUTION_VALUES = (
     "impl-deviation",
 )
 
+SKIP_CHECK_REASONS = frozenset(_schema.SKIP_CHECK_REASONS)
 
-def parse_review(review_json: dict) -> dict:
+
+def _validate_check_proposal_fields(finding: dict, *, strict: bool) -> dict | None:
+    """校验 in_scope blocking finding 的 check_proposal / skip_check_reason 互斥契约。
+
+    - 当 ``strict=True`` 或 finding 已显式携带 ``check_proposal`` / ``skip_check_reason``
+      键时，强制要求二者有且仅有一个非空；
+    - 历史 review.json（不含这两个键且 ``strict=False``）保持向后兼容，返回 None。
+    """
+    has_keys = ("check_proposal" in finding) or ("skip_check_reason" in finding)
+    if not strict and not has_keys:
+        return None
+
+    proposal = finding.get("check_proposal")
+    skip_reason = finding.get("skip_check_reason")
+
+    if skip_reason is not None and skip_reason not in SKIP_CHECK_REASONS:
+        raise ValueError(f"invalid_skip_check_reason:{skip_reason}")
+
+    has_proposal = proposal is not None
+    has_skip = skip_reason is not None
+    if has_proposal == has_skip:
+        raise ValueError("missing_check_proposal_or_skip_reason")
+
+    if has_proposal:
+        if not isinstance(proposal, dict):
+            raise ValueError("invalid_check_proposal_type")
+        for key in ("layer", "engine", "rule_intent", "red_repro", "valid_control"):
+            val = proposal.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"invalid_check_proposal_field:{key}")
+        if proposal["layer"] not in _schema.CHECK_PROPOSAL_LAYERS:
+            raise ValueError(f"invalid_check_proposal_layer:{proposal['layer']}")
+        if proposal["engine"] not in _schema.CHECK_PROPOSAL_ENGINES:
+            raise ValueError(f"invalid_check_proposal_engine:{proposal['engine']}")
+        return proposal
+    return None
+
+
+def parse_review(review_json: dict, *, strict_check_proposal: bool = False) -> dict:
     """从 review JSON 派生指标。纯函数。"""
     findings = review_json.get("findings") or []
     if not isinstance(findings, list):
         raise ValueError("review.findings 必须是数组")
 
     blocking_list: list[dict] = []
+    check_proposals: list[dict] = []
     advisory_count = 0
     categories: list[str] = []
     seen_cats: set[str] = set()
@@ -49,6 +89,15 @@ def parse_review(review_json: dict) -> dict:
             seen_cats.add(cat)
             categories.append(cat)
         if sev in BLOCKING_SEVERITIES and in_scope:
+            proposal = _validate_check_proposal_fields(f, strict=strict_check_proposal)
+            if proposal is not None:
+                check_proposals.append(
+                    {
+                        "finding_id": f.get("id", "?"),
+                        "category": cat or "-",
+                        **proposal,
+                    }
+                )
             blocking_list.append(f)
             attribution = f.get("spec_attribution")
             if attribution in SPEC_ATTRIBUTION_VALUES:
@@ -66,6 +115,8 @@ def parse_review(review_json: dict) -> dict:
         "categories": categories,
         "blocking_findings": blocking_list,
         "spec_attribution_counts": spec_attribution_counts,
+        "check_proposals_count": len(check_proposals),
+        "check_proposals": check_proposals,
     }
 
 

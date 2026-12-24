@@ -1,0 +1,553 @@
+"""Host-Native Subagent / Swarm Driver for Kapi v1.3.0.
+
+Inverts control cleanly for interactive AI coding hosts (Antigravity `invoke_subagent`/`swarm`,
+Codex native subagents, Claude Code `Agent`/Teams, Orca) so the host's native UI renders
+first-class subagent cards, live token usage, and parallel worker progress — while Kapi
+retains 100% Zero-Trust authority over:
+- Task DAG & disjoint write-scope parallelism (`select_parallel_ready_tasks`)
+- Budget reservation, `lease_token`, and `goal_revision` fencing
+- Isolated Git worktree creation, `.git` integrity verification, and `.kapi-spec/` snapshot exposure
+- Ephemeral `$KAPI_SCRATCH_DIR` provisioning & Fail-Closed destruction BEFORE Oracle
+- Candidate commit sealing, `write_scopes` / `protected_paths` enforcement (`external._seal_external`)
+- Independent Oracle verification, `Kapi-Test-Refactor:` semantic adjudication, cross-vendor
+  read-only review, and serial Merge Queue CAS promotion (`merge_queue_v3`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from . import contracts
+from . import daemon as _daemon
+from . import external as _external
+from . import host as _host
+from . import merge_queue_v3 as _mq
+from . import oracle as _oracle
+from . import router as _router
+from .store import BudgetExceededError, ConflictError, KapiStore, NotFoundError
+
+
+def _scratch_sidecar_path(db_path: str | Path, attempt_id: str) -> Path:
+    """Kapi-owned sidecar under the DB directory (strictly outside worker worktrees)."""
+    safe_aid = "".join(c for c in str(attempt_id) if c.isalnum() or c in ("-", "_")) or "attempt"
+    return Path(db_path).resolve().parent / ".host-scratch" / f"{safe_aid}.json"
+
+
+def _write_scratch_sidecar(db_path: str | Path, attempt_id: str, scratch_dir: Path) -> None:
+    sc_path = _scratch_sidecar_path(db_path, attempt_id)
+    sc_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"scratch_dir": str(scratch_dir.resolve()), "created_at": time.time()}
+    sc_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _destroy_tracked_scratch(
+    db_path: str | Path,
+    attempt_id: str,
+    *,
+    require_tracked: bool = True,
+) -> bool:
+    """Destroy the Kapi-provisioned scratch_dir recorded in Kapi's DB-dir sidecar (Fail-Closed).
+
+    When `require_tracked=True` (submit path), a missing or unreadable sidecar returns False
+    so an attempt can never silently bypass scratch cleanup before Oracle verification.
+    """
+    sc_file = _scratch_sidecar_path(db_path, attempt_id)
+    if not sc_file.is_file():
+        return not require_tracked
+    try:
+        data = json.loads(sc_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    raw_dir = data.get("scratch_dir")
+    ok = True
+    if isinstance(raw_dir, str) and raw_dir.strip():
+        cand = Path(raw_dir)
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if cand.is_symlink():
+            ok = _daemon._destroy_scratch_dir(cand)
+        else:
+            try:
+                cand_res = cand.resolve()
+            except OSError:
+                return False
+            if cand_res.is_relative_to(tmp_root) and cand_res.name.startswith("kapi-host-scratch-"):
+                ok = _daemon._destroy_scratch_dir(cand_res)
+            elif cand.exists():
+                return False
+    else:
+        return not require_tracked
+    if ok:
+        try:
+            sc_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return ok
+
+
+def _active_inflight_code_tasks(store: KapiStore, goal_id: str) -> list[dict[str, Any]]:
+    tasks_by_id = {t["task_id"]: t for t in store.list_tasks(goal_id)}
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for att in store.list_attempts(goal_id):
+        if att.get("status") in ("reserved", "running", "committed", "verifying"):
+            tid = att.get("task_id")
+            if tid and tid not in seen and tid in tasks_by_id:
+                t = tasks_by_id[tid]
+                if t.get("kind") == "code":
+                    seen.add(tid)
+                    out.append(t)
+    return out
+
+
+def list_ready_tasks(
+    store: KapiStore,
+    goal_id: str,
+    *,
+    max_count: int | None = None,
+) -> dict[str, Any]:
+    """Return DAG-ready tasks respecting max_concurrency and disjoint write_scopes."""
+    goal = store.get_goal(goal_id)
+    if goal.get("contract"):
+        contracts.validate_contract(goal["contract"])
+        if goal["contract"].get("allow_kapi_source_edits"):
+            contracts.assert_external_kapi_install(goal["repo_root"])
+
+    ready = store.list_ready_tasks(goal_id)
+    inflight_code = _active_inflight_code_tasks(store, goal_id)
+    cap = int(max_count) if max_count is not None else max(1, int(goal.get("max_concurrency") or 1))
+    selectable = _mq.select_parallel_ready_tasks(ready, inflight_code, max_concurrency=cap)
+    return {
+        "ok": True,
+        "goal_id": goal_id,
+        "phase": goal["phase"],
+        "revision": goal["revision"],
+        "max_concurrency": int(goal.get("max_concurrency") or 1),
+        "inflight_count": len(inflight_code),
+        "ready_count": len(ready),
+        "selectable_tasks": [
+            {
+                "task_id": t["task_id"],
+                "task_key": t.get("task_key"),
+                "subject": t["subject"],
+                "kind": t.get("kind", "code"),
+                "write_scopes": t.get("write_scopes") or goal.get("contract", {}).get("write_scopes") or ["."],
+                "generator_profile": t.get("generator_profile") or goal["generator_profile"],
+            }
+            for t in selectable
+        ],
+    }
+
+
+def _resolve_worker_and_verifier(
+    goal: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    worker_profile: str | None = None,
+    profiles: dict[str, _router.ModelProfile] | None = None,
+) -> tuple[_router.ModelProfile, _router.ModelProfile]:
+    repo_root = Path(goal["repo_root"])
+    eff_profiles = profiles if profiles is not None else _router.load_goal_profiles(repo_root)
+    bpol = str(goal.get("budget_policy") or "hard")
+    if bpol != "soft":
+        raise ValueError(
+            "host_native subagent checkout cannot enforce hard provider limits; "
+            "explicitly authorize --budget-policy soft on the goal"
+        )
+    gen_name = (worker_profile or task.get("generator_profile") or goal["generator_profile"]).strip()
+    gen_p = _router.resolve_profile(gen_name, eff_profiles)
+    ver_p = _router.resolve_profile(goal["verifier_profile"], eff_profiles)
+    _router.assert_cross_vendor(gen_p.name, ver_p.name, eff_profiles)
+    issue = _router.profile_issue(gen_p, "worker")
+    if issue:
+        raise ValueError(f"worker profile {gen_p.name!r} invalid: {issue}")
+    if not _router.profile_allowed_for_budget_policy(gen_p, bpol):
+        raise ValueError(
+            f"worker profile {gen_p.name!r} is incompatible with budget_policy={bpol!r}"
+        )
+    # Prevent silent worker substitution when a goal/task profile_hash is sealed
+    prof_fp = _router.profile_fingerprint(gen_p)
+    task_sealed_hash = task.get("generator_profile_hash")
+    goal_sealed_hash = goal.get("profile_hash")
+    if task_sealed_hash and prof_fp != task_sealed_hash:
+        raise ValueError(
+            f"worker profile {gen_p.name!r} does not match task sealed generator_profile_hash"
+        )
+    if not task_sealed_hash and goal_sealed_hash and prof_fp != goal_sealed_hash:
+        raise ValueError(
+            f"worker profile {gen_p.name!r} does not match goal sealed profile_hash; "
+            "use `kapi goal set-worker` to authorize switching workers"
+        )
+    return gen_p, ver_p
+
+
+def checkout_task(
+    store: KapiStore,
+    goal_id: str,
+    *,
+    task_id: str | None = None,
+    caller_host: str = "cli",
+    worker_profile: str | None = None,
+    lease_sec: float = 1800.0,
+    profiles: dict[str, _router.ModelProfile] | None = None,
+    worktree_base: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically claim a ready task, prepare an isolated worktree + scratch_dir, and emit subagent prompt."""
+    goal = store.get_goal(goal_id)
+    if goal["phase"] != "active":
+        raise ConflictError(f"goal {goal_id} is not active (phase={goal['phase']})")
+    if goal.get("wait_kind"):
+        raise ConflictError(f"goal {goal_id} is in wait state ({goal['wait_kind']})")
+    if store.list_approvals(goal_id, status="pending"):
+        raise ConflictError(f"goal {goal_id} has pending human approvals")
+
+    if goal.get("contract"):
+        contracts.validate_contract(goal["contract"])
+        if goal["contract"].get("allow_kapi_source_edits"):
+            contracts.assert_external_kapi_install(goal["repo_root"])
+
+    ready = store.list_ready_tasks(goal_id)
+    if not ready:
+        raise ConflictError(f"no ready tasks available for goal {goal_id}")
+
+    inflight_code = _active_inflight_code_tasks(store, goal_id)
+    max_conc = max(1, int(goal.get("max_concurrency") or 1))
+    selectable = _mq.select_parallel_ready_tasks(ready, inflight_code, max_concurrency=max_conc)
+
+    if task_id:
+        matches = [t for t in selectable if t["task_id"] == task_id]
+        if not matches:
+            # Check if task exists in ready but conflicts with inflight write_scopes or concurrency cap
+            if any(t["task_id"] == task_id for t in ready):
+                raise ConflictError(
+                    f"task {task_id} cannot run concurrently with active attempts (overlapping write_scopes or max_concurrency={max_conc})"
+                )
+            raise ConflictError(f"task {task_id} is not ready in goal {goal_id}")
+        task = matches[0]
+    else:
+        if not selectable:
+            raise ConflictError(
+                f"concurrency cap ({max_conc}) or overlapping write_scopes blocks checkout for goal {goal_id}"
+            )
+        task = selectable[0]
+
+    gen_p, _ver_p = _resolve_worker_and_verifier(
+        goal, task, worker_profile=worker_profile, profiles=profiles
+    )
+    repo_root = Path(goal["repo_root"])
+    base_sha = _daemon._ensure_goal_branch(repo_root, goal["base_branch"], goal["goal_branch"])
+    est_usd = _router.estimate_max_reservation_usd(gen_p)
+    gen_ident = _router.canonical_profile_identity(gen_p)
+    prof_hash = _router.profile_fingerprint(gen_p)
+
+    # Enforce sealed profile hash whenever the goal carries one (never bypassed by --worker)
+    exp_hash = (
+        goal.get("profile_hash")
+        if (not task.get("generator_profile_hash") and goal.get("profile_hash"))
+        else None
+    )
+    eff_deadline_sec = max(120.0, float(lease_sec))
+    eff_initial_sec = min(600.0, eff_deadline_sec / 2.0)
+    att = store.reserve_attempt(
+        goal_id=goal_id,
+        task_id=task["task_id"],
+        provider=gen_p.name,
+        model=gen_p.model,
+        estimated_max_usd=est_usd,
+        lease_ttl_sec=eff_deadline_sec,
+        initial_lease_sec=eff_initial_sec,
+        base_commit=base_sha,
+        generator_vendor=gen_ident,
+        expected_revision=int(goal["revision"]),
+        expected_profile_hash=exp_hash,
+    )
+    aid = att["attempt_id"]
+    lease_token = att["lease_token"]
+
+    wt_path: Path | None = None
+    attempt_branch: str | None = None
+    scratch_dir: Path | None = None
+    try:
+        wt_path, attempt_branch, wt_base = _daemon._create_attempt_worktree(
+            repo_root,
+            goal_id,
+            aid,
+            goal["goal_branch"],
+            worktree_base=worktree_base,
+        )
+        ok_wt, why_wt = _daemon._verify_isolated_worktree_gitdir(
+            repo_root, wt_path, expected_branch=attempt_branch
+        )
+        if not ok_wt:
+            raise RuntimeError(f"worktree_gitdir_invalid:{why_wt}")
+        if goal.get("contract"):
+            contracts.expose_snapshot(goal["contract"], wt_path)
+        scratch_dir = Path(tempfile.mkdtemp(prefix=f"kapi-host-scratch-{aid}-")).resolve()
+        _write_scratch_sidecar(store.db_path, aid, scratch_dir)
+
+        with store._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE attempts
+                SET external_kind = 'host_native',
+                    profile_hash = ?,
+                    worktree_path = ?,
+                    attempt_branch = ?,
+                    base_commit = ?
+                WHERE attempt_id = ? AND lease_token = ? AND status = 'reserved'
+                """,
+                (prof_hash, str(wt_path), attempt_branch, wt_base, aid, lease_token),
+            )
+            if cur.rowcount != 1:
+                raise ConflictError(f"lost attempt reservation before start: {aid}")
+        store.mark_attempt_running(aid, lease_token)
+    except Exception as exc:
+        if scratch_dir is not None:
+            _daemon._destroy_scratch_dir(scratch_dir)
+        _destroy_tracked_scratch(store.db_path, aid, require_tracked=False)
+        if wt_path is not None:
+            _daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
+        try:
+            store.fail_attempt(
+                attempt_id=aid,
+                reason=f"host_checkout_setup_failed:{type(exc).__name__}",
+                actual_usd=0.0,
+                usage_source="pre_dispatch_abort",
+                consume_retry=False,
+            )
+        except Exception:
+            pass
+        raise
+
+    falsified = store.list_evidence(goal_id, kind="falsified_route")
+    prior = [a for a in store.list_task_attempts(task["task_id"]) if a["attempt_id"] != aid]
+    base_prompt = _daemon._build_worker_prompt(
+        goal, task, falsified, prior_attempts=prior, adapter="cli", scratch_dir=scratch_dir
+    )
+    subagent_prompt = (
+        f"{base_prompt}\n"
+        "## Host-Native Subagent Workspace Instructions\n"
+        f"- Your isolated Git worktree is: `{wt_path}` (branch `{attempt_branch}`).\n"
+        "- Perform ALL code edits and tests strictly inside this worktree (and temporary probes in `$KAPI_SCRATCH_DIR`).\n"
+        "- Do NOT edit the main workspace checkout or modify `.kapi-spec/` or any protected paths.\n"
+        "- When finished, leave clean committed or unstaged edits inside this worktree and report back to the coordinator; "
+        "the coordinator will run `kapi task submit` for independent Oracle + cross-vendor verification.\n"
+    )
+
+    allowed_scopes = task.get("write_scopes") or (goal.get("contract") or {}).get("write_scopes") or ["."]
+    submit_cmd = (
+        f"kapi task submit --goal-id {shlex.quote(goal_id)} "
+        f"--attempt-id {shlex.quote(aid)} --lease-token {shlex.quote(lease_token)}"
+    )
+    abort_cmd = (
+        f"kapi task abort --goal-id {shlex.quote(goal_id)} "
+        f"--attempt-id {shlex.quote(aid)} --lease-token {shlex.quote(lease_token)} --reason <reason>"
+    )
+    return {
+        "ok": True,
+        "mode": "host_native",
+        "host": caller_host,
+        "goal_id": goal_id,
+        "goal_revision": int(goal["revision"]),
+        "task_id": task["task_id"],
+        "task_key": task.get("task_key"),
+        "subject": task["subject"],
+        "attempt_id": aid,
+        "lease_token": lease_token,
+        "worker_profile": gen_p.name,
+        "worker_vendor": gen_ident,
+        "base_commit": wt_base,
+        "attempt_branch": attempt_branch,
+        "worktree_path": str(wt_path),
+        "scratch_dir": str(scratch_dir),
+        "allowed_write_scopes": list(allowed_scopes),
+        "protected_paths": list(goal.get("protected_paths") or []),
+        "subagent_prompt": subagent_prompt,
+        "submit_command": submit_cmd,
+        "abort_command": abort_cmd,
+    }
+
+
+def heartbeat_attempt(
+    store: KapiStore,
+    goal_id: str,
+    attempt_id: str,
+    lease_token: str,
+    *,
+    lease_sec: float = 1800.0,
+) -> dict[str, Any]:
+    """Renew an active host-native attempt lease based on observed worktree progress."""
+    att = store.get_attempt(attempt_id)
+    if att["goal_id"] != goal_id or att.get("external_kind") != "host_native":
+        raise ConflictError(f"attempt {attempt_id} is not a host_native attempt for goal {goal_id}")
+    wt = Path(att["worktree_path"]) if att.get("worktree_path") else None
+    sig_parts = [att["attempt_id"]]
+    if wt and wt.is_dir():
+        st = _daemon._git_hermetic_worktree(["status", "--porcelain=v1", "-uall"], wt)
+        hd = _daemon._git_hermetic_worktree(["rev-parse", "HEAD"], wt)
+        sig_parts.append(hd.stdout.strip() if hd.returncode == 0 else "")
+        sig_parts.append(st.stdout if st.returncode == 0 else "")
+    digest = hashlib.sha256("\n".join(sig_parts).encode("utf-8", errors="replace")).hexdigest()
+    renewed = store.renew_lease(
+        attempt_id,
+        lease_token,
+        extend_sec=max(60.0, float(lease_sec)),
+        progress_digest=digest,
+    )
+    return {"ok": True, "attempt_id": attempt_id, "renewed": bool(renewed), "progress_digest": digest}
+
+
+def submit_attempt(
+    store: KapiStore,
+    goal_id: str,
+    attempt_id: str,
+    lease_token: str,
+    *,
+    oracle_fn: Callable[..., _oracle.OracleReceipt] = _oracle.run_oracle,
+    profiles: dict[str, _router.ModelProfile] | None = None,
+    dispatch_fn: Callable[..., _router.ExecutionResult] = _router.dispatch_profile,
+    notify_config: Any | None = None,
+) -> dict[str, Any]:
+    """Seal, independently verify (Oracle + cross-vendor review), and promote a host-native subagent attempt."""
+    goal = store.get_goal(goal_id)
+    repo_root = Path(goal["repo_root"])
+    if (goal.get("contract") or {}).get("allow_kapi_source_edits"):
+        contracts.assert_external_kapi_install(repo_root)
+
+    att = store.get_attempt(attempt_id)
+    if att["goal_id"] != goal_id or att.get("external_kind") != "host_native":
+        raise ConflictError(f"attempt {attempt_id} is not a host_native attempt for goal {goal_id}")
+
+    wt_path = Path(att["worktree_path"]) if att.get("worktree_path") else None
+    attempt_branch = att.get("attempt_branch")
+
+    # 1. Verify active lease ownership INSIDE goal git lock BEFORE touching scratch or DB,
+    #    then destroy tracked scratch (Fail-Closed if sidecar missing/corrupt) and seal candidate!
+    with _daemon._goal_git_lock(store, goal_id):
+        fresh_att = store.get_attempt(attempt_id)
+        if not store.dispatch_owned(attempt_id, lease_token):
+            raise ConflictError(f"attempt lease expired or revoked for {attempt_id}")
+        if not _destroy_tracked_scratch(store.db_path, attempt_id, require_tracked=True):
+            store.fail_attempt(
+                attempt_id=attempt_id,
+                reason="scratch_cleanup_failed",
+                actual_usd=fresh_att["reserved_usd"],
+                usage_source="reserved",
+            )
+            _daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
+            return {
+                "ok": False,
+                "goal_id": goal_id,
+                "attempt_id": attempt_id,
+                "action": "worker_failed",
+                "rejection_reason": "scratch_cleanup_failed",
+            }
+        try:
+            _external._seal_external(store, store.get_goal(goal_id), fresh_att)
+        except ValueError as exc:
+            reason = str(exc) or "host_seal_rejected"
+            store.fail_attempt(
+                attempt_id=attempt_id,
+                reason=reason,
+                actual_usd=fresh_att["reserved_usd"],
+                usage_source="reserved",
+            )
+            _daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
+            return {
+                "ok": False,
+                "goal_id": goal_id,
+                "attempt_id": attempt_id,
+                "action": "worker_failed",
+                "rejection_reason": reason,
+            }
+
+    # 3. Verify & promote via battle-tested serial Merge Queue (handles rebase on sibling advance,
+    #    independent detached Oracle, Kapi-Test-Refactor adjudication, cross-vendor readonly review,
+    #    and atomic ff-only CAS promote!)
+    committed_att = store.get_attempt(attempt_id)
+    task = store.get_task(committed_att["task_id"])
+    final_att, _done = _mq.verify_and_promote_rebased_candidate(
+        store=store,
+        goal=store.get_goal(goal_id),
+        attempt=committed_att,
+        task=task,
+        oracle_fn=oracle_fn,
+        promote_fn=_daemon._promote_and_finalize,
+        profiles=profiles,
+        dispatch_fn=dispatch_fn,
+    )
+
+    if final_att["status"] in ("verified", "rejected", "failed", "timed_out"):
+        _daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
+
+    if notify_config is not None:
+        try:
+            from . import notifications as _notifications
+
+            if notify_config.has_channels():
+                _notifications.drain_outbox(store, notify_config)
+        except Exception:
+            pass
+
+    updated_goal = store.get_goal(goal_id)
+    ready_info = list_ready_tasks(store, goal_id)
+    action = (
+        "goal_verified"
+        if updated_goal["phase"] == "verified"
+        else ("promoted" if final_att["status"] == "verified" else final_att["status"])
+    )
+    return {
+        "ok": final_att["status"] == "verified",
+        "goal_id": goal_id,
+        "goal_phase": updated_goal["phase"],
+        "goal_revision": updated_goal["revision"],
+        "task_id": task["task_id"],
+        "attempt_id": attempt_id,
+        "attempt_status": final_att["status"],
+        "action": action,
+        "candidate_commit": final_att.get("candidate_commit"),
+        "rejection_reason": final_att.get("rejection_reason"),
+        "oracle_receipt": final_att.get("oracle_receipt"),
+        "next_ready_tasks": ready_info["selectable_tasks"],
+    }
+
+
+def abort_attempt(
+    store: KapiStore,
+    goal_id: str,
+    attempt_id: str,
+    lease_token: str,
+    *,
+    reason: str = "host_subagent_aborted",
+) -> dict[str, Any]:
+    """Cleanly abort an in-flight host-native attempt, destroying scratch and worktree."""
+    goal = store.get_goal(goal_id)
+    repo_root = Path(goal["repo_root"])
+    att = store.get_attempt(attempt_id)
+    if att["goal_id"] != goal_id or att.get("external_kind") != "host_native":
+        raise ConflictError(f"attempt {attempt_id} is not a host_native attempt for goal {goal_id}")
+    with _daemon._goal_git_lock(store, goal_id):
+        if not store.dispatch_owned(attempt_id, lease_token):
+            raise ConflictError(f"attempt lease expired or not owned for {attempt_id}")
+        wt_path = Path(att["worktree_path"]) if att.get("worktree_path") else None
+        _destroy_tracked_scratch(store.db_path, attempt_id, require_tracked=False)
+        store.fail_attempt(
+            attempt_id=attempt_id,
+            reason=(reason or "host_subagent_aborted")[:300],
+            actual_usd=att["reserved_usd"],
+            usage_source="reserved",
+        )
+        _daemon._cleanup_worktree(repo_root, wt_path, att.get("attempt_branch"))
+    return {
+        "ok": True,
+        "goal_id": goal_id,
+        "attempt_id": attempt_id,
+        "action": "aborted",
+        "reason": reason,
+    }

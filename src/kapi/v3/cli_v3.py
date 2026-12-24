@@ -131,6 +131,11 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gfs.add_argument("--max-concurrency", type=int, default=None)
     p_gfs.add_argument("--request-id", default=None)
     p_gfs.add_argument("--skip-preflight", action="store_true")
+    p_gfs.add_argument(
+        "--allow-kapi-source-edits",
+        action="store_true",
+        help="Explicitly authorize editing src/kapi/** (requires externally installed kapi binary outside target repo)",
+    )
     p_gfs.add_argument("--yes", action="store_true", help="Confirm preview and atomically create + import DAG + start goal")
     p_gfs.add_argument("--run", action="store_true", help="Also run one daemon tick immediately after launch (implies --yes)")
     p_gfs.set_defaults(handler=cmd_goal_from_spec, _cmd_path="goal from-spec")
@@ -310,6 +315,8 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help="In single-goal mode (--goal-id), exit immediately with code 3 when blocked without wake_at (needs_human/paused)",
     )
+    p_dr.add_argument("--quiet", action="store_true", help="Suppress live stderr progress lines")
+    p_dr.add_argument("--no-lock", action="store_true", help="Disable single-instance daemon flock")
     p_dr.set_defaults(handler=cmd_daemon_run, _cmd_path="daemon run")
 
     p_drec = sub_daemon.add_parser("reconcile", help="Manually trigger 3-fault-point crash recovery reconciliation")
@@ -409,6 +416,120 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_wsd = sub_ws.add_parser("digest", help="Output unified multi-repo Executive Digest")
     p_wsd.add_argument("--ws-goal-id", default=None)
     p_wsd.set_defaults(handler=cmd_workspace_digest, _cmd_path="workspace digest")
+
+    # ===== serve (Tier 1 Always-On Daemon + Authenticated Mobile Control Plane) =====
+    p_srv = sub.add_parser(
+        "serve",
+        help="Run always-on Kapi daemon + authenticated mobile Mission Control HTTP server (0 external deps)",
+    )
+    p_srv.add_argument("--db", default=None)
+    p_srv.add_argument("--goal-id", default=None)
+    p_srv.add_argument("--bind", default="127.0.0.1", help="Bind IP (loopback or private/Tailscale IP; default: 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=8765)
+    p_srv.add_argument("--token", default=None, help="Bearer token (prefer KAPI_CONTROL_PLANE_TOKEN or --token-file)")
+    p_srv.add_argument("--token-file", default=None, help="Path to 0600 token file (default: ~/.kapi/control-plane.token)")
+    p_srv.add_argument("--init-token", action="store_true", help="Create a 0600 control-plane token file if missing")
+    p_srv.add_argument("--allow-unsafe-bind", action="store_true", help="Allow 0.0.0.0/public bind (still requires strong token)")
+    p_srv.add_argument("--max-budget-bump-usd", type=float, default=200.0)
+    p_srv.add_argument("--no-daemon", action="store_true", help="Serve mobile Control Plane HTTP API only (no scheduler loop)")
+    p_srv.add_argument("--poll-sec", type=float, default=5.0)
+    p_srv.add_argument("--notify-config", default=None, help="Optional path to notify.toml (default: ~/.kapi/notify.toml)")
+    p_srv.add_argument("--quiet", action="store_true")
+    p_srv.set_defaults(handler=cmd_serve, _cmd_path="serve")
+
+    # ===== notify (Transactional Outbox & Channels) =====
+    p_ntf = sub.add_parser("notify", help="Inspect, test, or drain Kapi mobile push notifications (ntfy / Lark / Webhook)")
+    p_ntf.add_argument("--db", default=None)
+    p_ntf.add_argument("--config", dest="notify_config", default=None)
+    sub_ntf = p_ntf.add_subparsers(dest="notify_cmd", required=True)
+
+    p_ntf_st = sub_ntf.add_parser("status", help="Show redacted notification config and recent outbox rows")
+    p_ntf_st.add_argument("--goal-id", default=None)
+    p_ntf_st.add_argument("--status", default=None)
+    p_ntf_st.set_defaults(handler=cmd_notify_status, _cmd_path="notify status")
+
+    p_ntf_test = sub_ntf.add_parser("test", help="Send a test alert to all configured channels")
+    p_ntf_test.add_argument("--message", default="Kapi v1.3.0 mobile notification test ping")
+    p_ntf_test.set_defaults(handler=cmd_notify_test, _cmd_path="notify test")
+
+    p_ntf_drain = sub_ntf.add_parser("drain", help="Manually drain due rows from notification_outbox")
+    p_ntf_drain.add_argument("--limit", type=int, default=20)
+    p_ntf_drain.set_defaults(handler=cmd_notify_drain, _cmd_path="notify drain")
+
+    # ===== service (Mac Mini launchd / systemd / docker-compose) =====
+    p_svc = sub.add_parser("service", help="Render or manage always-on Mac Mini launchd / systemd / Docker Compose services")
+    p_svc.add_argument("--db", default=None)
+    sub_svc = p_svc.add_subparsers(dest="service_cmd", required=True)
+
+    p_svc_ren = sub_svc.add_parser("render", help="Render a secret-free service definition to stdout")
+    p_svc_ren.add_argument("--target", choices=["launchd", "systemd", "docker-compose"], default="launchd")
+    p_svc_ren.add_argument("--label", default="default")
+    p_svc_ren.add_argument("--bind", default="127.0.0.1")
+    p_svc_ren.add_argument("--port", type=int, default=8765)
+    p_svc_ren.add_argument("--poll-sec", type=float, default=5.0)
+    p_svc_ren.add_argument("--no-control-plane", action="store_true")
+    p_svc_ren.set_defaults(handler=cmd_service_render, _cmd_path="service render")
+
+    p_svc_ins = sub_svc.add_parser("install", help="Install and load a Mac Mini macOS LaunchAgent plist")
+    p_svc_ins.add_argument("--label", default="default")
+    p_svc_ins.add_argument("--bind", default="127.0.0.1")
+    p_svc_ins.add_argument("--port", type=int, default=8765)
+    p_svc_ins.add_argument("--poll-sec", type=float, default=5.0)
+    p_svc_ins.add_argument("--no-control-plane", action="store_true")
+    p_svc_ins.add_argument("--token-file", default=None)
+    p_svc_ins.add_argument("--notify-config", default=None)
+    p_svc_ins.add_argument("--no-load", action="store_true")
+    p_svc_ins.set_defaults(handler=cmd_service_install, _cmd_path="service install")
+
+    p_svc_un = sub_svc.add_parser("uninstall", help="Unload and remove a Mac Mini macOS LaunchAgent plist")
+    p_svc_un.add_argument("--label", default="default")
+    p_svc_un.set_defaults(handler=cmd_service_uninstall, _cmd_path="service uninstall")
+
+    p_svc_st = sub_svc.add_parser("status", help="Check Mac Mini macOS LaunchAgent installation & load status")
+    p_svc_st.add_argument("--label", default="default")
+    p_svc_st.set_defaults(handler=cmd_service_status, _cmd_path="service status")
+
+    # ===== task (Host-Native Subagent / Swarm Driver Mode across AGY / Codex / Claude / Orca) =====
+    p_task = sub.add_parser(
+        "task",
+        help="Host-native subagent/swarm task primitives (checkout -> native subagent -> submit -> independent Oracle & Merge Queue)",
+    )
+    p_task.add_argument("--db", default=None)
+    sub_task = p_task.add_subparsers(dest="task_cmd", required=True)
+
+    p_tn = sub_task.add_parser("next", help="List DAG-ready tasks selectable for parallel native subagent fan-out")
+    p_tn.add_argument("--goal-id", required=True)
+    p_tn.add_argument("--max", dest="max_count", type=int, default=None)
+    p_tn.set_defaults(handler=cmd_task_next, _cmd_path="task next")
+
+    p_tc = sub_task.add_parser("checkout", help="Claim a ready task, prepare isolated worktree + scratch_dir, and emit subagent prompt")
+    p_tc.add_argument("--goal-id", required=True)
+    p_tc.add_argument("--task-id", default=None)
+    p_tc.add_argument("--worker", "--generator", dest="worker_profile", default=None)
+    p_tc.add_argument("--lease-sec", type=float, default=1800.0)
+    p_tc.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
+    p_tc.set_defaults(handler=cmd_task_checkout, _cmd_path="task checkout")
+
+    p_th = sub_task.add_parser("heartbeat", help="Renew an active host-native attempt lease with worktree progress digest")
+    p_th.add_argument("--goal-id", required=True)
+    p_th.add_argument("--attempt-id", required=True)
+    p_th.add_argument("--lease-token", required=True)
+    p_th.add_argument("--lease-sec", type=float, default=1800.0)
+    p_th.set_defaults(handler=cmd_task_heartbeat, _cmd_path="task heartbeat")
+
+    p_ts = sub_task.add_parser("submit", help="Seal worktree, destroy scratch, run independent Oracle + cross-vendor review + Merge Queue")
+    p_ts.add_argument("--goal-id", required=True)
+    p_ts.add_argument("--attempt-id", required=True)
+    p_ts.add_argument("--lease-token", required=True)
+    p_ts.add_argument("--notify-config", default=None)
+    p_ts.set_defaults(handler=cmd_task_submit, _cmd_path="task submit")
+
+    p_ta = sub_task.add_parser("abort", help="Abort an in-flight host-native attempt and clean up scratch + worktree")
+    p_ta.add_argument("--goal-id", required=True)
+    p_ta.add_argument("--attempt-id", required=True)
+    p_ta.add_argument("--lease-token", required=True)
+    p_ta.add_argument("--reason", default="host_subagent_aborted")
+    p_ta.set_defaults(handler=cmd_task_abort, _cmd_path="task abort")
 
 
 # ============================================================
@@ -559,6 +680,7 @@ def cmd_goal_from_spec(args: argparse.Namespace) -> None:
             caller_host=getattr(args, "caller", None),
             request_id=args.request_id,
             skip_preflight=bool(args.skip_preflight),
+            allow_kapi_source_edits=bool(getattr(args, "allow_kapi_source_edits", False)),
         )
         if not result.get("ok"):
             _io.emit(result)
@@ -867,27 +989,61 @@ def cmd_goal_dashboard(args: argparse.Namespace) -> None:
 
 
 def cmd_daemon_run(args: argparse.Namespace) -> None:
+    from . import always_on as _always_on
+    from . import notifications as _notifications
+
     # A service may run forever. Send a safe signal immediately and keep
     # the count independent of the scheduler's bounded recent-results list.
     failures = 0
+    quiet = bool(getattr(args, "quiet", False))
 
     def on_failure(result: dict) -> None:
         nonlocal failures
         failures += 1
         _io.warn(f"daemon {result['action']} goal={result['goal_id']!r}")
 
+    def on_progress(result: dict) -> None:
+        if not quiet:
+            _io.warn(_always_on.format_progress_line(result))
+
     try:
         store = _store_from_args(args)
         exit_on_block = bool(getattr(args, "exit_on_block", False))
-        results = _daemon.run_daemon(
-            store,
-            goal_id=args.goal_id,
-            max_ticks=1 if args.once else args.max_ticks,
-            poll_sec=args.poll_sec,
-            use_worktree=True,
-            on_failure=on_failure,
-            exit_on_block=exit_on_block,
-        )
+        notify_cfg = None
+        try:
+            env_cfg_path = (os.environ.get("KAPI_NOTIFY_CONFIG") or "").strip()
+            notify_cfg = _notifications.load_notify_config(Path(env_cfg_path) if env_cfg_path else None)
+        except Exception:
+            notify_cfg = None
+        use_lock = (not args.once and args.max_ticks is None and not bool(getattr(args, "no_lock", False)))
+        if use_lock:
+            with _always_on.DaemonLock(store.db_path):
+                results = _daemon.run_daemon(
+                    store,
+                    goal_id=args.goal_id,
+                    max_ticks=None,
+                    poll_sec=args.poll_sec,
+                    use_worktree=True,
+                    on_failure=on_failure,
+                    on_progress=on_progress,
+                    notify_config=notify_cfg,
+                    exit_on_block=exit_on_block,
+                )
+        else:
+            results = _daemon.run_daemon(
+                store,
+                goal_id=args.goal_id,
+                max_ticks=1 if args.once else args.max_ticks,
+                poll_sec=args.poll_sec,
+                use_worktree=True,
+                on_failure=on_failure,
+                on_progress=on_progress,
+                notify_config=notify_cfg,
+                exit_on_block=exit_on_block,
+            )
+    except _always_on.DaemonAlreadyRunningError as exc:
+        _io.emit_error("daemon_already_running", str(exc), exit_code=1)
+        return
     except Exception as exc:
         _io.emit_error("daemon_failed", type(exc).__name__, exit_code=1)
         return
@@ -1077,3 +1233,265 @@ def cmd_workspace_digest(args: argparse.Namespace) -> None:
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("workspace_digest_failed", str(exc), exit_code=1)
+
+
+def _load_notify_cfg_from_args(args: argparse.Namespace):
+    from . import notifications as _notifications
+
+    raw_p = getattr(args, "notify_config", None) or (os.environ.get("KAPI_NOTIFY_CONFIG") or "").strip() or None
+    return _notifications.load_notify_config(Path(raw_p).expanduser() if raw_p else None)
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    from . import always_on as _always_on
+    from . import control_plane as _control_plane
+
+    try:
+        store = _store_from_args(args)
+        tok_path = Path(args.token_file).expanduser() if args.token_file else None
+        token = (
+            args.token.strip()
+            if isinstance(args.token, str) and args.token.strip()
+            else _control_plane.load_or_create_token(tok_path, create=bool(args.init_token))
+        )
+        notify_cfg = _load_notify_cfg_from_args(args)
+        quiet = bool(getattr(args, "quiet", False))
+
+        def _on_ready(h: str, p: int) -> None:
+            fmt_host = f"[{h}]" if ":" in h and not h.startswith("[") else h
+            _io.warn(f"Kapi {__version__} Always-On Control Plane listening on http://{fmt_host}:{p} (Bearer auth enabled)")
+
+        def _on_prog(r: dict) -> None:
+            if not quiet:
+                _io.warn(_always_on.format_progress_line(r))
+
+        _always_on.run_always_on_server(
+            store,
+            bind=args.bind,
+            port=args.port,
+            token=token,
+            allow_unsafe_bind=bool(args.allow_unsafe_bind),
+            max_remote_budget_bump_usd=float(args.max_budget_bump_usd),
+            run_scheduler=not bool(args.no_daemon),
+            goal_id=args.goal_id,
+            poll_sec=float(args.poll_sec),
+            notify_config=notify_cfg,
+            on_progress=_on_prog,
+            on_ready=_on_ready,
+        )
+    except _always_on.DaemonAlreadyRunningError as exc:
+        _io.emit_error("daemon_already_running", str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("serve_failed", str(exc), exit_code=1)
+
+
+def cmd_notify_status(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        cfg = _load_notify_cfg_from_args(args)
+        rows = store.list_notifications(goal_id=args.goal_id, status=args.status, limit=50)
+        _io.emit({"ok": True, "config": cfg.redacted_summary(), "notifications": rows})
+    except Exception as exc:
+        _io.emit_error("notify_status_failed", str(exc), exit_code=1)
+
+
+def cmd_notify_test(args: argparse.Namespace) -> None:
+    from . import notifications as _notifications
+
+    try:
+        cfg = _load_notify_cfg_from_args(args)
+        if not cfg.has_channels():
+            _io.emit_error("notify_no_channels", "No notification channels configured in ~/.kapi/notify.toml or env", exit_code=1)
+            return
+        msg = {
+            "outbox_id": "ntf-test",
+            "event_kind": "kapi.test",
+            "goal_id": "test",
+            "approval_id": None,
+            "phase": "active",
+            "revision": 0,
+            "subject": f"[Kapi {__version__}] Notification Test",
+            "body": str(args.message),
+            "priority": "default",
+            "tags": "white_check_mark,kapi",
+        }
+        ok, results, err = _notifications.deliver_message(cfg, msg)
+        _io.emit({"ok": ok, "results": results, "error": err or None})
+        if not ok:
+            sys.exit(1)
+    except Exception as exc:
+        _io.emit_error("notify_test_failed", str(exc), exit_code=1)
+
+
+def cmd_notify_drain(args: argparse.Namespace) -> None:
+    from . import notifications as _notifications
+
+    try:
+        store = _store_from_args(args)
+        cfg = _load_notify_cfg_from_args(args)
+        res = _notifications.drain_outbox(store, cfg, limit=int(args.limit))
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("notify_drain_failed", str(exc), exit_code=1)
+
+
+def cmd_service_render(args: argparse.Namespace) -> None:
+    from . import always_on as _always_on
+
+    try:
+        db = Path(args.db).expanduser() if args.db else None
+        if args.target == "launchd":
+            out = _always_on.render_launchd_plist(
+                label=args.label,
+                db_path=db,
+                bind=args.bind,
+                port=args.port,
+                poll_sec=args.poll_sec,
+                with_control_plane=not bool(args.no_control_plane),
+            ).decode("utf-8")
+        elif args.target == "systemd":
+            out = _always_on.render_systemd_unit(
+                label=args.label,
+                db_path=db,
+                bind=args.bind,
+                port=args.port,
+                poll_sec=args.poll_sec,
+                with_control_plane=not bool(args.no_control_plane),
+            )
+        else:
+            out = _always_on.render_docker_compose(
+                label=args.label,
+                bind=args.bind,
+                port=args.port,
+                poll_sec=args.poll_sec,
+            )
+        sys.stdout.write(out)
+    except Exception as exc:
+        _io.emit_error("service_render_failed", str(exc), exit_code=1)
+
+
+def cmd_service_install(args: argparse.Namespace) -> None:
+    from . import always_on as _always_on
+
+    try:
+        db = Path(args.db).expanduser() if args.db else None
+        tok = Path(args.token_file).expanduser() if args.token_file else None
+        ncfg = Path(args.notify_config).expanduser() if args.notify_config else None
+        res = _always_on.install_launchd_service(
+            label=args.label,
+            db_path=db,
+            bind=args.bind,
+            port=args.port,
+            poll_sec=args.poll_sec,
+            with_control_plane=not bool(args.no_control_plane),
+            token_file=tok,
+            notify_config_path=ncfg,
+            load=not bool(args.no_load),
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("service_install_failed", str(exc), exit_code=1)
+
+
+def cmd_service_uninstall(args: argparse.Namespace) -> None:
+    from . import always_on as _always_on
+
+    try:
+        _io.emit(_always_on.uninstall_launchd_service(label=args.label))
+    except Exception as exc:
+        _io.emit_error("service_uninstall_failed", str(exc), exit_code=1)
+
+
+def cmd_service_status(args: argparse.Namespace) -> None:
+    from . import always_on as _always_on
+
+    try:
+        _io.emit(_always_on.launchd_service_status(label=args.label))
+    except Exception as exc:
+        _io.emit_error("service_status_failed", str(exc), exit_code=1)
+
+
+def cmd_task_next(args: argparse.Namespace) -> None:
+    from . import host_driver as _hd
+
+    try:
+        store = _store_from_args(args)
+        _io.emit(_hd.list_ready_tasks(store, args.goal_id, max_count=args.max_count))
+    except Exception as exc:
+        _io.emit_error("task_next_failed", str(exc), exit_code=1)
+
+
+def cmd_task_checkout(args: argparse.Namespace) -> None:
+    from . import host_driver as _hd
+
+    try:
+        store = _store_from_args(args)
+        res = _hd.checkout_task(
+            store,
+            args.goal_id,
+            task_id=args.task_id,
+            caller_host=_resolved_caller(args),
+            worker_profile=args.worker_profile,
+            lease_sec=float(args.lease_sec),
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("task_checkout_failed", str(exc), exit_code=1)
+
+
+def cmd_task_heartbeat(args: argparse.Namespace) -> None:
+    from . import host_driver as _hd
+
+    try:
+        store = _store_from_args(args)
+        res = _hd.heartbeat_attempt(
+            store,
+            args.goal_id,
+            args.attempt_id,
+            args.lease_token,
+            lease_sec=float(args.lease_sec),
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("task_heartbeat_failed", str(exc), exit_code=1)
+
+
+def cmd_task_submit(args: argparse.Namespace) -> None:
+    from . import host_driver as _hd
+
+    try:
+        store = _store_from_args(args)
+        notify_cfg = None
+        try:
+            notify_cfg = _load_notify_cfg_from_args(args)
+        except Exception:
+            notify_cfg = None
+        res = _hd.submit_attempt(
+            store,
+            args.goal_id,
+            args.attempt_id,
+            args.lease_token,
+            notify_config=notify_cfg,
+        )
+        _io.emit(res)
+        if not res.get("ok"):
+            sys.exit(1)
+    except Exception as exc:
+        _io.emit_error("task_submit_failed", str(exc), exit_code=1)
+
+
+def cmd_task_abort(args: argparse.Namespace) -> None:
+    from . import host_driver as _hd
+
+    try:
+        store = _store_from_args(args)
+        res = _hd.abort_attempt(
+            store,
+            args.goal_id,
+            args.attempt_id,
+            args.lease_token,
+            reason=args.reason,
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("task_abort_failed", str(exc), exit_code=1)

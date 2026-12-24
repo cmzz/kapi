@@ -33,6 +33,14 @@ def render_findings(blocking_findings: list[dict]) -> str:
         lines.append(f"File: {file}:{line_range}")
         lines.append(f"Detail: {detail}")
         lines.append(f"Recommendation: {recommendation}")
+        proposal = f.get("check_proposal")
+        if isinstance(proposal, dict):
+            lines.append(
+                f"Check-Proposal: [{proposal.get('layer', '?')}][{proposal.get('engine', '?')}] "
+                f"{proposal.get('rule_intent', '')}"
+            )
+            lines.append(f"  - Red-Repro: {proposal.get('red_repro', '')}")
+            lines.append(f"  - Valid-Control: {proposal.get('valid_control', '')}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

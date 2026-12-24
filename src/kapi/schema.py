@@ -11,6 +11,22 @@ import json
 from pathlib import Path
 
 
+CHECK_PROPOSAL_LAYERS = ("L1", "L2", "L3", "L4")
+CHECK_PROPOSAL_ENGINES = (
+    "typecheck",
+    "ast-grep",
+    "ruff",
+    "eslint",
+    "semgrep",
+    "invariant-test",
+    "regression-test",
+)
+SKIP_CHECK_REASONS = (
+    "one-off-typo",
+    "external-service-behavior",
+    "pure-aesthetic",
+)
+
 REVIEW_SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
@@ -85,6 +101,46 @@ REVIEW_SCHEMA = {
                             "spec-ambiguous = spec 有规定但存在多种合理解读；"
                             "spec-contradicted = 实现与 spec 明文相悖；"
                             "impl-deviation = spec 明确无歧义，实现未照做。"
+                        ),
+                    },
+                    "check_proposal": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": [
+                                    "layer",
+                                    "engine",
+                                    "rule_intent",
+                                    "red_repro",
+                                    "valid_control",
+                                ],
+                                "properties": {
+                                    "layer": {
+                                        "type": "string",
+                                        "enum": list(CHECK_PROPOSAL_LAYERS),
+                                    },
+                                    "engine": {
+                                        "type": "string",
+                                        "enum": list(CHECK_PROPOSAL_ENGINES),
+                                    },
+                                    "rule_intent": {"type": "string"},
+                                    "red_repro": {"type": "string"},
+                                    "valid_control": {"type": "string"},
+                                },
+                            },
+                            {"type": "null"},
+                        ],
+                        "description": (
+                            "Defect-to-Check 确定性防线提案（与 skip_check_reason 互斥；"
+                            "对 in_scope blocking finding 必须二选一非空）。"
+                        ),
+                    },
+                    "skip_check_reason": {
+                        "type": ["string", "null"],
+                        "enum": [*SKIP_CHECK_REASONS, None],
+                        "description": (
+                            "无法沉淀为确定性 check 时的受限跳过理由（与 check_proposal 互斥）。"
                         ),
                     },
                 },

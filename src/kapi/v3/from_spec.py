@@ -354,6 +354,7 @@ def launch_from_spec(
     caller_host: str | None = None,
     request_id: str | None = None,
     skip_preflight: bool = False,
+    allow_kapi_source_edits: bool = False,
 ) -> dict[str, Any]:
     """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
     root = Path(repo_root).resolve()
@@ -449,6 +450,7 @@ def launch_from_spec(
         write_scopes=eff_write_scopes,
         coverage_mode="command_gate",
         policy=policy,
+        allow_kapi_source_edits=bool(allow_kapi_source_edits),
     )
 
     preview = {

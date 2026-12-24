@@ -969,6 +969,59 @@ def _build_parser() -> argparse.ArgumentParser:
         handler=_make_handler("lessons", "gate"), _cmd_path="lessons gate"
     )
 
+    # ===== checks（Project Check Ratchet：项目级确定性检查自进化棘轮） =====
+    p_checks = sub.add_parser(
+        "checks",
+        help="Project-level deterministic check ratchet (init/prove/promote/run/retire/audit)",
+    )
+    sub_checks = p_checks.add_subparsers(dest="checks_cmd", required=True)
+
+    p_chk_init = sub_checks.add_parser("init", help="脚手架化目标仓库 .kapi/checks/ 目录与配置")
+    p_chk_init.add_argument("--repo", default=None, help="目标仓库路径（默认当前 git 根）")
+    p_chk_init.set_defaults(handler=_make_handler("ratchet", "cli_init"), _cmd_path="checks init")
+
+    p_chk_prove = sub_checks.add_parser("prove", help="Red-Before-Green 正向机械证伪并生成 SHA-256 凭据")
+    p_chk_prove.add_argument("--repo", default=None)
+    p_chk_prove.add_argument("--base", required=True, help="修复前 commit ref")
+    p_chk_prove.add_argument("--head", required=True, help="修复后 commit ref")
+    p_chk_prove.add_argument("--id", dest="check_id", required=True, help="Check 唯一标识")
+    p_chk_prove.add_argument("--files", required=True, help="逗号分隔的 check 相对文件路径")
+    p_chk_prove.add_argument("--command-json", dest="command_json", required=True, help="JSON argv 数组")
+    p_chk_prove.add_argument("--test-command-json", dest="test_command_json", default=None, help="可选 fixture 测试 JSON argv")
+    p_chk_prove.add_argument("--engine", required=True, choices=["typecheck", "ast-grep", "ruff", "eslint", "semgrep", "invariant-test", "regression-test"])
+    p_chk_prove.add_argument("--layer", default="L4", choices=["L1", "L2", "L3", "L4"])
+    p_chk_prove.add_argument("--budget-ms", dest="budget_ms", type=int, default=5000)
+    p_chk_prove.add_argument("--repeat", type=int, default=3)
+    p_chk_prove.add_argument("--proof-mode", dest="proof_mode", default="base_red", choices=["base_red", "fixture_red"])
+    p_chk_prove.add_argument("--expected-exception", dest="expected_exception", default="AssertionError")
+    p_chk_prove.add_argument("--receipt-out", dest="receipt_out", default=None, help="输出 prove-receipt.json 路径")
+    p_chk_prove.set_defaults(handler=_make_handler("ratchet", "cli_prove"), _cmd_path="checks prove")
+
+    p_chk_promote = sub_checks.add_parser("promote", help="校验凭据与异源评审后经 WAL 原子晋升并锁定 protect_paths")
+    p_chk_promote.add_argument("--repo", default=None)
+    p_chk_promote.add_argument("--prove-receipt", dest="prove_receipt", required=True)
+    p_chk_promote.add_argument("--review", required=True, help="异源 review.json 路径")
+    p_chk_promote.add_argument("--origin-change", dest="origin_change", default="")
+    p_chk_promote.add_argument("--origin-finding", dest="origin_finding", default="")
+    p_chk_promote.set_defaults(handler=_make_handler("ratchet", "cli_promote"), _cmd_path="checks promote")
+
+    p_chk_run = sub_checks.add_parser("run", help="0-Token 批量运行全部 active checks")
+    p_chk_run.add_argument("--repo", default=None)
+    p_chk_run.add_argument("--layer", default=None, choices=["L1", "L2", "L3", "L4"])
+    p_chk_run.add_argument("--id", dest="check_id", default=None)
+    p_chk_run.set_defaults(handler=_make_handler("ratchet", "cli_run"), _cmd_path="checks run")
+
+    p_chk_retire = sub_checks.add_parser("retire", help="显式合并/升级/退役既有 check（保留台账历史）")
+    p_chk_retire.add_argument("--repo", default=None)
+    p_chk_retire.add_argument("--id", dest="check_id", required=True)
+    p_chk_retire.add_argument("--reason", required=True)
+    p_chk_retire.add_argument("--superseded-by", dest="superseded_by", default=None)
+    p_chk_retire.set_defaults(handler=_make_handler("ratchet", "cli_retire"), _cmd_path="checks retire")
+
+    p_chk_audit = sub_checks.add_parser("audit", help="审计项目棘轮健康度与缺失二进制")
+    p_chk_audit.add_argument("--repo", default=None)
+    p_chk_audit.set_defaults(handler=_make_handler("ratchet", "cli_audit"), _cmd_path="checks audit")
+
     # ===== Kapi 3.0 =====
     from .v3.cli_v3 import register_v3_parsers
 

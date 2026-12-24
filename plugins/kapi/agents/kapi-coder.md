@@ -50,7 +50,7 @@ RESULT: commit=<hash> tasks=<完成数> tests=pass summary=<summary.md绝对路�
 
 **fix 成功**：
 ```
-RESULT: commit=<hash> fixed=<修复数> tests=pass summary=<路径> categories_scanned=<csv> regressions_added=<csv或-> notes=<...> [test_tampering_ack=<ACK_PATH>]
+RESULT: commit=<hash> fixed=<修复数> tests=pass summary=<路径> categories_scanned=<csv> regressions_added=<csv或-> notes=<...> [checks_added=<csv或->] [test_tampering_ack=<ACK_PATH>] [check_retire_ack=<ACK_PATH>]
 ```
 
 **失败**（任何阶段卡住）：

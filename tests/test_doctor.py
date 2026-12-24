@@ -31,7 +31,7 @@ def _which_factory(present: set[str]):
     return _which
 
 
-ALL_BINS = {"git", "openspec", "codex", "claude", "jq", "portable-timeout"}
+ALL_BINS = {"git", "openspec", "codex", "claude", "jq", "sg", "portable-timeout"}
 
 
 def _make_home(tmp_path: Path, *, mimo: bool = False, schema: bool = False) -> Path:

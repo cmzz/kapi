@@ -17,7 +17,7 @@ from pathlib import Path
 from . import contracts, router
 from .store import ConflictError, NotFoundError, KapiStore
 
-HOSTS = ("cli", "codex", "claude", "agy", "kimi", "orca")
+HOSTS = ("cli", "codex", "claude", "agy", "kimi", "orca", "mobile")
 HOST_CHOICES = ("auto", *HOSTS)
 
 _HOST_ENV_SIGNALS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -142,11 +142,16 @@ def resolve_caller_host(
 class HostStore(KapiStore):
     """Attach the caller to events and check the observed revision inside the writer lock."""
 
-    def __init__(self, path, host, *, approval_id=None, revision=None):
+    def __init__(self, path, host, *, approval_id=None, revision=None, idempotency_key=None):
         self.host = host
         self.parent_revision = None
         self.approval_id = approval_id
         self.expected_revision = revision
+        self.idempotency_key = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else None
+        )
         super().__init__(path)
 
     def _append_event(self, conn, goal_id, kind, payload):
@@ -164,25 +169,31 @@ class HostStore(KapiStore):
                     raise ConflictError("parent revision changed")
             if self.approval_id:
                 row = conn.execute(
-                    """SELECT g.revision, a.status, g.contract_json, g.execution_runtime FROM goals g
-                    JOIN human_approvals a ON g.goal_id=a.goal_id WHERE a.approval_id=?""",
+                    """SELECT g.revision, a.status, a.decision_idempotency_key, g.contract_json, g.execution_runtime
+                    FROM goals g JOIN human_approvals a ON g.goal_id=a.goal_id WHERE a.approval_id=?""",
                     (self.approval_id,),
                 ).fetchone()
                 if not row:
                     raise NotFoundError("approval not found")
                 if row["status"] != "pending":
-                    raise ConflictError(f"approval already decided ({row['status']})")
-                if self.expected_revision is None and (
-                    row["contract_json"]
-                    or self.host != "cli"
-                    or (row["execution_runtime"] == "orca")
-                ):
-                    raise ConflictError("approval requires --revision from goal show")
-                if (
-                    self.expected_revision is not None
-                    and self.expected_revision != row["revision"]
-                ):
-                    raise ConflictError("stale approval revision")
+                    # Allow matching idempotent replay to pass through to decide_approval()
+                    if not (
+                        self.idempotency_key is not None
+                        and row["decision_idempotency_key"] == self.idempotency_key
+                    ):
+                        raise ConflictError(f"approval already decided ({row['status']})")
+                else:
+                    if self.expected_revision is None and (
+                        row["contract_json"]
+                        or self.host != "cli"
+                        or (row["execution_runtime"] == "orca")
+                    ):
+                        raise ConflictError("approval requires --revision from goal show")
+                    if (
+                        self.expected_revision is not None
+                        and self.expected_revision != row["revision"]
+                    ):
+                        raise ConflictError("stale approval revision")
             yield conn
 
     def viewed(self, goal_id, operation):

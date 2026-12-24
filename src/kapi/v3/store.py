@@ -473,9 +473,18 @@ class KapiStore:
                         except sqlite3.OperationalError as exc:
                             if "duplicate column name" not in str(exc).lower():
                                 raise
-                # Only sync Orca tables when already installed (zero schema change on legacy/local DBs).
+                apr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(human_approvals)").fetchall()}
+                if "decision_idempotency_key" not in apr_cols:
+                    try:
+                        conn.execute("ALTER TABLE human_approvals ADD COLUMN decision_idempotency_key TEXT")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+                # Only sync Orca & Outbox tables when already installed (zero new tables on legacy DB open).
                 if self._has_orca_tables_in_conn(conn):
                     self._ensure_orca_tables_in_conn(conn)
+                if self._has_outbox_tables_in_conn(conn):
+                    self._ensure_outbox_tables_in_conn(conn)
                 policy.migrate(conn)
                 from . import remember
                 remember.install(conn)
@@ -494,6 +503,8 @@ class KapiStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            if not self._has_outbox_tables_in_conn(conn):
+                self._ensure_outbox_tables_in_conn(conn)
             yield conn
             conn.execute("COMMIT;")
         except Exception:
@@ -4298,6 +4309,8 @@ class KapiStore:
         add_daily_budget_usd: float = 0.0,
         add_max_rounds: int = 0,
         retry_failed_tasks: bool = False,
+        expected_revision: int | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         if decision not in ("approved", "rejected"):
             raise ValueError("decision must be 'approved' or 'rejected'")
@@ -4307,6 +4320,11 @@ class KapiStore:
             raise ValueError("budget increments must be >= 0")
         if int(add_max_rounds) < 0:
             raise ValueError("add_max_rounds must be >= 0")
+        clean_idem = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else None
+        )
         now = _utc_now()
         with self._tx() as conn:
             row = conn.execute(
@@ -4315,7 +4333,22 @@ class KapiStore:
             if row is None:
                 raise NotFoundError(f"approval not found: {approval_id}")
             if row["status"] != "pending":
+                if (
+                    clean_idem is not None
+                    and row["decision_idempotency_key"] == clean_idem
+                    and row["status"] == decision
+                ):
+                    out = dict(row)
+                    out["details"] = json.loads(out.pop("details_json"))
+                    out["idempotent_replay"] = True
+                    return out
                 raise ConflictError(f"approval {approval_id} already decided ({row['status']})")
+            orig_goal_row = conn.execute(
+                "SELECT phase, blocked_code, revision FROM goals WHERE goal_id = ?", (row["goal_id"],)
+            ).fetchone()
+            if expected_revision is not None:
+                if orig_goal_row is None or int(orig_goal_row["revision"]) != int(expected_revision):
+                    raise ConflictError("stale approval revision")
             if resume_goal and decision == "approved":
                 grow = conn.execute(
                     "SELECT phase, rounds_completed, max_rounds FROM goals WHERE goal_id = ?",
@@ -4352,19 +4385,16 @@ class KapiStore:
                         raise ConflictError(
                             f"cannot resume goal {row['goal_id']} while committed spend still exceeds budget cap"
                         )
-            orig_goal_row = conn.execute(
-                "SELECT phase, blocked_code, revision FROM goals WHERE goal_id = ?", (row["goal_id"],)
-            ).fetchone()
             orig_phase_dec = str(orig_goal_row["phase"]) if orig_goal_row is not None else ""
             orig_blocked_dec = str(orig_goal_row["blocked_code"] or "") if orig_goal_row is not None else ""
             orig_rev_dec = int(orig_goal_row["revision"]) if orig_goal_row is not None else 0
             conn.execute(
                 """
                 UPDATE human_approvals
-                SET status = ?, decision_note = ?, decided_at = ?
+                SET status = ?, decision_note = ?, decided_at = ?, decision_idempotency_key = ?
                 WHERE approval_id = ?
                 """,
-                (decision, note, now, approval_id),
+                (decision, note, now, clean_idem, approval_id),
             )
             if decision == "approved" and (
                 add_total_budget_usd > 0 or add_daily_budget_usd > 0 or int(add_max_rounds) > 0
@@ -4494,6 +4524,253 @@ class KapiStore:
             for r in rows:
                 d = dict(r)
                 d["payload"] = json.loads(d.pop("payload_json"))
+                out.append(d)
+            return out
+
+    # ── Transactional Notification Outbox (Tier 1 Always-On) ─────────────
+
+    @staticmethod
+    def _has_outbox_tables_in_conn(conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notification_outbox'"
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _ensure_outbox_tables_in_conn(conn: sqlite3.Connection) -> None:
+        """Lazily install notification_outbox + ACID triggers + writer-version guards."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notification_outbox (
+                outbox_id TEXT PRIMARY KEY,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                goal_id TEXT NOT NULL,
+                approval_id TEXT,
+                event_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at REAL NOT NULL,
+                lease_token TEXT,
+                lease_expires_at REAL,
+                last_error TEXT,
+                sent_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_outbox_due ON notification_outbox(status, next_attempt_at)"
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_outbox_approval_insert
+            AFTER INSERT ON human_approvals
+            WHEN NEW.status = 'pending'
+            BEGIN
+                INSERT OR IGNORE INTO notification_outbox (
+                    outbox_id, dedupe_key, goal_id, approval_id, event_kind,
+                    payload_json, status, attempts, next_attempt_at,
+                    created_at, updated_at
+                ) VALUES (
+                    'ntf-' || lower(hex(randomblob(6))),
+                    'approval:' || NEW.approval_id,
+                    NEW.goal_id,
+                    NEW.approval_id,
+                    'approval.pending',
+                    json_object(
+                        'goal_id', NEW.goal_id,
+                        'approval_id', NEW.approval_id,
+                        'kind', NEW.kind,
+                        'title', NEW.title
+                    ),
+                    'pending',
+                    0,
+                    NEW.created_at,
+                    NEW.created_at,
+                    NEW.created_at
+                );
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_outbox_goal_phase
+            AFTER UPDATE OF phase ON goals
+            WHEN NEW.phase != OLD.phase
+             AND NEW.phase IN ('verified', 'aborted', 'needs_human', 'paused_budget', 'blocked', 'awaiting_coordinator')
+            BEGIN
+                INSERT OR IGNORE INTO notification_outbox (
+                    outbox_id, dedupe_key, goal_id, approval_id, event_kind,
+                    payload_json, status, attempts, next_attempt_at,
+                    created_at, updated_at
+                ) VALUES (
+                    'ntf-' || lower(hex(randomblob(6))),
+                    'phase:' || NEW.goal_id || ':' || NEW.revision || ':' || NEW.phase,
+                    NEW.goal_id,
+                    NULL,
+                    'goal.' || NEW.phase,
+                    json_object(
+                        'goal_id', NEW.goal_id,
+                        'title', NEW.title,
+                        'phase', NEW.phase,
+                        'prev_phase', OLD.phase,
+                        'revision', NEW.revision,
+                        'blocked_code', COALESCE(NEW.blocked_code, '')
+                    ),
+                    'pending',
+                    0,
+                    NEW.updated_at,
+                    NEW.updated_at,
+                    NEW.updated_at
+                );
+            END
+            """
+        )
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version in (policy.WRITER_VERSION, policy.SERIES_VERSION):
+            check = _legacy.SQL_SERIES_FN if version == policy.SERIES_VERSION else _legacy.SQL_WRITER_FN
+            tbl = "notification_outbox"
+            for op in ("INSERT", "UPDATE", "DELETE"):
+                if version == policy.SERIES_VERSION:
+                    conn.execute(f"DROP TRIGGER IF EXISTS writer{policy.WRITER_VERSION}_{tbl}_{op}")
+                trig_name = f"writer{version}_{tbl}_{op}"
+                existing = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                    (trig_name,),
+                ).fetchone()
+                if existing and existing["sql"] and check not in existing["sql"]:
+                    conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
+                conn.execute(
+                    f"""CREATE TRIGGER IF NOT EXISTS {trig_name}
+                        BEFORE {op} ON {tbl} WHEN {check}() != {version}
+                        BEGIN SELECT RAISE(ABORT,'requires Kapi writer {version}'); END"""
+                )
+
+    def claim_due_notifications(
+        self,
+        *,
+        limit: int = 20,
+        lease_sec: float = 60.0,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim due outbox rows (pending or expired-sending) with a fresh lease token."""
+        now = float(now_ts) if now_ts is not None else _utc_now()
+        lease_exp = now + max(1.0, float(lease_sec))
+        claimed: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM notification_outbox
+                WHERE (status = 'pending' AND next_attempt_at <= ?)
+                   OR (status = 'sending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
+                ORDER BY created_at ASC, outbox_id ASC
+                LIMIT ?
+                """,
+                (now, now, max(1, int(limit))),
+            ).fetchall()
+            for r in rows:
+                token = f"nlease-{uuid.uuid4().hex[:12]}"
+                cur = conn.execute(
+                    """
+                    UPDATE notification_outbox
+                    SET status = 'sending',
+                        attempts = attempts + 1,
+                        lease_token = ?,
+                        lease_expires_at = ?,
+                        updated_at = ?
+                    WHERE outbox_id = ? AND status = ?
+                    """,
+                    (token, lease_exp, now, r["outbox_id"], r["status"]),
+                )
+                if cur.rowcount == 1:
+                    d = dict(r)
+                    d["status"] = "sending"
+                    d["attempts"] = int(r["attempts"]) + 1
+                    d["lease_token"] = token
+                    d["lease_expires_at"] = lease_exp
+                    d["payload"] = json.loads(d.pop("payload_json") or "{}")
+                    claimed.append(d)
+        return claimed
+
+    def mark_notification_sent(
+        self, outbox_id: str, *, lease_token: str, now_ts: float | None = None
+    ) -> bool:
+        now = float(now_ts) if now_ts is not None else _utc_now()
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE notification_outbox
+                SET status = 'sent', sent_at = ?, lease_token = NULL,
+                    lease_expires_at = NULL, last_error = NULL, updated_at = ?
+                WHERE outbox_id = ? AND status = 'sending' AND lease_token = ?
+                """,
+                (now, now, outbox_id, lease_token),
+            )
+            return cur.rowcount == 1
+
+    def mark_notification_retry(
+        self,
+        outbox_id: str,
+        *,
+        lease_token: str,
+        error: str,
+        retry_delay_sec: float = 15.0,
+        max_attempts: int = 12,
+        now_ts: float | None = None,
+    ) -> bool:
+        now = float(now_ts) if now_ts is not None else _utc_now()
+        err_clean = (error or "delivery_failed")[:500]
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM notification_outbox WHERE outbox_id = ? AND status = 'sending' AND lease_token = ?",
+                (outbox_id, lease_token),
+            ).fetchone()
+            if row is None:
+                return False
+            is_dead = int(row["attempts"]) >= max(1, int(max_attempts))
+            new_status = "dead" if is_dead else "pending"
+            next_at = now if is_dead else (now + max(1.0, float(retry_delay_sec)))
+            cur = conn.execute(
+                """
+                UPDATE notification_outbox
+                SET status = ?, next_attempt_at = ?, lease_token = NULL,
+                    lease_expires_at = NULL, last_error = ?, updated_at = ?
+                WHERE outbox_id = ? AND status = 'sending' AND lease_token = ?
+                """,
+                (new_status, next_at, err_clean, now, outbox_id, lease_token),
+            )
+            return cur.rowcount == 1
+
+    def list_notifications(
+        self,
+        goal_id: str | None = None,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if goal_id:
+            clauses.append("goal_id = ?")
+            params.append(goal_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._ro() as conn:
+            if not self._has_outbox_tables_in_conn(conn):
+                return []
+            rows = conn.execute(
+                f"SELECT * FROM notification_outbox {where} ORDER BY created_at DESC, outbox_id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["payload"] = json.loads(d.pop("payload_json") or "{}")
                 out.append(d)
             return out
 

@@ -35,6 +35,7 @@ _BIN_CHECKS: tuple[tuple[str, bool], ...] = (
     ("codex", False),
     ("claude", False),
     ("jq", False),
+    ("sg", False),
 )
 
 # 可执行文件状态：required 缺失记 "missing"，可选缺失记 "warn"

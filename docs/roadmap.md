@@ -104,3 +104,23 @@
 - **子仓独立自治 + 跨仓联合只读终验**：每个子仓沿用既有经过 4 故障点验证的单仓 v3 Goal、worktree 隔离、Orca 并行与串行 Merge Queue；当各子仓到达候选提交后，Coordinator 在隔离只读目录集上挂载不可变 `{repo_key -> candidate_sha}` 清单执行**跨仓只读联审与跨仓验证配方**，全部通过后产出复合 Checkpoint（显式持久化部分晋升与补偿恢复状态）。
 - **防膨胀硬门槛**：`store.py` 净增 ≤ 100 行、`daemon.py` 净增 ≤ 120 行、`router.py` 净增 ≤ 50 行；核心逻辑隔离在独立新模块中。
 - **可选扩展（按实证决定）**：仅当 Orca 补齐只读沙箱、成员固定、完整单员计费与确认全停 7 项证据后，再评估实现独立的 `collaboration.py::Host` 跑 `solo/relay/swarm` A/B/C 对照。
+
+## 1.3 · 零依赖常驻控制面、手机接管与全宿主可视化（Tier 1 已落地）
+
+坚持 **「零外部基础设施依赖（单文件 SQLite 开箱即用）+ 一键升维常驻个人服务器（Mac Mini / VPS）+ 手机闭环接管」**，不为了纸面参数强行引入 PostgreSQL 17 集群：
+
+### Tier 1（v1.3.0 已交付 · 0 外部依赖）
+- **SQLite Transactional Outbox 与事务内审批围栏（`store.py`）**：通过 `notification_outbox` 表与 ACID 触发器（`trg_outbox_approval_insert`、`trg_outbox_goal_phase`）保证每次待审批与 Goal 终态/阻塞转换在同事务落盘；将 `expected_revision` 与 `idempotency_key` 幂等重放保护直接下沉进 `KapiStore.decide_approval()`（防旧通知误批、防双击重复追加预算）。
+- **零依赖移动端推送与外部失联监控（`notifications.py`）**：纯 Python 标准库实现 `ntfy`、飞书（Lark）HMAC-SHA256 签名卡片与通用 HMAC Webhook 投递，支持同批次审批/阶段告警聚合、断网指数退避补发与 `HeartbeatMonitor`（Dead Man's Switch，常驻机断电 3 分钟外部告警）。
+- **认证移动优先 Mission Control 控制面（`control_plane.py`）**：零 CDN、仅 DOM `textContent` 防 XSS、Token 仅存 `sessionStorage`；强制 `hmac.compare_digest` Bearer 认证、`X-Kapi-Action: 1` CSRF 护栏、远端预算增幅上限与可信状态/不可信上下文视觉隔离；默认拒绝 `0.0.0.0`/公网裸奔（仅放通 loopback 与 Tailscale `100.64.0.0/10` / RFC1918 私网）。
+- **Mac Mini 常驻服务与单实例锁（`always_on.py` + `kapi serve` / `kapi notify` / `kapi service`）**：`DaemonLock`（`fcntl.flock`）防重复 daemon 撞库；无明文密钥的 `launchd` plist 生成/安装（兼附 `systemd` 与 `docker-compose` 模板）；全宿主默认输出实时 stderr 进度流（消灭黑盒 `Empty log`），并提供显式隔离态 `--allow-kapi-source-edits` 自举授权。
+
+### 全宿主原生 Subagent / Swarm 可视化（v1.3.0 已交付 · 双模式并存）
+- **模式 1 · 前台交互 Host-Native Subagent / Swarm 驱动（`host_driver.py` + `kapi task {next,checkout,heartbeat,submit,abort}`）**：控制反转，让 **Antigravity（`invoke_subagent`/`swarm`）、Codex（原生 subagent）、Claude Code（`Agent`/Teams）** 的宿主协调者站在顶层拉起原生子 Agent（在宿主聊天界面 100% 渲染原生机器人子 Agent 卡片、实时 token 与并发进度），Kapi 退居零信任权威 CLI 负责 DAG 不相交并发选择、隔离 worktree、`$KAPI_SCRATCH_DIR` 清理、`.kapi-spec/` 防篡改、独立 Oracle、跨厂商只读复审与串行 Merge Queue CAS 晋升。
+- **模式 2 · 后台常驻抗合盖（`kapi serve` / `kapi service`）与 Orca 双向投影（`--runtime orca`）**：过夜/合盖走 Mac Mini 常驻 daemon + 实时 stderr 进度流 + `ntfy`/飞书 Outbox 推送 + 手机 Mission Control 审批；Orca 终端内继续保持双向 UI 投影。
+
+### Tier 2（按需扩展 · 勿提前捆绑）：单 SQLite 大脑 + 跨机算力执行
+- 当单台 Mac Mini/VPS 算力不足或特定仓库需要 Linux/GPU 环境时，保留单写者 SQLite 控制面，通过认证 HTTP/SSH 或 Orca 远端环境实现 `Claim → 远端临时 Checkout → 回传 Candidate Commit/Bundle → 控制面独立复验 Oracle & Promote`（远端 Worker 永不直连数据库）。
+
+### Tier 3（仅硬指标触发才立项）：PostgreSQL 分布式控制面
+- 仅当出现以下硬性前提之一时才启动 PG 迁移：① 多控制面节点主动双活 + RTO ≤ 5 分钟自动故障转移；② 多租户 SaaS 集中权限与 SLA；③ 排除 LLM/Git/Oracle 瓶颈后，实测 SQLite 写排队 P95 > 100ms 或 `SQLITE_BUSY` 失败率 > 0.1%。

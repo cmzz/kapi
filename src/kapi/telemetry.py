@@ -158,6 +158,22 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
         "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
         "phase", "error", "cumulative_ms", "budget_ms",
     }),
+    # Project Check Ratchet（change: project-check-ratchet）：项目级确定性检查生命周期事件
+    "check.proposed": frozenset({
+        "proj_key", "check_id", "layer", "engine", "category",
+    }),
+    "check.proven": frozenset({
+        "proj_key", "check_id", "layer", "engine", "proof_mode", "passed", "median_ms",
+    }),
+    "check.promoted": frozenset({
+        "proj_key", "check_id", "layer", "engine", "recipe_name",
+    }),
+    "check.retired": frozenset({
+        "proj_key", "check_id", "status", "reason", "superseded_by",
+    }),
+    "check.caught": frozenset({
+        "proj_key", "check_id", "layer", "engine", "duration_ms",
+    }),
 }
 
 # token 估算系数：bytes / 4 ≈ tokens（OpenAI/Anthropic tokenizer 在中英混合文本上的中位数）。

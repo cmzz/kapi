@@ -37,6 +37,7 @@ from . import (
     schema as _schema,
     state as _state,
     telemetry as _telemetry,
+    check_tampering as _check_tampering,
     test_tampering as _test_tampering,
     trend as _trend,
     verify as _verify,
@@ -2007,6 +2008,45 @@ def _test_tampering_gate_and_finalize(
                 "detail": str(exc),
                 **extras,
             }
+        try:
+            check_weakening = _check_tampering.detect_weakening(p.repo_root, baseline_ref, commit)
+        except _check_tampering.CheckTamperingError as exc:
+            _do_phase_exit(
+                p, seq, phase,
+                status="failed",
+                extra={"reason": "check-tampering-range-unreadable", "detail": str(exc)},
+                progress_updates=failure_progress_updates,
+            )
+            return {
+                "ok": False,
+                "seq": seq,
+                "error": "check-tampering-range-unreadable",
+                "detail": str(exc),
+                **extras,
+            }
+        if check_weakening:
+            retire_ack_val = parsed.get("check_retire_ack")
+            retire_acks: list[dict] = []
+            if isinstance(retire_ack_val, str) and retire_ack_val.strip():
+                try:
+                    retire_acks = _check_tampering.load_retire_ack(Path(retire_ack_val))
+                except (_check_tampering.CheckTamperingError, OSError, json.JSONDecodeError):
+                    retire_acks = []
+            uncovered_checks = _check_tampering.uncovered_weakening(check_weakening, retire_acks)
+            if uncovered_checks:
+                _do_phase_exit(
+                    p, seq, phase,
+                    status="failed",
+                    extra={"reason": "check-tampering-detected", "findings": uncovered_checks},
+                    progress_updates=failure_progress_updates,
+                )
+                return {
+                    "ok": False,
+                    "seq": seq,
+                    "error": "check-tampering-detected",
+                    "findings": uncovered_checks,
+                    **extras,
+                }
     elif baseline_absent_degrade_allowed:
         # 基线缺失（baseline-absent）：design.md 认定的唯一允许降级放行情形
         # （implement phase_enter_head 捕获失败）。留下可观察记录

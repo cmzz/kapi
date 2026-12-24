@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from .store import KapiStore
 
 
-EXTERNAL_KINDS = frozenset({"t3", "handoff", "orca"})
+EXTERNAL_KINDS = frozenset({"t3", "handoff", "orca", "host_native"})
 
 
 def is_external_kind(kind: str | None) -> bool:
@@ -103,6 +103,23 @@ class _HandoffBackend:
         return None
 
 
+class _HostNativeBackend:
+    kind = "host_native"
+
+    def recover_attempt(
+        self,
+        store: KapiStore,
+        goal: dict[str, Any],
+        attempt: dict[str, Any],
+        *,
+        profiles: dict[str, _router.ModelProfile] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        # Host-native subagents submit explicitly via `kapi task submit`; expired leases
+        # are cleaned up uniformly by reconcile_goal.
+        return None
+
+
 _BUILTINS_LOADED = False
 
 
@@ -113,6 +130,7 @@ def _ensure_builtin_backends() -> None:
     _BUILTINS_LOADED = True
     register_backend(_T3Backend())
     register_backend(_HandoffBackend())
+    register_backend(_HostNativeBackend())
     from . import orca_worker
 
     register_backend(orca_worker.OrcaBackend())
@@ -166,6 +184,10 @@ def handle_expired_external_attempt(
         from . import orca_worker
 
         return orca_worker.expire_orca_attempt(store, goal, attempt, client=orca_client)
+    if kind == "host_native":
+        from . import host_driver
+
+        host_driver._destroy_tracked_scratch(store.db_path, aid, require_tracked=False)
     sent = attempt["status"] == "running"
     reason = "external_result_unknown" if sent else "external_not_dispatched"
     store.fail_attempt(

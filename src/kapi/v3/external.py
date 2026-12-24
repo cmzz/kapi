@@ -206,6 +206,8 @@ def _seal_external(store, goal, att):
     repo = Path(goal["repo_root"])
     tree = _check_tree(goal, att)
     if goal["contract"]:
+        if goal["contract"].get("allow_kapi_source_edits"):
+            contracts.assert_external_kapi_install(repo)
         contracts.remove_snapshot(goal["contract"], tree)
         for args in (
             ["diff", "--no-renames", "--name-only", "-z", base, "--"],

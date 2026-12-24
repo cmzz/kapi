@@ -1,8 +1,15 @@
 version = 1
 
 [[check]]
-name = "v130-regression-and-feature-suite"
-argv = ["uv", "run", "python", "scripts/verify_v130.py"]
-timeout_sec = 300
+name = "ratchet-kapi-invariants"
+argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "tests/test_version_consistency.py"]
+timeout_sec = 60
 required = true
-protect_paths = ["scripts/verify_v130.py"]
+protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]
+
+[[check]]
+name = "v130-always-on-suite"
+argv = ["uv", "run", "pytest", "-q", "tests/test_v130_always_on_and_cli.py", "tests/test_v130_control_plane.py", "tests/test_v130_host_driver.py", "tests/test_v130_notifications.py", "tests/test_v130_outbox_and_approvals.py"]
+timeout_sec = 120
+required = true
+protect_paths = ["tests/test_v130_always_on_and_cli.py", "tests/test_v130_control_plane.py", "tests/test_v130_host_driver.py", "tests/test_v130_notifications.py", "tests/test_v130_outbox_and_approvals.py"]
