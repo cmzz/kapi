@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -46,7 +47,12 @@ from .pipeline import (
     _parse_and_validate_result_line,
     _portable_timeout_bin,
 )
-from .schema import SPEC_REVIEW_SCHEMA, ensure_schema
+from .schema import (
+    SPEC_CROSS_REPO_REVIEW_SCHEMA,
+    SPEC_REVIEW_SCHEMA,
+    ensure_schema,
+    to_codex_strict_schema,
+)
 from .verify import check_routing, resolve_review_engine
 
 
@@ -115,41 +121,296 @@ def _find_claude_bin(override: str | None = None) -> str:
 
 
 # ============================================================
-# parse_spec_review（纯函数，tasks 3.4）
+# parse_spec_review（纯函数 + 确定性 Anchor/Noise 过滤门）
 # ============================================================
 
+_ANCHOR_HINT_RE = re.compile(
+    r"(?:Requirement:|Scenario:|`[^`]+\.[A-Za-z0-9_]+(?::\d+)?`|[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+:\d+)"
+)
 
-def parse_spec_review(review_json: dict) -> dict:
+
+def _git_repo_snapshot(repo_path: Path) -> tuple[str, str, str]:
+    """Return content-sensitive ``(head_sha, full_porcelain_including_ignored, content_digest)``.
+
+    Fail-closed on non-Git paths or Git command failures, and hashes modified,
+    untracked, and ignored file contents so rewriting an already-dirty file or
+    creating an ignored artifact cannot evade detection.
+    """
+    import hashlib
+
+    rp = Path(repo_path).resolve()
+    head = subprocess.run(
+        ["git", "-C", str(rp), "-c", "core.hooksPath=/dev/null", "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    st = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(rp),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "--ignored=matching",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    diff_p = subprocess.run(
+        ["git", "-C", str(rp), "-c", "core.hooksPath=/dev/null", "diff", "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    if head.returncode != 0 or st.returncode != 0 or diff_p.returncode != 0:
+        raise ValueError(f"extra_repo_git_snapshot_failed:{rp}")
+
+    h = hashlib.sha256()
+    h.update(diff_p.stdout or b"")
+    for line in sorted(st.stdout.splitlines()):
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        rel = line[3:]
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1]
+        if code in ("??", "!!") or code[1] != " ":
+            target = rp / rel
+            h.update(code.encode("utf-8") + b":" + rel.encode("utf-8") + b"\0")
+            try:
+                if target.is_symlink():
+                    h.update(b"SYMLINK:" + os.readlink(target).encode("utf-8"))
+                elif target.is_file():
+                    h.update(target.read_bytes())
+                elif target.is_dir():
+                    for child in sorted(target.rglob("*")):
+                        if ".git" in child.parts:
+                            continue
+                        crel = child.relative_to(rp).as_posix()
+                        h.update(b"DIRENT:" + crel.encode("utf-8") + b"\0")
+                        if child.is_symlink():
+                            h.update(b"SYMLINK:" + os.readlink(child).encode("utf-8"))
+                        elif child.is_file():
+                            h.update(child.read_bytes())
+            except OSError as exc:
+                raise ValueError(f"extra_repo_file_unreadable:{rel}:{exc}") from exc
+    return (head.stdout.strip(), st.stdout, h.hexdigest())
+
+
+def _discover_workspace_extra_repos(repo_root: Path) -> list[Path]:
+    """Auto-discover sibling peer repos from a parent ``.kapi/workspace.toml`` when present.
+
+    Supports both canonical ``[[repo]]`` list schema (``kapi workspace init``) and
+    legacy ``[repos.<key>]`` dict schema, probing both the logical parent (before
+    symlink resolution) and the resolved parent.
+    """
+    import tomllib
+
+    raw_root = Path(repo_root)
+    resolved_self = raw_root.resolve()
+    candidates = [raw_root.parent / ".kapi" / "workspace.toml"]
+    res_ws = resolved_self.parent / ".kapi" / "workspace.toml"
+    if res_ws not in candidates:
+        candidates.append(res_ws)
+    ws_file = next((c for c in candidates if c.is_file()), None)
+    if ws_file is None:
+        return []
+    try:
+        data = tomllib.loads(ws_file.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    ws_root = ws_file.parent.parent
+    entries: list = []
+    if isinstance(data.get("repo"), list):
+        entries.extend(data["repo"])
+    repos_val = data.get("repos")
+    if isinstance(repos_val, list):
+        entries.extend(repos_val)
+    elif isinstance(repos_val, dict):
+        entries.extend(repos_val.values())
+
+    peers: list[Path] = []
+    for entry in entries:
+        raw_p = entry.get("path") if isinstance(entry, dict) else (entry if isinstance(entry, str) else "")
+        if not raw_p:
+            continue
+        p_obj = Path(raw_p).expanduser()
+        cand = p_obj.resolve() if p_obj.is_absolute() else (ws_root / p_obj).resolve()
+        if cand != resolved_self and cand.is_dir() and cand not in peers:
+            peers.append(cand)
+    return peers
+
+
+def _resolve_anchor_file(
+    raw_file: str,
+    *,
+    repo_root: Path | None,
+    change_dir: Path | None,
+    extra_repos: list[Path] | tuple[Path, ...] | None,
+) -> bool:
+    """Return True if ``raw_file`` resolves to an actual existing path inside the repo, change, or extra repos."""
+    cleaned = (raw_file or "").strip()
+    if not cleaned or cleaned in ("-", "N/A", "none"):
+        return False
+    # Strip optional :line suffix if a model embedded it in `file`
+    if ":" in cleaned and cleaned.rsplit(":", 1)[1].split("-", 1)[0].isdigit():
+        cleaned = cleaned.rsplit(":", 1)[0]
+    p_rel = Path(cleaned)
+
+    def _exists_within(base: Path, rel: Path) -> bool:
+        base_res = base.resolve()
+        try:
+            cand = (base_res / rel).resolve()
+        except OSError:
+            return False
+        return cand.is_relative_to(base_res) and cand.exists()
+
+    if p_rel.is_absolute():
+        resolved = p_rel.resolve()
+        roots = [r.resolve() for r in (repo_root, change_dir, *(extra_repos or ())) if r is not None]
+        return resolved.exists() and any(resolved.is_relative_to(rt) for rt in roots)
+    for base in (repo_root, change_dir):
+        if base is not None and _exists_within(base, p_rel):
+            return True
+    for er in extra_repos or ():
+        if _exists_within(er, p_rel):
+            return True
+        prefix = er.name + "/"
+        if cleaned.startswith(prefix) and _exists_within(er, Path(cleaned[len(prefix):])):
+            return True
+    return False
+
+
+def _has_concrete_anchor(
+    finding: dict,
+    *,
+    repo_root: Path | None,
+    change_dir: Path | None,
+    extra_repos: list[Path] | tuple[Path, ...] | None,
+) -> tuple[bool, str]:
+    """Deterministically verify whether a finding has a real file/line or spec anchor."""
+    raw_file = str(finding.get("file") or "").strip()
+    raw_anchor = str(finding.get("anchor") or "").strip()
+    detail = str(finding.get("detail") or "")
+    has_roots = any(x is not None for x in (repo_root, change_dir)) or bool(extra_repos)
+
+    if raw_file and raw_file not in ("-", "N/A", "none"):
+        if has_roots:
+            if _resolve_anchor_file(
+                raw_file, repo_root=repo_root, change_dir=change_dir, extra_repos=extra_repos
+            ):
+                return True, "resolved_file"
+            return False, "nonexistent_file_anchor"
+        return True, "declared_file"
+
+    if raw_anchor:
+        if _ANCHOR_HINT_RE.search(raw_anchor):
+            return True, "explicit_anchor"
+        if has_roots and _resolve_anchor_file(
+            raw_anchor, repo_root=repo_root, change_dir=change_dir, extra_repos=extra_repos
+        ):
+            return True, "resolved_explicit_anchor"
+
+    if _ANCHOR_HINT_RE.search(detail):
+        return True, "detail_anchor"
+    return False, "missing_anchor"
+
+
+def parse_spec_review(
+    review_json: dict,
+    *,
+    repo_root: Path | None = None,
+    change_dir: Path | None = None,
+    extra_repos: list[Path] | tuple[Path, ...] | None = None,
+    filter_noise: bool = False,
+) -> dict:
     """从 spec review JSON 派生指标。纯函数。
 
-    与既有 ``review.parse_review`` 的差异：blocking 只看 ``severity``
-    （spec finding 无 ``in_scope`` 概念，见 change design.md D2）。
+    当 ``filter_noise=True`` 时启用确定性 Anchor+Noise 过滤门：
+    - 去重重复 finding；
+    - ``defect_type == "style-noise"`` 或无有效锚点/指向不存在文件的 ``high`` finding 归类为
+      ``noise_findings``（不计入 ``blocking``，不白耗 ``max_rounds``）；
+    - 无锚点的 ``critical`` finding 绝不静默丢弃：保留在 ``blocking_findings`` 并同时记入
+      ``escalation_findings`` 供定向补证或人工升级（防误杀真 P0）。
     """
     findings = review_json.get("findings") or []
     if not isinstance(findings, list):
         raise ValueError("spec review findings 必须是数组")
 
     blocking_list: list[dict] = []
+    noise_list: list[dict] = []
+    escalation_list: list[dict] = []
     advisory_count = 0
     categories: list[str] = []
-    seen: set[str] = set()
+    seen_cats: set[str] = set()
+    seen_dedup: set[tuple[str, str, str, str, str]] = set()
 
     for f in findings:
-        sev = f.get("severity")
-        cat = f.get("category")
+        sev = str(f.get("severity") or "")
+        cat = str(f.get("category") or "")
+        if filter_noise and sev != "critical":
+            dedup_key = (
+                sev,
+                cat,
+                str(f.get("file") or "").strip(),
+                str(f.get("line_range") or "").strip(),
+                " ".join(str(f.get("title") or "").strip().lower().split()),
+            )
+            if dedup_key in seen_dedup:
+                continue
+            seen_dedup.add(dedup_key)
+
         if sev in BLOCKING_SEVERITIES:
+            if filter_noise:
+                defect_type = str(f.get("defect_type") or "").strip().lower()
+                anchored, anchor_reason = _has_concrete_anchor(
+                    f, repo_root=repo_root, change_dir=change_dir, extra_repos=extra_repos
+                )
+                # Critical severity is processed BEFORE style-noise demotion so a real P0
+                # can never be silently dropped even if mislabeled as style-noise or unanchored.
+                if sev == "critical":
+                    if not anchored or defect_type == "style-noise":
+                        reason = "style_noise_labeled_critical" if defect_type == "style-noise" else anchor_reason
+                        tagged = {**f, "_needs_anchor_clarification": True, "_anchor_reason": reason}
+                        blocking_list.append(tagged)
+                        escalation_list.append(tagged)
+                    else:
+                        blocking_list.append(f)
+                    if cat and cat not in seen_cats:
+                        seen_cats.add(cat)
+                        categories.append(cat)
+                    continue
+                if defect_type == "style-noise":
+                    noise_list.append({**f, "_noise_reason": "style-noise"})
+                    continue
+                if not anchored:
+                    noise_list.append({**f, "_noise_reason": anchor_reason})
+                    continue
+
             blocking_list.append(f)
-            if cat and cat not in seen:
-                seen.add(cat)
+            if cat and cat not in seen_cats:
+                seen_cats.add(cat)
                 categories.append(cat)
         else:
             advisory_count += 1
 
     blocking_list.sort(key=lambda x: x.get("id", ""))
+    noise_list.sort(key=lambda x: x.get("id", ""))
+    escalation_list.sort(key=lambda x: x.get("id", ""))
+    eff_verdict = review_json.get("verdict")
+    if filter_noise and not blocking_list and noise_list and eff_verdict == "changes-requested":
+        eff_verdict = "passed-with-advisory"
     return {
-        "verdict": review_json.get("verdict"),
+        "verdict": eff_verdict,
         "blocking": len(blocking_list),
         "advisory": advisory_count,
+        "filtered_noise_count": len(noise_list),
+        "noise_findings": noise_list,
+        "escalation_findings": escalation_list,
         "blocking_categories": categories,
         "blocking_findings": blocking_list,
     }
@@ -752,8 +1013,27 @@ def spec_fix_run(
             "detail": str(e),
         }
 
+    prev_meta_path = base / f"round-{prev_round}.spec-review.meta.json"
+    fix_extra_repos = _discover_workspace_extra_repos(p.repo_root)
+    fix_filter_noise = True
+    if prev_meta_path.is_file():
+        try:
+            meta = json.loads(prev_meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta.get("extra_repos"), list):
+                fix_extra_repos = [Path(r) for r in meta["extra_repos"] if isinstance(r, str)]
+            if isinstance(meta.get("filter_noise"), bool):
+                fix_filter_noise = meta["filter_noise"]
+        except (OSError, json.JSONDecodeError):
+            pass
+
     try:
-        parsed = parse_spec_review(prev_review)
+        parsed = parse_spec_review(
+            prev_review,
+            repo_root=p.repo_root,
+            change_dir=_change_dir(p.repo_root, change_id),
+            extra_repos=fix_extra_repos,
+            filter_noise=fix_filter_noise,
+        )
     except ValueError as e:
         return {
             "ok": False,
@@ -845,6 +1125,7 @@ def _spec_engine_exec(
     engine_bin: str,
     portable_timeout: Path,
     model: str | None = None,
+    extra_dirs: tuple[Path, ...] = (),
 ) -> int:
     """单次引擎调用（codex/claude 二选一）。以函数形式暴露作为 test seam：
 
@@ -860,6 +1141,7 @@ def _spec_engine_exec(
                 events_out=events_out,
                 timeout_sec=timeout_sec,
                 portable_timeout=portable_timeout,
+                extra_dirs=extra_dirs,
             )
         )
     return ClaudeEngine(engine_bin, model=model).run(
@@ -871,22 +1153,38 @@ def _spec_engine_exec(
             events_out=events_out,
             timeout_sec=timeout_sec,
             portable_timeout=portable_timeout,
+            extra_dirs=extra_dirs,
+            readonly=True,
         )
     )
 
 
-def _render_spec_review_focus(change_id: str, change_dir: Path) -> str:
+def _render_spec_review_focus(
+    change_id: str,
+    change_dir: Path,
+    *,
+    extra_repos: list[Path] | tuple[Path, ...] | None = None,
+) -> str:
     """spec review 的 focus 文本：让引擎读 change 目录下 artifact 并给出语义判定。
 
     与 code review 的 focus（diff 驱动）不同，spec review 直接指向 artifact
-    目录——spec 无 diff 作用域概念（D2）。
+    目录——spec 无 diff 作用域概念（D2）。当传入 ``extra_repos`` 时附加只读跨仓契约审查指令。
     """
+    cross_repo_block = ""
+    if extra_repos:
+        repo_lines = "\n".join(f"- `{r}`（只读关联仓，严禁修改任何文件）" for r in extra_repos)
+        cross_repo_block = (
+            f"\n## 只读关联仓（跨仓契约联审）\n\n{repo_lines}\n\n"
+            "除单仓语义外，你必须核对本 change 涉及的 API 字段、错误码、枚举、响应结构与上述关联仓的\n"
+            "消费端/生产端代码是否存在契约断裂；如发现跨仓不匹配，使用 category=`cross-repo-contract`\n"
+            "并锚定真实文件路径与行号（例如 `<peer-repo-name>/path/to/file.ts`）。\n"
+        )
     return f"""你是 OpenSpec change 语义评审专家。请评审 change `{change_id}` 的 artifact。
 
 ## 待评审目录
 
 {change_dir}
-
+{cross_repo_block}
 请阅读该目录下的 proposal.md / design.md / tasks.md / specs/**/spec.md（存在的文件），
 从以下角度评审 spec 的语义质量（不评审代码实现，本 change 尚未实施）：
 
@@ -897,6 +1195,11 @@ def _render_spec_review_focus(change_id: str, change_dir: Path) -> str:
 - deferred-decision：写了"实施时定"等延迟决策措辞
 - contradiction：proposal/design/tasks/specs 之间自相矛盾
 - scope-creep：Non-Goals 声明之外仍暗中扩大范围
+{"- cross-repo-contract：与只读关联仓的接口字段/类型/错误码/行为契约冲突" if extra_repos else ""}
+
+**锚点与去噪硬要求**：
+- 每条 `critical`/`high` finding 必须锚定真实存在的 `file` 与 `line_range`（或明确 Requirement/Scenario 名称），并说明具体失败机制；
+- 纯风格/措辞偏好请标 `defect_type="style-noise"` 或降为 `low`/`medium`，不要用无锚点意见阻塞评审循环。
 
 请输出符合下方 Schema 的单一 JSON 对象，不得包含任何解释性文字。
 """
@@ -916,6 +1219,8 @@ def spec_review_run(
     portable_timeout: Path | None = None,
     gate_runner=subprocess.run,
     validate_runner=subprocess.run,
+    extra_repos: list[Path] | None = None,
+    filter_noise: bool = True,
 ) -> dict:
     """跑完整一轮 spec review。失败与成功均返回 dict（不抛 SystemExit）。
 
@@ -1048,9 +1353,24 @@ def spec_review_run(
         }
 
     # 门 3：LLM 语义评审（贵）
-    focus_text = _render_spec_review_focus(change_id, change_dir)
+    resolved_extra_repos: list[Path] = []
+    if extra_repos is not None:
+        for er in extra_repos:
+            erp = Path(er).resolve()
+            if not erp.is_dir():
+                raise ValueError(f"extra_repo 目录不存在：{er}")
+            if erp != p.repo_root.resolve() and erp not in resolved_extra_repos:
+                resolved_extra_repos.append(erp)
+    else:
+        resolved_extra_repos = _discover_workspace_extra_repos(p.repo_root)
+
+    active_schema = SPEC_CROSS_REPO_REVIEW_SCHEMA if resolved_extra_repos else SPEC_REVIEW_SCHEMA
+    focus_text = _render_spec_review_focus(change_id, change_dir, extra_repos=resolved_extra_repos)
     schema_path = _spec_schema_path(p)
-    ensure_schema(schema_path, SPEC_REVIEW_SCHEMA)
+    ensure_schema(
+        schema_path,
+        to_codex_strict_schema(active_schema) if selected_engine == "codex" else active_schema,
+    )
 
     try:
         pt = _portable_timeout_bin(portable_timeout)
@@ -1067,6 +1387,8 @@ def spec_review_run(
         _emit_failure(gate_failed=None, outcome_reason="dependency_missing", engine=selected_engine)
         return {"ok": False, "change": change_id, "round": round_n, "error": "dependency_missing", "detail": str(e)}
 
+    pre_extra_snaps = {er: _git_repo_snapshot(er) for er in resolved_extra_repos}
+
     attempts = retries + 1
     review_data: dict | None = None
     last_error: str | None = None
@@ -1075,7 +1397,7 @@ def spec_review_run(
             review_path.unlink()
         if events_path.exists():
             events_path.unlink()
-        rc = _spec_engine_exec(
+        exec_kwargs: dict = dict(
             engine_name=selected_engine,
             repo_root=p.repo_root,
             schema_path=schema_path,
@@ -1087,6 +1409,9 @@ def spec_review_run(
             portable_timeout=pt,
             model=spec_review_cfg.claude_model,
         )
+        if resolved_extra_repos:
+            exec_kwargs["extra_dirs"] = tuple(resolved_extra_repos)
+        rc = _spec_engine_exec(**exec_kwargs)
         if rc == 0 and review_path.is_file():
             raw = review_path.read_text(encoding="utf-8")
             try:
@@ -1099,6 +1424,18 @@ def spec_review_run(
             last_error = (
                 f"exit_code={rc}" if rc != 0 else "spec_review_json_missing_after_engine_exit_0"
             )
+
+    # 只读关联仓防写守护：任何 extra_repo 的 HEAD 或 git status 发生变化立即 Fail-Closed
+    for er, pre_snap in pre_extra_snaps.items():
+        if _git_repo_snapshot(er) != pre_snap:
+            _emit_failure(gate_failed=None, outcome_reason="extra_repo_mutated", engine=selected_engine)
+            return {
+                "ok": False,
+                "change": change_id,
+                "round": round_n,
+                "error": "extra_repo_mutated",
+                "detail": f"只读关联仓在评审期间被修改：{er}",
+            }
 
     if review_data is None:
         error_code = f"{selected_engine}-exec-failed"
@@ -1135,7 +1472,7 @@ def spec_review_run(
         }
 
     try:
-        jsonschema.validate(review_data, SPEC_REVIEW_SCHEMA)
+        jsonschema.validate(review_data, active_schema)
     except jsonschema.ValidationError as e:
         _telemetry.emit_spec_review_round(
             proj_key=p.proj_key,
@@ -1167,7 +1504,13 @@ def spec_review_run(
             "detail": str(e),
         }
 
-    metrics = parse_spec_review(review_data)
+    metrics = parse_spec_review(
+        review_data,
+        repo_root=p.repo_root,
+        change_dir=change_dir,
+        extra_repos=resolved_extra_repos,
+        filter_noise=filter_noise,
+    )
     duration_ms = _duration_ms()
 
     _telemetry.emit_spec_review_round(
@@ -1193,13 +1536,15 @@ def spec_review_run(
         run_events=p.run_events,
     )
 
-    return {
+    out_payload: dict = {
         "ok": True,
         "change": change_id,
         "round": round_n,
         "verdict": metrics["verdict"],
         "blocking": metrics["blocking"],
         "advisory": metrics["advisory"],
+        "filtered_noise_count": metrics["filtered_noise_count"],
+        "escalation_count": len(metrics["escalation_findings"]),
         "blocking_categories": sorted(metrics["blocking_categories"]),
         "gate_failed": None,
         "gate_skipped": gate_result["skipped"],
@@ -1212,6 +1557,42 @@ def spec_review_run(
         # `kapi spec review run` 调用都会带上它，供命令层直接读取。
         "max_rounds": spec_review_cfg.max_rounds,
     }
+    # Persist review context metadata so `spec_fix_run` reuses exact extra_repos and filter_noise.
+    meta_path = base / f"round-{round_n}.spec-review.meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "extra_repos": [str(r) for r in resolved_extra_repos],
+                "filter_noise": bool(filter_noise),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    if resolved_extra_repos:
+        out_payload["extra_repos"] = [str(r) for r in resolved_extra_repos]
+    if metrics["blocking"] == 0:
+        import shlex
+
+        ws_parent = next(
+            (
+                cand.parent.parent
+                for cand in (
+                    p.repo_root.parent / ".kapi" / "workspace.toml",
+                    p.repo_root.resolve().parent / ".kapi" / "workspace.toml",
+                )
+                if cand.is_file()
+            ),
+            None,
+        )
+        if resolved_extra_repos and ws_parent is not None:
+            out_payload["next_command"] = (
+                f"kapi workspace --dir {shlex.quote(str(ws_parent))} goal --change {shlex.quote(change_id)} --yes"
+            )
+        else:
+            out_payload["next_command"] = f"kapi goal from-spec --change {shlex.quote(change_id)} --yes"
+    return out_payload
 
 
 # ============================================================
@@ -1382,6 +1763,7 @@ def cli_spec_review_run(args: argparse.Namespace) -> None:
         _io.emit_error("env_missing", str(e), exit_code=3)
         return
     try:
+        raw_extras = getattr(args, "extra_repo", None)
         result = spec_review_run(
             p,
             args.change_id,
@@ -1391,6 +1773,8 @@ def cli_spec_review_run(args: argparse.Namespace) -> None:
             timeout_sec=getattr(args, "timeout", None) or 900,
             retries=getattr(args, "retries", None) or 0,
             codex_bin=getattr(args, "codex_bin", None),
+            extra_repos=[Path(x) for x in raw_extras] if raw_extras else None,
+            filter_noise=not bool(getattr(args, "no_noise_filter", False)),
         )
     except FileNotFoundError as e:
         _io.emit_error("dependency_missing", str(e), exit_code=4)

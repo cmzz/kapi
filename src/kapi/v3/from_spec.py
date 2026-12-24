@@ -1,0 +1,550 @@
+"""Single-command OpenSpec-to-Goal launcher (`kapi goal from-spec`) for Kapi v1.1.
+
+Eliminates the multi-step friction that previously caused agents/users to bypass
+`kapi-goal` in favor of bare subagents:
+1. Two-pass deterministic `tasks.md` DAG compiler supporting original markdown
+   task IDs (`1.1`, `T1`, etc.) AND slugs, validating against unresolved
+   dependencies, self-dependencies, and cycles, with complete wave barriers.
+2. Resolves verification configuration in priority order:
+   `--verify-config` -> `.kapi/verify.toml` -> `--test-cmd` (with `shlex.split`
+   and automatic repo-script SHA-256 discovery) -> stack auto-detection
+   (serializing ALL detected checks via `--checks-json`), compiling an honest
+   `coverage_mode = "command_gate"` contract bound to exact `required_recipe_ids`.
+3. Runs Fail-Closed preflight before creating/starting the goal.
+4. Defaults to effectiveness-first soft observability budget (`budget_policy="soft"`,
+   `total=200.0`, `daily=100.0`), canonical strong profiles (`claude` / `codex`),
+   and auto-activates Orca inside active Orca terminals.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import shlex
+import shutil
+import subprocess
+from graphlib import CycleError, TopologicalSorter
+from pathlib import Path
+from typing import Any
+
+from . import contracts, host, oracle_adapter, router, verify_recipes
+from .store import default_db_path
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_TASK_LINE_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*(.*)$")
+_DEPENDS_RE = re.compile(r"(?i)\bdepends[_-]on\s*:\s*(.+?)(?=\s*\bwrite[_-]scope\s*:|$)")
+_SCOPE_RE = re.compile(r"(?i)\bwrite[_-]scope\s*:\s*([a-zA-Z0-9_./,-]+)")
+_TASK_ID_PREFIX_RE = re.compile(r"^(T?\d+(?:\.\d+)*)\b[:.)\-\s]*")
+
+DEFAULT_EFFECTIVENESS_TOTAL_USD = 200.0
+DEFAULT_EFFECTIVENESS_DAILY_USD = 100.0
+
+
+def parse_spec_tasks_dag(tasks_text: str, *, change: str) -> list[dict[str, Any]]:
+    """Two-pass deterministic `tasks.md` DAG compiler (pending items only).
+
+    Supports explicit `depends_on:` referencing original OpenSpec IDs (`1.1`, `T2`)
+    or generated `task_key`s, rejects unresolved/self/cyclic dependencies fail-closed,
+    and applies complete wave barriers between markdown sections when no explicit
+    dependency is specified.
+    """
+    raw_items: list[dict[str, Any]] = []
+    current_section = ""
+    seen_keys: set[str] = set()
+    alias_to_key: dict[str, str] = {}
+    done_aliases: set[str] = set()
+    idx = 0
+
+    # Pass 1: collect all pending tasks, section groupings, and source-ID aliases
+    for raw_line in tasks_text.splitlines():
+        m_head = _HEADING_RE.match(raw_line)
+        if m_head:
+            heading = m_head.group(2).strip()
+            if heading:
+                current_section = heading
+            continue
+
+        m_task = _TASK_LINE_RE.match(raw_line)
+        if not m_task:
+            continue
+        done = m_task.group(1).lower() == "x"
+        text = m_task.group(2).strip()
+        if not text:
+            continue
+
+        m_id = _TASK_ID_PREFIX_RE.match(text)
+        source_id = m_id.group(1).strip() if m_id else None
+        if done:
+            if source_id:
+                done_aliases.add(source_id.lower())
+            continue
+
+        idx += 1
+        clean_subject = _TASK_ID_PREFIX_RE.sub("", text).strip() or text
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", clean_subject.lower()).strip("-")[:32] or f"item-{idx}"
+        task_key = f"t{idx:02d}-{slug}"
+        while task_key in seen_keys:
+            task_key = f"{task_key}-{idx}"
+        seen_keys.add(task_key)
+
+        alias_to_key[task_key.lower()] = task_key
+        if source_id:
+            alias_to_key[source_id.lower()] = task_key
+
+        explicit_deps: list[str] = []
+        m_dep = _DEPENDS_RE.search(text)
+        if m_dep:
+            dep_body = m_dep.group(1).strip()
+            for tok in re.split(r"[,;\s]+", dep_body):
+                t = tok.strip().strip("[](){}\"'`.,;")
+                if t:
+                    explicit_deps.append(t)
+            if dep_body and not explicit_deps:
+                raise ValueError(f"from_spec_invalid_dependency_syntax:{task_key}:{dep_body}")
+
+        write_scopes: list[str] = []
+        m_sc = _SCOPE_RE.search(text)
+        if m_sc:
+            for raw_s in m_sc.group(1).split(","):
+                s = raw_s.strip()
+                if s:
+                    write_scopes.append(s)
+
+        desc_parts = [f"OpenSpec change `{change}`"]
+        if current_section:
+            desc_parts.append(f"Section: {current_section}")
+        desc_parts.append(f"Task: {text}")
+        raw_items.append(
+            {
+                "task_key": task_key,
+                "source_id": source_id,
+                "subject": clean_subject[:120],
+                "description": "\n".join(desc_parts),
+                "section": current_section,
+                "explicit_deps": explicit_deps,
+                "write_scopes": write_scopes,
+                "priority": 100 + idx,
+            }
+        )
+
+    # Pass 2: resolve dependencies, apply complete section wave barriers, validate DAG
+    section_keys: dict[str, list[str]] = {}
+    section_order: list[str] = []
+    for item in raw_items:
+        sec = item["section"]
+        if sec not in section_keys:
+            section_keys[sec] = []
+            section_order.append(sec)
+        section_keys[sec].append(item["task_key"])
+
+    prev_section_for: dict[str, str | None] = {}
+    for i, sec in enumerate(section_order):
+        prev_section_for[sec] = section_order[i - 1] if i > 0 else None
+
+    tasks: list[dict[str, Any]] = []
+    graph: dict[str, list[str]] = {}
+    for item in raw_items:
+        tk = item["task_key"]
+        resolved_deps: list[str] = []
+        if item["explicit_deps"]:
+            for raw_dep in item["explicit_deps"]:
+                dl = raw_dep.lower()
+                if dl in done_aliases:
+                    continue
+                target = alias_to_key.get(dl)
+                if target is None:
+                    raise ValueError(f"from_spec_unresolved_dependency:{tk}->{raw_dep}")
+                if target == tk:
+                    raise ValueError(f"from_spec_self_dependency:{tk}")
+                if target not in resolved_deps:
+                    resolved_deps.append(target)
+        else:
+            prev_sec = prev_section_for.get(item["section"])
+            if prev_sec is not None:
+                # Full wave barrier: tasks in wave N wait for all tasks in wave N-1
+                resolved_deps = list(section_keys[prev_sec])
+
+        graph[tk] = resolved_deps
+        tasks.append(
+            {
+                "task_key": tk,
+                "subject": item["subject"],
+                "description": item["description"],
+                "section": item["section"],
+                "depends_on": resolved_deps,
+                "write_scopes": item["write_scopes"],
+                "priority": item["priority"],
+            }
+        )
+
+    # Validate acyclic DAG and return in topological order so parents always precede children
+    try:
+        topo_order = list(TopologicalSorter(graph).static_order())
+    except CycleError as exc:
+        raise ValueError(f"from_spec_dependency_cycle:{exc}") from exc
+    by_key = {t["task_key"]: t for t in tasks}
+    return [by_key[k] for k in topo_order]
+
+
+def resolve_verification_plan(
+    repo_root: Path,
+    *,
+    verify_config_rel: str | None = None,
+    test_cmd: str | None = None,
+    protected_paths: list[str] | None = None,
+    requires_bin: list[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve `.kapi/verify.toml`, explicit `--test-cmd`, or auto-detected stack verification."""
+    root = Path(repo_root).resolve()
+    extra_protected = list(protected_paths or [])
+
+    if verify_config_rel:
+        cfg = verify_recipes.load_verify_config(root, verify_config_rel)
+        oracle_cmd = oracle_adapter.build_adapter_command(verify_config=verify_config_rel)
+        prot = sorted(set(cfg.protected_paths) | set(extra_protected))
+        source = verify_config_rel
+    elif test_cmd:
+        tokens = shlex.split(test_cmd)
+        if not tokens:
+            raise ValueError("from_spec_empty_test_cmd")
+        discovered_scripts = verify_recipes.discover_referenced_scripts(tokens, root, ".")
+        cfg = verify_recipes.VerifyConfig(
+            version=1,
+            source_path=None,
+            checks=(
+                verify_recipes.VerifyCheck(
+                    name="command-gate",
+                    argv=tuple(tokens),
+                    requires_bin=tuple(requires_bin or ()),
+                ),
+            ),
+            preflight_requires_bin=tuple(requires_bin or ()),
+            protected_paths=tuple(sorted(discovered_scripts | set(extra_protected))),
+        )
+        oracle_cmd = oracle_adapter.build_adapter_command(test_cmd=test_cmd, requires_bin=requires_bin)
+        prot = sorted(set(cfg.protected_paths))
+        if not prot:
+            for candidate in ("pyproject.toml", "go.mod", "package.json", "Makefile", "README.md"):
+                if (root / candidate).is_file():
+                    prot = [candidate]
+                    break
+        source = "test-cmd"
+    else:
+        cfg = verify_recipes.detect_default_verify_config(root)
+        if cfg is None:
+            raise ValueError(
+                "from_spec_no_verify_config: add `.kapi/verify.toml` or pass `--test-cmd`"
+            )
+        if cfg.source_path:
+            oracle_cmd = oracle_adapter.build_adapter_command(verify_config=cfg.source_path)
+            source = cfg.source_path
+        elif len(cfg.checks) == 1 and cfg.checks[0].argv is not None:
+            first_chk = cfg.checks[0]
+            cmd_str = shlex.join(first_chk.argv)
+            oracle_cmd = oracle_adapter.build_adapter_command(
+                test_cmd=cmd_str,
+                requires_bin=list(first_chk.requires_bin),
+            )
+            source = f"auto:{cfg.detected_stack or 'default'}"
+        else:
+            # Preserve ALL detected checks (e.g. Node typecheck + test + build)
+            oracle_cmd = oracle_adapter.build_adapter_command(
+                checks_json=verify_recipes.serialize_checks_spec(cfg)
+            )
+            source = f"auto:{cfg.detected_stack or 'default'}"
+        prot = sorted(set(cfg.protected_paths) | set(extra_protected))
+
+    if not prot:
+        raise ValueError("from_spec_no_protected_paths: provide `--protected-path` or `.kapi/verify.toml`")
+
+    return {
+        "config": cfg,
+        "oracle_cmd": oracle_cmd,
+        "protected_paths": prot,
+        "source": source,
+        "coverage_mode": "command_gate",
+    }
+
+
+def _detect_current_branch(repo_root: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        br = proc.stdout.strip()
+        if br and br != "HEAD":
+            return br
+    return "main"
+
+
+def _effective_profiles(
+    repo_root: Path,
+    *,
+    generator: str | None,
+    verifier: str | None,
+    execution_runtime: str,
+) -> tuple[str, str, dict[str, router.ModelProfile]]:
+    profiles = router.load_goal_profiles(repo_root)
+    if generator and verifier:
+        return (
+            router.resolve_profile(generator, profiles).name,
+            router.resolve_profile(verifier, profiles).name,
+            profiles,
+        )
+    has_claude = bool(shutil.which("claude"))
+    has_codex = bool(shutil.which("codex"))
+
+    if generator:
+        gen = router.resolve_profile(generator, profiles).name
+    elif execution_runtime == "orca":
+        gen = "claude" if (has_claude and "claude" in profiles) else ("codex" if "codex" in profiles else "claude")
+    else:
+        gen = "claude" if (has_claude and "claude" in profiles) else "deepseek"
+
+    if verifier:
+        ver = router.resolve_profile(verifier, profiles).name
+    else:
+        ver = "codex" if (has_codex and "codex" in profiles) else ("claude" if "claude" in profiles else "codex")
+
+    gen_p = router.resolve_profile(gen, profiles)
+    ver_p = router.resolve_profile(ver, profiles)
+    if router.identities_conflict(router.canonical_profile_identity(gen_p), ver_p):
+        ver = "claude" if router.infer_underlying_vendor(gen_p) == "openai" else "codex"
+    return gen, ver, profiles
+
+
+def launch_from_spec(
+    *,
+    repo_root: Path,
+    change: str,
+    base_branch: str | None = None,
+    verify_config_rel: str | None = None,
+    test_cmd: str | None = None,
+    protected_paths: list[str] | None = None,
+    requires_bin: list[str] | None = None,
+    write_scopes: list[str] | None = None,
+    generator: str | None = None,
+    verifier: str | None = None,
+    verifier_review: str = "milestone",
+    budget_policy: str = "soft",
+    total_budget_usd: float = DEFAULT_EFFECTIVENESS_TOTAL_USD,
+    daily_budget_usd: float = DEFAULT_EFFECTIVENESS_DAILY_USD,
+    max_rounds: int = 100,
+    max_no_progress: int = 8,
+    execution_runtime: str = "auto",
+    max_concurrency: int | None = None,
+    yes: bool = False,
+    db_path: Path | None = None,
+    caller_host: str | None = None,
+    request_id: str | None = None,
+    skip_preflight: bool = False,
+) -> dict[str, Any]:
+    """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
+    root = Path(repo_root).resolve()
+    change_dir = root / "openspec" / "changes" / change
+    if not change_dir.is_dir():
+        raise FileNotFoundError(f"openspec_change_not_found:{change_dir}")
+
+    tasks_md = change_dir / "tasks.md"
+    if tasks_md.is_file():
+        dag_tasks = parse_spec_tasks_dag(tasks_md.read_text(encoding="utf-8", errors="replace"), change=change)
+    else:
+        dag_tasks = []
+    if not dag_tasks:
+        dag_tasks = [
+            {
+                "task_key": "t01-implement-change",
+                "subject": f"Implement {change}",
+                "description": f"Implement all OpenSpec requirements for `{change}`.",
+                "section": "",
+                "depends_on": [],
+                "write_scopes": [],
+                "priority": 100,
+            }
+        ]
+
+    vplan = resolve_verification_plan(
+        root,
+        verify_config_rel=verify_config_rel,
+        test_cmd=test_cmd,
+        protected_paths=protected_paths,
+        requires_bin=requires_bin,
+    )
+    preflight = (
+        {"ok": True, "infra_blocked": False, "missing_bins": [], "failed_preflight": [], "warnings": []}
+        if skip_preflight
+        else verify_recipes.run_preflight(vplan["config"], root)
+    )
+    if preflight["infra_blocked"]:
+        return {
+            "ok": False,
+            "infra_blocked": True,
+            "error": "infra_blocked",
+            "message": preflight["rejection_reason"],
+            "preflight": preflight,
+        }
+
+    env_probe = host.detect_environment()
+    eff_rt = execution_runtime
+    if eff_rt == "auto":
+        eff_rt = "orca" if (env_probe["orca_terminal_present"] and env_probe["orca_cli_available"]) else "local"
+    eff_conc = max_concurrency if max_concurrency is not None else (2 if eff_rt == "orca" else 1)
+    eff_branch = base_branch or _detect_current_branch(root)
+    eff_gen, eff_ver, profiles = _effective_profiles(
+        root, generator=generator, verifier=verifier, execution_runtime=eff_rt
+    )
+    roles, readiness = host.routing(
+        eff_gen,
+        eff_ver,
+        None,
+        verifier_review,
+        budget_policy,
+        profiles,
+        execution_runtime=eff_rt,
+        coverage_mode="command_gate",
+    )
+    resolved_caller = host.resolve_caller_host(caller_host)
+    policy = {
+        "title": change,
+        "objective": f"Implement and verify OpenSpec change `{change}`",
+        "base_branch": eff_branch,
+        "total_budget_usd": total_budget_usd,
+        "daily_budget_usd": daily_budget_usd,
+        "max_no_progress_rounds": max_no_progress,
+        "max_rounds": max_rounds,
+        "generator_profile": roles["worker"]["name"],
+        "verifier_profile": router.resolve_profile(eff_ver, profiles).name,
+        "planner_profile": None,
+        "budget_policy": budget_policy,
+        "execution_runtime": eff_rt,
+        "max_concurrency": eff_conc,
+        "roles": roles,
+        "repo_root": str(root),
+        "verify_source": vplan["source"],
+    }
+    eff_write_scopes = list(write_scopes) if write_scopes else ["."]
+    contract = contracts.compile_contract(
+        root,
+        change,
+        base_branch=eff_branch,
+        oracle_cmd=vplan["oracle_cmd"],
+        protected_paths=vplan["protected_paths"],
+        verifier_review_mode=verifier_review,
+        write_scopes=eff_write_scopes,
+        coverage_mode="command_gate",
+        policy=policy,
+    )
+
+    preview = {
+        "change": change,
+        "repo_root": str(root),
+        "base_branch": eff_branch,
+        "base_sha": contract["base_sha"],
+        "coverage_mode": contract.get("coverage_mode", "command_gate"),
+        "required_recipe_ids": contract.get("required_recipe_ids", []),
+        "verify_source": vplan["source"],
+        "protected_paths": contract["protected_paths"],
+        "execution_runtime": eff_rt,
+        "max_concurrency": eff_conc,
+        "generator": policy["generator_profile"],
+        "verifier": policy["verifier_profile"],
+        "verifier_review": verifier_review,
+        "budget_policy": budget_policy,
+        "total_budget_usd": total_budget_usd,
+        "daily_budget_usd": daily_budget_usd,
+        "scenarios_count": len(contract["scenario_ids"]),
+        "tasks_count": len(dag_tasks),
+        "tasks": [
+            {"task_key": t["task_key"], "subject": t["subject"], "depends_on": t["depends_on"]}
+            for t in dag_tasks
+        ],
+        "contract_digest": contract["contract_digest"],
+        "preflight": preflight,
+    }
+
+    if not yes:
+        return {
+            "ok": True,
+            "mode": "preview",
+            "preview": preview,
+            "readiness": readiness,
+            "environment": env_probe,
+            "next_command": f"kapi goal from-spec --change {shlex.quote(change)} --yes",
+        }
+
+    store_path = Path(db_path) if db_path else default_db_path(root)
+    store = host.HostStore(store_path, resolved_caller)
+    req_id = (request_id or "").strip() or f"from-spec-{change}-{hashlib.sha256(contract['contract_digest'].encode()).hexdigest()[:12]}"
+
+    goal = store.create_goal(
+        repo_root=root,
+        title=policy["title"],
+        objective=policy["objective"],
+        oracle_cmd=vplan["oracle_cmd"],
+        base_branch=eff_branch,
+        protected_paths=contract["protected_paths"],
+        protected_hashes=contract["protected_hashes"],
+        verifier_review_mode=verifier_review,
+        total_budget_usd=total_budget_usd,
+        daily_budget_usd=daily_budget_usd,
+        max_no_progress_rounds=max_no_progress,
+        max_rounds=max_rounds,
+        generator_profile=policy["generator_profile"],
+        verifier_profile=policy["verifier_profile"],
+        budget_policy=budget_policy,
+        execution_runtime=eff_rt,
+        max_concurrency=eff_conc,
+        contract=contract,
+        request_id=req_id,
+        profile_hash=roles["worker"]["fingerprint"],
+        host=resolved_caller,
+    )
+
+    goal_id = goal["goal_id"]
+    key_to_task_id: dict[str, str] = {}
+    created_tasks: list[dict[str, Any]] = []
+    existing_tasks = store.list_tasks(goal_id)
+    for et in existing_tasks:
+        ek = et.get("item_key") or et.get("task_key")
+        if ek:
+            key_to_task_id[ek] = et["task_id"]
+
+    if not goal.get("start_key"):
+        for t in dag_tasks:
+            if t["task_key"] in key_to_task_id:
+                continue
+            dep_ids = [key_to_task_id[dk] for dk in t["depends_on"] if dk in key_to_task_id]
+            task_scopes = t["write_scopes"] or eff_write_scopes
+            created = store.add_task(
+                goal_id,
+                subject=t["subject"],
+                description=t["description"],
+                kind="code",
+                depends_on=dep_ids,
+                priority=t["priority"],
+                task_key=t["task_key"],
+                write_scopes=task_scopes,
+            )
+            key_to_task_id[t["task_key"]] = created["task_id"]
+            created_tasks.append(created)
+
+        plan_digest = store.plan_digest(goal_id)
+        goal = store.start(
+            goal_id,
+            plan_digest,
+            f"start-{req_id}",
+            resolved_caller,
+        )
+
+    return {
+        "ok": True,
+        "mode": "launched",
+        "goal": goal,
+        "tasks_created": len(created_tasks),
+        "preview": preview,
+        "readiness": readiness,
+        "next_command": f"kapi daemon run --goal-id {goal_id}",
+    }

@@ -16,10 +16,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import tomllib
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +50,8 @@ class ReviewRunInputs:
     events_out: Path
     timeout_sec: int
     portable_timeout: Path
+    extra_dirs: tuple[Path, ...] = ()
+    readonly: bool = False
 
 
 class ReviewEngine(ABC):
@@ -82,13 +87,53 @@ _CODEX_LOOP_GUARD = (
 )
 
 
+def codex_disable_mcp_args(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return `-c` flags that disable global MCP servers & apps inside sandboxed `codex exec`.
+
+    Prevents multi-minute cold-start timeouts from user-global MCP servers (e.g. OAuth
+    servers in `~/.codex/config.toml`) while preserving user auth, proxy, and model_provider.
+    Set `KAPI_CODEX_KEEP_MCP=1` to opt out.
+    """
+    src = os.environ if env is None else env
+    if (src.get("KAPI_CODEX_KEEP_MCP") or "").strip().lower() in ("1", "true", "yes"):
+        return []
+    args: list[str] = ["-c", "features.apps=false"]
+    codex_home = (src.get("CODEX_HOME") or "").strip()
+    cfg_path = (Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")) / "config.toml"
+    if not cfg_path.is_file():
+        return args
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return args
+    mcp = data.get("mcp_servers")
+    if isinstance(mcp, dict):
+        for name in sorted(mcp):
+            if (
+                isinstance(name, str)
+                and name
+                and "." not in name
+                and not any(ch.isspace() or ch in "=\"'" for ch in name)
+            ):
+                args.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+    return args
+
+
 class CodexEngine(ReviewEngine):
     """``codex exec`` 子进程封装（保留 ``--output-schema`` 强约束）。"""
 
     name = "codex"
 
-    def __init__(self, codex_bin: str):
+    def __init__(
+        self,
+        codex_bin: str,
+        *,
+        model: str | None = None,
+        reasoning_effort: str = "high",
+    ):
         self.codex_bin = codex_bin
+        self.model = model
+        self.reasoning_effort = reasoning_effort
 
     def run(self, inputs: ReviewRunInputs) -> int:
         cmd = [
@@ -102,14 +147,19 @@ class CodexEngine(ReviewEngine):
             "read-only",
             "--skip-git-repo-check",
             "-c",
-            "model_reasoning_effort=high",
+            f"model_reasoning_effort={self.reasoning_effort}",
             "--output-schema",
             str(inputs.schema_path),
             "-o",
             str(inputs.review_out),
             "--json",
-            "-",
         ]
+        if self.model:
+            cmd += ["--model", self.model]
+        cmd += codex_disable_mcp_args()
+        for extra_dir in inputs.extra_dirs:
+            cmd += ["--add-dir", str(extra_dir)]
+        cmd.append("-")
         inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
         inputs.events_out.parent.mkdir(parents=True, exist_ok=True)
         stdin_text = inputs.focus_text + _CODEX_LOOP_GUARD
@@ -172,6 +222,10 @@ class ClaudeEngine(ReviewEngine):
         ]
         if self.model:
             cmd += ["--model", self.model]
+        if inputs.readonly:
+            cmd += ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,Bash"]
+        for extra_dir in inputs.extra_dirs:
+            cmd += ["--add-dir", str(extra_dir)]
         cmd += list(self.extra_args)
 
         inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
@@ -187,6 +241,7 @@ class ClaudeEngine(ReviewEngine):
 
             proc = subprocess.run(
                 cmd,
+                cwd=str(inputs.repo_root),
                 input=prompt.encode("utf-8"),
                 stdout=subprocess.PIPE,
                 stderr=ev,

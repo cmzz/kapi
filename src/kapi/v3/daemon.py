@@ -2732,15 +2732,28 @@ def _run_independent_evidence_review(
     if fresh_goal["phase"] != "active" or int(fresh_goal["revision"]) != int(attempt["goal_revision"]):
         return "stale", "stale_goal_revision", {"verifier_profile": ver_profile.name}
 
-    # 4. Enforce hard-budget + true tool-free capability: reviewer misconfiguration escalates goal cleanly
-    # (preserving the already-paid candidate instead of rejecting code or poisoning falsified_route)
+    # 4. Enforce hard-budget + true tool-free capability (or command_gate read-only sandbox):
+    # reviewer misconfiguration escalates goal cleanly (preserving paid candidate)
+    from . import readonly_review as _ro_review
+
+    _rev_eligible, use_readonly_sandbox = _ro_review.is_reviewer_eligible(
+        fresh_goal,
+        ver_profile,
+        is_default_dispatch=_wraps_callable(dispatch_fn, _router.dispatch_profile)
+        and bool(cand_sha)
+        and cand_sha != "no-git-commit",
+    )
     cfg_err: str | None = None
     if _role_changed(fresh_goal, "reviewer", ver_profile):
         cfg_err = "reviewer_profile_changed"
     elif _has_wrapped_cycle(dispatch_fn):
         cfg_err = "verifier_review_cyclic_dispatch"
-    elif not _router.supports_tool_free(ver_profile):
+    elif not _rev_eligible:
         cfg_err = f"verifier_review_unsupported_profile:{ver_profile.name}"
+    elif use_readonly_sandbox and not _router.profile_allowed_for_budget_policy(
+        ver_profile, fresh_goal.get("budget_policy")
+    ):
+        cfg_err = f"verifier_review_budget_policy_unsupported:{ver_profile.name}"
     elif not _dispatch_accepts_kw(dispatch_fn, "enable_tools"):
         cfg_err = "verifier_review_dispatch_missing_enable_tools"
     elif _router.profile_is_paid(ver_profile) and not _dispatch_accepts_kw(dispatch_fn, "max_budget_usd"):
@@ -2757,7 +2770,11 @@ def _run_independent_evidence_review(
         return _early_defer(cfg_err)
 
     if _wraps_callable(dispatch_fn, _router.dispatch_profile):
-        readiness = _router.check_profile_readiness(ver_profile,role="reviewer")
+        readiness = _router.check_profile_readiness(
+            ver_profile,
+            role="worker" if use_readonly_sandbox else "reviewer",
+            budget_policy=fresh_goal.get("budget_policy"),
+        )
         if not readiness["ready"]:
             not_ready_code = f"verifier_not_ready:{readiness['detail']}"
             _escalate_reviewer_block(
@@ -2806,26 +2823,31 @@ def _run_independent_evidence_review(
         "stderr_tail": _truncate_json_ascii_bytes(_tail_utf8_bytes(receipt.stderr_tail or "", 500), 500),
     }
     receipt_summary_json = json.dumps(receipt_summary, ensure_ascii=False, indent=2)
-    from . import evidence
+    if use_readonly_sandbox:
+        batch = None
+        review_prompt = ""
+        est_usd = _router.estimate_max_reservation_usd(ver_profile)
+    else:
+        from . import evidence
 
-    try:
-        batch = evidence.prepare(
-            goal, receipt, rec_fp, attempt.get("review_groups") or {},
-            candidate=cand_sha, profile=ver_profile, diff=diff_stat + "\n\n" + diff_excerpt,
-            summary=receipt_summary_json,
+        try:
+            batch = evidence.prepare(
+                goal, receipt, rec_fp, attempt.get("review_groups") or {},
+                candidate=cand_sha, profile=ver_profile, diff=diff_stat + "\n\n" + diff_excerpt,
+                summary=receipt_summary_json,
+            )
+        except ValueError as exc:
+            _escalate_reviewer_block(
+                store, goal_id, blocked_code="verifier_review_config_error",
+                blocked_message=f"Evidence cannot be reviewed: {exc}. Candidate {cand_sha[:12]} preserved.",
+                approval_title="Resolve missing or oversized evidence before review",
+                details={"attempt_id": aid, "error": str(exc)},
+            )
+            return _early_defer(str(exc))
+        review_prompt = batch.prompt
+        est_usd = _router.estimate_max_reservation_usd(
+            ver_profile, max_input_tokens=batch.input_reservation, max_output_tokens=2_000
         )
-    except ValueError as exc:
-        _escalate_reviewer_block(
-            store, goal_id, blocked_code="verifier_review_config_error",
-            blocked_message=f"Evidence cannot be reviewed: {exc}. Candidate {cand_sha[:12]} preserved.",
-            approval_title="Resolve missing or oversized evidence before review",
-            details={"attempt_id": aid, "error": str(exc)},
-        )
-        return _early_defer(str(exc))
-    review_prompt = batch.prompt
-    est_usd = _router.estimate_max_reservation_usd(
-        ver_profile, max_input_tokens=batch.input_reservation, max_output_tokens=2_000
-    )
     try:
         reservation = store.reserve_auxiliary_budget(
             goal_id=goal_id,
@@ -2912,6 +2934,62 @@ def _run_independent_evidence_review(
                         "defer",
                         "verifier_review_stale_or_lease_expired",
                         {"verifier_profile": ver_profile.name},
+                    )
+            elif use_readonly_sandbox:
+                did_dispatch = True
+                contract_obj = goal.get("contract") or {}
+                try:
+                    ro_timeout = 300
+                    if _dispatch_accepts_kw(dispatch_fn, "timeout_sec"):
+                        caller_to = _extract_bound_kw(dispatch_fn, "timeout_sec")
+                        if caller_to is not None:
+                            ro_timeout = max(30, min(int(caller_to), 600))
+                    gen_p = _router.resolve_profile(
+                        goal["generator_profile"], _router.load_goal_profiles(repo_root)
+                    )
+                    ro_res = _ro_review.run_readonly_review(
+                        title=str(goal.get("title") or goal_id),
+                        objective=str(goal.get("objective") or ""),
+                        candidates=[
+                            _ro_review.RepoCandidate(
+                                repo_key=repo_root.name,
+                                repo_root=repo_root,
+                                base_sha=base_sha or contract_obj.get("base_sha", ""),
+                                candidate_sha=cand_sha,
+                                change=contract_obj.get("change"),
+                                spec_summary="\n".join(
+                                    f"- {s['id']}: {s['text'][:240]}"
+                                    for s in (contract_obj.get("scenarios") or [])
+                                ),
+                                frozen_sources=contract_obj.get("sources") or {},
+                                oracle_summary=receipt_summary_json,
+                            )
+                        ],
+                        verifier_profile=ver_profile,
+                        generator_profile=gen_p,
+                        timeout_sec=ro_timeout,
+                    )
+                    # Conservative reservation settlement for opaque CLI reviews (never fake $0.00 reported)
+                    aux_actual_usd = None
+                    aux_usage_src = "reserved"
+                    persisted_review = {
+                        "status": ro_res.verdict,
+                        "candidate_commit": cand_sha,
+                        "receipt_fingerprint": rec_fp,
+                        "verifier_profile": ver_profile.name,
+                        "verifier_vendor": ver_profile.vendor,
+                        "reason": ro_res.summary,
+                        "rejection_reason": ro_res.rejection_reason,
+                        "readonly_review": ro_res.to_dict(),
+                    }
+                    ret_status = ro_res.verdict
+                    ret_reason = ro_res.rejection_reason
+                    ret_meta = persisted_review
+                except Exception as exc:
+                    aux_actual_usd = None
+                    aux_usage_src = "reserved"
+                    ret_status, ret_reason, ret_meta = _make_infra_defer(
+                        f"readonly_review_exception:{exc}"
                     )
             else:
                 did_dispatch = True
@@ -3030,7 +3108,7 @@ def _run_independent_evidence_review(
         atomic_oracle_rec: tuple[str, dict[str, Any]] | None = None
         if persisted_review is not None:
             # Save group progress with settlement under the same verification lease.
-            persisted_review["groups"] = batch.state
+            persisted_review["groups"] = batch.state if batch is not None else {}
             rec_snap = receipt.to_dict()
             rec_snap["candidate_commit"] = cand_sha
             if persisted_review.get("status") == "approve":
@@ -3414,7 +3492,12 @@ def run_tick(
             "error": "dispatch_missing_max_budget_usd",
         }
     if str(goal.get("verifier_review_mode") or "off").strip().lower() != "off":
-        if not _router.supports_tool_free(ver_profile):
+        from . import readonly_review as _ro_review
+
+        _tick_rev_ok, _tick_ro_sbx = _ro_review.is_reviewer_eligible(
+            goal, ver_profile, is_default_dispatch=_wraps_callable(dispatch_fn, _router.dispatch_profile)
+        )
+        if not _tick_rev_ok:
             return {
                 "ok": True,
                 "goal_id": goal_id,
@@ -3452,7 +3535,11 @@ def run_tick(
                 "reason": readiness["detail"],
             }
         if str(goal.get("verifier_review_mode") or "off").strip().lower() != "off":
-            ver_ready = _router.check_profile_readiness(ver_profile,role="reviewer")
+            ver_ready = _router.check_profile_readiness(
+                ver_profile,
+                role="worker" if _tick_ro_sbx else "reviewer",
+                budget_policy=goal.get("budget_policy"),
+            )
             if not ver_ready["ready"]:
                 return {
                     "ok": False,

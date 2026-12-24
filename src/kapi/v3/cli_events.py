@@ -235,6 +235,43 @@ _TOP_ERROR_CONTAINER_NORM_KEYS: frozenset[str] = frozenset(
 _TERMINAL_CLI_EVENT_KINDS: frozenset[str] = frozenset(
     {"result", "complete", "done", "turn.completed", "step_finish"}
 )
+_CODEX_NONFATAL_CONFIG_WARNING_RE = re.compile(
+    r"(?i)\A\s*(?:warning:\s*)?(?:"
+    r"codex\s+is\s+ignoring\s+\d+\s+unrecognized\s+configuration\s+setting\."
+    r"|`[a-z0-9_.-]+`\s+is\s+(?:deprecated(?:\s+and\s+ignored|\s+and\s+will\s+be\s+removed|\s+because|\.\s+use)|ignored\b)"
+    r"|-c/--config\s+is\s+deprecated\s+for\b"
+    r")"
+)
+_CODEX_WARNING_ALLOWED_KEYS: frozenset[str] = frozenset({"type", "message", "thread_id", "session_id", "timestamp"})
+
+
+def _is_codex_nonfatal_config_warning(protocol: str, kind: str | None, event: dict[str, Any]) -> bool:
+    """Return True ONLY for pure codex-cli startup config-deprecation warnings wrapped as `type: 'error'`.
+
+    Rejects any event carrying structured error/status/result/billing fields, duplicate keys,
+    provider failure signatures, or non-matching leading text so real errors always fail closed.
+    """
+    if protocol != "codex" or kind != "error":
+        return False
+    if event.get("_json_dup_conflict") or event.get("_json_dup_keys"):
+        return False
+    if not set(event.keys()).issubset(_CODEX_WARNING_ALLOWED_KEYS):
+        return False
+    for sk in ("type", "thread_id", "session_id"):
+        if sk in event and not isinstance(event[sk], str):
+            return False
+    if "timestamp" in event:
+        ts = event["timestamp"]
+        if isinstance(ts, bool) or not isinstance(ts, (str, int, float)):
+            return False
+    if event_carries_billing_fields(event) or _record_has_http_failure_status(event):
+        return False
+    msg = event.get("message")
+    if not isinstance(msg, str) or not msg.strip():
+        return False
+    if classify_provider_failure_text(msg):
+        return False
+    return bool(_CODEX_NONFATAL_CONFIG_WARNING_RE.match(msg))
 
 
 def _norm_err_key(raw_key: Any) -> str:
@@ -2898,6 +2935,8 @@ def decode(protocol: str, text: str) -> Reply:
             reply.notice_events.append(
                 {**event, "_notice_ambient_sess": eff_bn_sess, "_notice_sess_ok": ev_sess_ok}
             )
+            continue
+        if _is_codex_nonfatal_config_warning(protocol, kind, event):
             continue
         # A failed result can still identify the actual model and carry a bill.
         ev_type_dups = (

@@ -511,7 +511,7 @@ def validate_composition(predecessor: dict, contract: dict) -> None:
         or contract["exclusions"] != _exclusions(sources, change, parent)
     ):
         raise ValueError("contract_composition_mismatch")
-    criteria = (
+    criteria = [
         "oracle_cmd",
         "oracle_version",
         "protected_paths",
@@ -521,8 +521,12 @@ def validate_composition(predecessor: dict, contract: dict) -> None:
         "metric_direction",
         "target_metric",
         "verifier_review_mode",
-    )
-    if digest({key: contract[key] for key in criteria}) != parent["oracle_digest"]:
+    ]
+    if "coverage_mode" in parent or "coverage_mode" in contract:
+        criteria.append("coverage_mode")
+    if "required_recipe_ids" in parent or "required_recipe_ids" in contract:
+        criteria.append("required_recipe_ids")
+    if digest({key: contract.get(key) for key in criteria}) != parent["oracle_digest"]:
         raise ValueError("contract_oracle_drift")
 
 
@@ -680,6 +684,7 @@ def compile_contract(
     write_scopes: list[str] | None = None,
     expect_digest: str | None = None,
     oracle_version: str = "1",
+    coverage_mode: str = "strict_v2",
     policy: dict | None = None,
     predecessor: dict | None = None,
 ) -> dict[str, Any]:
@@ -692,6 +697,8 @@ def compile_contract(
         or change == "archive"
     ):
         raise ValueError("contract_invalid_change_id")
+    if coverage_mode not in ("strict_v2", "command_gate"):
+        raise ValueError("contract_invalid_coverage_mode")
     if not protected_paths or not oracle_cmd.strip():
         raise ValueError("contract_requires_protected_oracle")
     if metric_direction not in ("higher", "lower") or (
@@ -742,6 +749,32 @@ def compile_contract(
         _git(clean, "checkout", "--quiet", "--detach", sha)
         if any((clean / d).exists() or (clean / d).is_symlink() for d in _legacy.spec_snapshot_dirs()):
             raise ValueError("contract_reserved_snapshot_path")
+        required_recipe_ids: list[str] | None = None
+        if coverage_mode == "command_gate":
+            from . import oracle_adapter, verify_recipes
+
+            expanded_protected = set(protected)
+            adapter_args = oracle_adapter.parse_adapter_command_args(oracle_cmd)
+            if adapter_args is not None:
+                cfg = oracle_adapter.resolve_config_for_adapter(
+                    clean,
+                    verify_config_rel=adapter_args.verify_config,
+                    test_cmd=adapter_args.test_cmd,
+                    checks_json=adapter_args.checks_json,
+                    requires_bin=adapter_args.requires_bin,
+                    use_shell=adapter_args.shell,
+                )
+                expanded_protected.update(cfg.protected_paths)
+                required_recipe_ids = cfg.required_recipe_ids()
+            else:
+                for rel in list(protected):
+                    if rel.endswith("verify.toml"):
+                        cfg = verify_recipes.load_verify_config(clean, rel)
+                        expanded_protected.update(cfg.protected_paths)
+                        required_recipe_ids = cfg.required_recipe_ids()
+            if not required_recipe_ids:
+                raise ValueError("contract_command_gate_requires_recipe_ids")
+            protected = sorted(expanded_protected)
         for rel in protected:
             _source_file(clean, rel)
         hashes = oracle.snapshot_protected_hashes(clean, protected)
@@ -762,6 +795,10 @@ def compile_contract(
             "target_metric": target_metric,
             "verifier_review_mode": verifier_review_mode,
         }
+        if coverage_mode != "strict_v2":
+            criteria["coverage_mode"] = coverage_mode
+        if required_recipe_ids is not None:
+            criteria["required_recipe_ids"] = required_recipe_ids
         changed = []
         for name, text in sources.items():
             base_file = _source_file(clean, name)
@@ -791,5 +828,6 @@ def compile_contract(
         contract["contract_digest"] = digest(contract)
         if expect_digest is not None and expect_digest != contract["contract_digest"]:
             raise ValueError("contract_preview_changed")
-        oracle.describe_contract(clean, contract, holdout)
+        if coverage_mode == "strict_v2":
+            oracle.describe_contract(clean, contract, holdout)
         return contract

@@ -6654,6 +6654,13 @@ def _dispatch_cli(
     if protocol in _HELP_REQUIRED and protocol != "dsh" and not _model_args(profile.cli_args):
         offset = 2 if protocol in ("codex", "opencode") else 1
         cmd[offset:offset] = ["--model", profile.model]
+    if protocol == "codex":
+        from ..engines import codex_disable_mcp_args
+
+        mcp_flags = codex_disable_mcp_args()
+        if mcp_flags:
+            pos = cmd.index("-") if "-" in cmd else len(cmd)
+            cmd[pos:pos] = mcp_flags
     if protocol == "opencode" and not _cli_requests_json_output(profile.cli_args):
         cmd[2:2] = ["--format", "json"]
         profile = replace(profile, cli_args=tuple(cmd[1:]))

@@ -60,6 +60,8 @@ class OracleReceipt:
     input_digest: str | None = None
     result_digest: str | None = None
     checks: list[dict[str, Any]] = field(default_factory=list)
+    coverage_mode: str = "strict_v2"
+    infra_blocked: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -382,7 +384,15 @@ def _read_checks(root: Path, checks: Any) -> list[dict]:
     return sorted(records, key=lambda c: str(c["id"]))
 
 
-def _validate_result(payload: dict, passed: bool, checks: Any, metric: Any) -> None:
+def _validate_result(
+    payload: dict,
+    passed: bool,
+    checks: Any,
+    metric: Any,
+    *,
+    coverage_mode: str = "strict_v2",
+    required_recipe_ids: list[str] | None = None,
+) -> None:
     if not isinstance(passed, bool):
         raise ValueError("oracle_passed_invalid")
     if _metric(metric, strict=True) is None and (
@@ -404,7 +414,16 @@ def _validate_result(payload: dict, passed: bool, checks: Any, metric: Any) -> N
             or not row["evidence"] or row.get("sha256") != hashlib.sha256(content.encode()).hexdigest()
         ):
             raise ValueError("oracle_evidence_mismatch")
-    if checked != set(payload["scenario_ids"]):
+    if coverage_mode == "command_gate":
+        if not checks:
+            raise ValueError("oracle_command_gate_missing_checks")
+        if not required_recipe_ids:
+            raise ValueError("oracle_command_gate_missing_required_recipe_ids")
+        if checked != set(required_recipe_ids):
+            missing = sorted(set(required_recipe_ids) - checked)
+            extra = sorted(checked - set(required_recipe_ids))
+            raise ValueError(f"oracle_command_gate_coverage_mismatch:missing={','.join(missing)};extra={','.join(extra)}")
+    elif checked != set(payload["scenario_ids"]):
         raise ValueError("oracle_coverage_mismatch:" + ",".join(sorted(set(payload["scenario_ids"]) - checked)))
     if checks and passed != all(row["passed"] for row in checks):
         raise ValueError("oracle_inconsistent_verdict")
@@ -424,6 +443,7 @@ def validate_receipt(
         scope == "describe" or type(receipt.get("version")) is not int or receipt["version"] != 2
         or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
         or receipt.get("tamper_violations") or receipt.get("test_tampering_candidates")
+        or receipt.get("infra_blocked")
         or (receipt.get("passed") and receipt.get("rejection_reason"))
         or receipt.get("oracle_cmd") != contract["oracle_cmd"]
         or receipt.get("oracle_version") != contract["oracle_version"]
@@ -431,7 +451,12 @@ def validate_receipt(
         or receipt.get("input_digest") != contracts.digest(payload)
     ):
         raise ValueError("oracle_receipt_binding_mismatch")
-    _validate_result(payload, receipt.get("passed"), receipt.get("checks"), receipt.get("metric_value"))
+    cov_mode = contract.get("coverage_mode", "strict_v2")
+    _validate_result(
+        payload, receipt.get("passed"), receipt.get("checks"), receipt.get("metric_value"),
+        coverage_mode=cov_mode,
+        required_recipe_ids=contract.get("required_recipe_ids"),
+    )
     # Also detect damaged persisted results when independent review is off.
     if receipt.get("result_digest") != contracts.digest([
         receipt["input_digest"], receipt["passed"], receipt.get("metric_value"), receipt["checks"],
@@ -484,15 +509,19 @@ def run_oracle(
     context: dict[str, Any] = {"oracle_cmd": oracle_cmd, "oracle_version": oracle_version}
     payload: dict = {}
 
-    def reject(code: int, reason: str, *, violations=None, candidates=None) -> OracleReceipt:
+    def reject(
+        code: int, reason: str, *, violations=None, candidates=None, infra_blocked: bool = False
+    ) -> OracleReceipt:
         return OracleReceipt(
             passed=False, exit_code=code, metric_value=None, duration_ms=int((time.monotonic() - t0) * 1000),
             rejection_reason=reason, tamper_violations=violations or [],
-            test_tampering_candidates=candidates or [], **context,
+            test_tampering_candidates=candidates or [], infra_blocked=infra_blocked, **context,
         )
 
+    cov_mode = "strict_v2"
     if contract is not None:
         try:
+            cov_mode = contract.get("coverage_mode", "strict_v2")
             head = contracts.resolve_base(wt, "HEAD")
             if candidate_commit is not None and candidate_commit != head:
                 raise ValueError("oracle_candidate_mismatch")
@@ -511,6 +540,7 @@ def run_oracle(
             context.update(
                 version=2, scope=scope, candidate_commit=head, oracle_digest=contract["oracle_digest"],
                 contract_digest=contract["contract_digest"], input_digest=contracts.digest(payload),
+                coverage_mode=cov_mode,
             )
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             return reject(99, str(exc))
@@ -609,8 +639,18 @@ def run_oracle(
             if contract is not None:
                 if type(data.get("version")) is not int or data["version"] != 2:
                     raise ValueError("oracle_v2_required")
+                if cov_mode == "command_gate" and data.get("infra_blocked") is True:
+                    return reject(
+                        93,
+                        str(data.get("rejection_reason") or "infra_blocked"),
+                        infra_blocked=True,
+                    )
                 checks = _read_checks(root, data.get("checks"))
-                _validate_result(payload, passed, checks, metric)
+                _validate_result(
+                    payload, passed, checks, metric,
+                    coverage_mode=cov_mode,
+                    required_recipe_ids=contract.get("required_recipe_ids"),
+                )
                 context["checks"] = checks
                 context["result_digest"] = contracts.digest([context["input_digest"], passed, metric, checks])
             elif "checks" in data and data["checks"] is not None:

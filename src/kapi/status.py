@@ -83,12 +83,31 @@ def summarize_status(state: dict) -> dict:
 def run(args: argparse.Namespace) -> None:
     """status：定位 active run → 读 STATE_JSON → emit 只读快照。
 
-    无 active run / 定位失败 / state 文件缺失 → exit 3（env_missing）。
+    仅当隐式调用（未传 `--run-ts` 且当前目录不是 Git 仓库）并检测到非 Git 多仓虚拟项目
+    工作区（`.kapi/workspace.toml` 或 ≥2 个一级 Git 子仓）时，返回聚合多仓状态；
+    其余显式路径/run_ts 缺失或普通单仓无 active run 仍严格返回 exit 3（env_missing）。
     """
+    from pathlib import Path
+
     try:
         p = _paths.load_paths(args)
         state = _state.read_state(p.state_json)
     except (_paths.PathsError, FileNotFoundError) as e:
+        explicit_run_ts = getattr(args, "run_ts", None)
+        explicit_proj = getattr(args, "proj", None)
+        if not explicit_run_ts and not explicit_proj:
+            from .v3 import workspace as _workspace
+
+            cwd = Path(getattr(args, "repo", None) or ".").resolve()
+            if not _workspace._is_git_repo(cwd):
+                try:
+                    ws_cfg = _workspace.detect_workspace(cwd, walk_ancestors=False)
+                    if ws_cfg is not None:
+                        _io.emit(_workspace.workspace_status(ws_cfg.root))
+                        return
+                except _workspace.WorkspaceError as wexc:
+                    _io.emit_error("workspace_invalid", str(wexc), exit_code=1)
+                    return
         _io.emit_error("env_missing", str(e), exit_code=3)
         return
 

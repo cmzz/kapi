@@ -8,6 +8,13 @@ category: Workflow
 
 `kapi daemon` 持有调度权。设置 HOST 为本宿主映射中的来源标识。每次目标操作都传入该来源。本入口负责把需求和授权交给它，展示实际进展。不要启动第二个调度循环、用聊天轮询或复制另一宿主的私有会话。直接从 Claude Code 命令进入时使用 `--host claude`。其他入口按自身的宿主映射填写来源。
 
+## 0. 零摩擦快捷入口（推荐：单仓 `from-spec` 与多仓 `workspace`）
+
+- **单仓 OpenSpec 变更**：若仓库已冻结 `openspec/changes/$CHANGE/`，直接运行 `kapi goal from-spec --host "$HOST" --change "$CHANGE"` 查看一屏预览（自动解析 `tasks.md` DAG、按 `.kapi/verify.toml` → `.kapi/config.toml` `[verify]` → 项目测试栈自动采用验收命令并 SHA-256 锁定、以诚实 `command_gate` + 只读沙盒异源审查启动，默认强模型异源 `claude` + `codex` 与效果优先软观测预算 `soft / $200 / $100`）；确认后加 `--yes`（或 `--run`）一键建目标、导任务并启动。
+- **严禁多余盘问与手写 Oracle**：当仓库已有 `.kapi/verify.toml`、`.kapi/config.toml` `[verify]` 或标准测试命令时，**禁止**退回旧版 `kapi goal create --verifier-cmd` 触发 `oracle_describe_failed:1` 或要求用户手写 v2 Oracle 脚本，也**禁止**就 `--budget-policy soft` / 小额预算微调反复追问用户——直接以 `from-spec` 一屏预览交付确认即可。
+- **非 Git 多仓虚拟项目**：若当前目录包含多个独立或软链 Git 仓库（如前后端分离项目），优先使用 `kapi workspace init` / `kapi workspace status` / `kapi workspace goal --change "$CHANGE" --yes` / `kapi workspace verify` / `kapi workspace digest`。每个子仓跑独立 v3 Goal，终验时同时只读挂载全部子仓的不可变候选提交做跨仓契约审查并写入 Composite Checkpoint。
+- **强制路由原则**：只要已有冻结 OpenSpec 且进入多轮或过夜无人值守实施，一律进入 `kapi goal from-spec` 或 `kapi workspace goal`，禁止退回裸 subagent 手工编排。
+
 ## 1. 先识别请求
 
 - 已有目标先执行 `kapi goal show --host "$HOST" --goal-id "$GOAL_ID"` 和 `kapi goal digest --host "$HOST" --goal-id "$GOAL_ID" --format markdown`。只读请求到此结束。使用原仓库、目标库和原授权。换宿主不会改动 worker。

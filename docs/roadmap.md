@@ -38,15 +38,15 @@
 - 允许对已有技能生成新版本，与旧版本同场对照，胜出才替换。
 - 验收：自由候选在陌生任务上的对照胜率与成本，至少不低于模板候选；被注入或越权内容零晋级。
 
-## 1.x · 瘦身与可维护性
+## 1.x · 瘦身与可维护性（降级为按需维护，效果与结果导向优先）
 
-1.0 中 `router.py` 增至约 9400 行，其中约四分之三是命令行与 HTTP 计费核算（`_extract_cli_billing` 单函数约 4000 行）；`remember.py` 约 5700 行，主要是只读指令识别正则。两者在多轮审查中靠补丁覆盖构造出的边界输入，单点修复易引出新缺陷。
+> **策略调整（2026-12-24）**：不再把精力花在逐 token 精确计费与硬预算微控上。**费用统计仅作观测参考与防死循环兜底熔断，所有工程优先级一律向「交付效果、缺陷检出率与并行效能」倾斜。**
 
-- 未识别的流形态不再精确计价，统一记为费用未知并按预留额度结算，保持同等安全并删除大部分边界分支。
-- 每种执行端一个规整化模块，输出统一事件，再由单一汇总模型计算会话与步骤费用。
-- 用真实 Claude、Codex、OpenCode 运行录制的输出流作回归样本，替代手工构造的对抗输入。
-- 任务显式声明只读，替代自由文本推断；正则识别降为辅助提示。
-- 验收：计费与预算相关测试全部保留并通过，真实样本零少算，两文件合计显著缩减。
+1.0 中 `router.py` 约 9,400 行（主要来自历史 CLI/HTTP 细粒度计费解析）、`remember.py` 约 5,700 行。后续仅做按需减法，不再新增复杂计费边界分支：
+
+- 未识别的流形态统一按参考预留记账，**不因为细粒度费用解析差异阻塞高质量推理或验收**。
+- 新能力优先落在高内聚独立模块中（`oracle_adapter.py`、`verify_recipes.py`、`readonly_review.py`、`workspace.py`），避免继续叠加巨石文件。
+- 计费/预算账本定位调整为 **「透明参考账单 + 极端失控熔断」**，而非前置硬拦截门禁。
 
 ## 1.x · Orca 外部执行运行时与异构多 Harness 编排
 
@@ -85,11 +85,22 @@
 - **并行零脏主线（Phase 2）**：制造 rebase 冲突或合入回归失败，Merge Queue 100% 驱逐冲突分支，`goal_branch` 零破坏。
 - **防膨胀门槛**：`daemon.py` 与 `router.py` 各自净增 ≤ 150 行，全量既有测试 + 录制回放/故障注入测试 100% 通过。
 
-## 后续 · 多仓库协同交付（Phase 3 / Multi-Repo Goal Manifest）
+## 1.1 · 零摩擦落地、多仓协同与深度实证验收（基于真实双仓过夜实战复盘）
 
-当前 Kapi v3 的 Goal、Checkpoint 与 `goal_branch` 均为单仓库模型。完成单仓异构并行（Phase 2）后，针对真实跨仓联调场景（如独立前后端仓库、SDK + 服务端协同迁移）另立 OpenSpec 演进多仓库能力：
+基于 `PikPak Referral`（非 Git 聚合目录 + Go 后端 / Vue 前端双仓过夜交付）的真实狗粮复盘，以及 Buro + Codex 对 `v1.0.1` 源码的联合只读审计，确立 1.1 版本四大核心支柱（坚持 **「效果与效能优先，检测质量 > 降低摩擦 > 成本微调」**）：
 
-- **多仓 Manifest 与基线锁定**：Goal 升级为按 `repo_key` 记录多仓库路径、基线 SHA、`goal_branch` 与各自 `protected_paths` / `write_scopes`。
-- **按仓路由与独立封印**：每个 Task 显式绑定目标仓库（或只读跨仓联调上下文），各仓独立执行 worktree 隔离、封印与串行 Merge Queue。
-- **复合 Checkpoint 与原子/补偿晋升**：引入跨仓复合 Checkpoint（按仓保存 SHA 映射），终验在所有关联仓的指定候选提交组合上运行独立联调 Oracle；任一仓晋升失败时触发跨仓补偿回滚，保持版本系列与可追溯性一致。
+### 切片 1 · `kapi-spec` 确定性去噪与跨仓只读联审
+- **Anchor + Noise 确定性过滤门**：在 `src/kapi/schema.py` 与 `src/kapi/spec_pipeline.py` 的 `parse_spec_review()` 中引入锚点与缺陷机制校验——无有效文件/行号/需求锚点或纯风格项归类为 `noise`（保留审计但**不消耗 `max_rounds`**）；对无锚点但标为 `critical` 的疑似高危项执行定向补证或升级提醒，防止静默误杀真实 P0。
+- **多仓只读跨仓联审**：支持 `--extra-repo <path>` 或自动读取父目录 `.kapi/workspace.toml`，在只读沙箱中联合审查生产端/消费端源码与契约（新增 `cross-repo-contract` 类目），运行前后对关联仓执行 `git status` 只读完整性校验。
+
+### 切片 2 · `kapi goal from-spec` 一键冷启动、声明式验证配方与只读全仓终验
+- **单命令桥接（消灭 7 步启动仪式与手写 v2 Oracle 门槛）**：新增 `kapi goal from-spec --change <id> [--test-cmd "..."] [--verify-config .kapi/verify.toml] [--runtime auto] [--yes]`，自动复用 `parse_tasks` 将冻结的 `tasks.md` 编译为幂等任务 DAG，完成建目标、入队、preflight 探测与启动。
+- **诚实的分级验证契约（`oracle_adapter.py`）**：严格区分 `strict_v2`（逐场景机械断言）与 `command_gate`（原生 `--test-cmd` / `.kapi/verify.toml` 套件门禁 + detached checkout + `protected_paths` SHA-256 防篡改 + AST 测试篡改检测 + 真实结构化回执），**绝不把单个退出码伪造为 N 条逐场景通过证明**。
+- **声明式离线深度验证配方（`verify_recipes.py` / `.kapi/verify.toml`）**：不把 Go/Vue/Docker 写死在核心，改为项目声明式配置（默认 `argv` 数组 `shell=False`、自动锁定配方及引用脚本 SHA-256、启动前 preflight 检查 `requires_bin`、`required = true` 缺基础设施一律 `infra_blocked` 绝不假绿）。
+- **只读沙箱跨厂商全仓终验（`readonly_review.py`）**：补齐现行 4.5KB 截断无工具 `evidence_review` 盲区，在干净 detached 候选提交上以只读沙箱挂载完整仓库上下文进行跨厂商结构化审校，与 `command_gate` 形成高置信度闭环。
+
+### 切片 3 · Phase 3 多仓协同工作区（Arch A：Workspace Coordinator）
+- **采用组合协调层架构（非单表重写）**：新增独立模块 `src/kapi/v3/workspace.py` 与 `.kapi/workspace.toml`，允许非 Git 聚合父目录直接运行 `kapi status` 与 `kapi workspace goal from-spec`（彻底消除 `env_missing`）。
+- **子仓独立自治 + 跨仓联合只读终验**：每个子仓沿用既有经过 4 故障点验证的单仓 v3 Goal、worktree 隔离、Orca 并行与串行 Merge Queue；当各子仓到达候选提交后，Coordinator 在隔离只读目录集上挂载不可变 `{repo_key -> candidate_sha}` 清单执行**跨仓只读联审与跨仓验证配方**，全部通过后产出复合 Checkpoint（显式持久化部分晋升与补偿恢复状态）。
+- **防膨胀硬门槛**：`store.py` 净增 ≤ 100 行、`daemon.py` 净增 ≤ 120 行、`router.py` 净增 ≤ 50 行；核心逻辑隔离在独立新模块中。
 - **可选扩展（按实证决定）**：仅当 Orca 补齐只读沙箱、成员固定、完整单员计费与确认全停 7 项证据后，再评估实现独立的 `collaboration.py::Host` 跑 `solo/relay/swarm` A/B/C 对照。

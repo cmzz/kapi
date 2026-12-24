@@ -72,7 +72,8 @@ def prepare(
         ):
             raise ValueError("verifier_group_evidence_mismatch")
     index = {row["id"]: row for row in contract["scenarios"]} if contract else {}
-    if set(checks) - set(index):
+    cov_mode = contract.get("coverage_mode", "strict_v2") if contract else "strict_v2"
+    if cov_mode != "command_gate" and set(checks) - set(index):
         raise ValueError("verifier_unknown_scenario")
     prefix = (
         "# Kapi Independent Cross-Vendor Evidence Review\n"
@@ -107,7 +108,8 @@ def prepare(
         if label in checks:
             check = checks[label]
             corpus = f"Result: {check['content']}"
-            requirement = json.dumps(index[label], ensure_ascii=False)
+            req_obj = index[label] if label in index else {"id": label, "coverage_mode": cov_mode}
+            requirement = json.dumps(req_obj, ensure_ascii=False)
             entry = f"ID: {label}\nRequirement: {requirement}\nEvidence SHA256: {check['sha256']}\n{corpus}\n"
         else:
             corpus = diff + "\n\n" + summary

@@ -107,6 +107,34 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
                       help="Max parallel code tasks with disjoint write_scopes (default: 1 local, 2 orca)")
     p_gc.set_defaults(handler=cmd_goal_create, _cmd_path="goal create")
 
+    p_gfs = sub_goal.add_parser(
+        "from-spec",
+        help="Single-command OpenSpec-to-Goal launcher (auto-imports tasks.md DAG & .kapi/verify.toml)",
+    )
+    p_gfs.add_argument("--repo", default=".")
+    p_gfs.add_argument("--change", required=True, help="OpenSpec change ID under openspec/changes/<change>")
+    p_gfs.add_argument("--base-branch", default=None)
+    p_gfs.add_argument("--verify-config", default=None, help="Repo-relative path to `.kapi/verify.toml`")
+    p_gfs.add_argument("--test-cmd", default=None, help="Fallback verification command (honest command_gate)")
+    p_gfs.add_argument("--protected-path", action="append", default=[])
+    p_gfs.add_argument("--requires-bin", action="append", default=[])
+    p_gfs.add_argument("--write-scope", action="append", default=[])
+    p_gfs.add_argument("--generator", "--worker", dest="generator", default=None)
+    p_gfs.add_argument("--verifier", default=None)
+    p_gfs.add_argument("--verifier-review", choices=["off", "milestone", "always"], default="milestone")
+    p_gfs.add_argument("--budget-policy", choices=["soft", "hard"], default="soft")
+    p_gfs.add_argument("--total-budget-usd", type=float, default=200.0)
+    p_gfs.add_argument("--daily-budget-usd", type=float, default=100.0)
+    p_gfs.add_argument("--max-rounds", type=int, default=100)
+    p_gfs.add_argument("--max-no-progress", type=int, default=8)
+    p_gfs.add_argument("--runtime", dest="execution_runtime", choices=["auto", "local", "orca"], default="auto")
+    p_gfs.add_argument("--max-concurrency", type=int, default=None)
+    p_gfs.add_argument("--request-id", default=None)
+    p_gfs.add_argument("--skip-preflight", action="store_true")
+    p_gfs.add_argument("--yes", action="store_true", help="Confirm preview and atomically create + import DAG + start goal")
+    p_gfs.add_argument("--run", action="store_true", help="Also run one daemon tick immediately after launch (implies --yes)")
+    p_gfs.set_defaults(handler=cmd_goal_from_spec, _cmd_path="goal from-spec")
+
     p_gl = sub_goal.add_parser("list", help="List durable goals")
     p_gl.add_argument("--phase", default=None)
     p_gl.set_defaults(handler=cmd_goal_list, _cmd_path="goal list")
@@ -247,7 +275,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_or.add_argument("--blocker", default=None)
     p_or.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca reply")
 
-    for cmd in (p_gc, p_gl, p_gs, p_gt, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_series, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
+    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gt, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_series, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
         cmd.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
     for cmd in (p_gp, p_gr, p_ga):
         cmd.add_argument("--revision", type=int, help="Current revision from goal show")
@@ -325,6 +353,44 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     sub_rtr = p_rtr.add_subparsers(dest="router_cmd", required=True)
     p_rtrl = sub_rtr.add_parser("list", help="List built-in and custom agent/model profiles with readiness status")
     p_rtrl.set_defaults(handler=cmd_router_list, _cmd_path="router list")
+
+    # ===== workspace =====
+    p_ws = sub.add_parser("workspace", help="Multi-repo virtual project workspace coordinator (Arch A)")
+    p_ws.add_argument("--dir", dest="ws_dir", default=".", help="Workspace root directory (default: .)")
+    p_ws.add_argument("--db", dest="ws_db", default=None, help="Override workspace SQLite state DB path")
+    sub_ws = p_ws.add_subparsers(dest="workspace_cmd", required=True)
+
+    p_wsi = sub_ws.add_parser("init", help="Generate .kapi/workspace.toml from discovered child Git repos")
+    p_wsi.add_argument("--name", default=None)
+    p_wsi.add_argument("--force", action="store_true")
+    p_wsi.set_defaults(handler=cmd_workspace_init, _cmd_path="workspace init")
+
+    p_wss = sub_ws.add_parser("status", help="Show aggregated status across all repositories in the workspace")
+    p_wss.set_defaults(handler=cmd_workspace_status, _cmd_path="workspace status")
+
+    p_wsg = sub_ws.add_parser("goal", help="Preview or launch coordinated per-repo v3 Goals across the workspace")
+    p_wsg.add_argument("--change", required=True, help="OpenSpec change ID shared across workspace repos")
+    p_wsg.add_argument("--generator", "--worker", dest="generator", default=None)
+    p_wsg.add_argument("--verifier", default=None)
+    p_wsg.add_argument("--runtime", dest="execution_runtime", choices=["auto", "local", "orca"], default="auto")
+    p_wsg.add_argument("--budget-policy", choices=["soft", "hard"], default=None)
+    p_wsg.add_argument("--total-budget-usd", type=float, default=None)
+    p_wsg.add_argument("--daily-budget-usd", type=float, default=None)
+    p_wsg.add_argument("--skip-preflight", action="store_true")
+    p_wsg.add_argument("--yes", action="store_true")
+    p_wsg.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
+    p_wsg.set_defaults(handler=cmd_workspace_goal, _cmd_path="workspace goal")
+
+    p_wsv = sub_ws.add_parser("verify", help="Run cross-repo read-only verification and record composite checkpoint")
+    p_wsv.add_argument("--ws-goal-id", default=None)
+    p_wsv.add_argument("--verifier", default=None)
+    p_wsv.add_argument("--generator", default=None)
+    p_wsv.add_argument("--timeout-sec", type=int, default=300)
+    p_wsv.set_defaults(handler=cmd_workspace_verify, _cmd_path="workspace verify")
+
+    p_wsd = sub_ws.add_parser("digest", help="Output unified multi-repo Executive Digest")
+    p_wsd.add_argument("--ws-goal-id", default=None)
+    p_wsd.set_defaults(handler=cmd_workspace_digest, _cmd_path="workspace digest")
 
 
 # ============================================================
@@ -442,6 +508,68 @@ def cmd_goal_set_worker(args):
 
 def cmd_goal_env(args: argparse.Namespace) -> None:
     _io.emit({"ok": True, "environment": host.detect_environment()})
+
+
+def cmd_goal_from_spec(args: argparse.Namespace) -> None:
+    from . import from_spec as _from_spec
+
+    try:
+        root = _resolve_repo_root(args.repo)
+        db = _resolve_db_path(args, root)
+        do_yes = bool(args.yes or args.run)
+        result = _from_spec.launch_from_spec(
+            repo_root=root,
+            change=args.change,
+            base_branch=args.base_branch,
+            verify_config_rel=args.verify_config,
+            test_cmd=args.test_cmd,
+            protected_paths=args.protected_path or None,
+            requires_bin=args.requires_bin or None,
+            write_scopes=args.write_scope or None,
+            generator=args.generator,
+            verifier=args.verifier,
+            verifier_review=args.verifier_review,
+            budget_policy=args.budget_policy,
+            total_budget_usd=args.total_budget_usd,
+            daily_budget_usd=args.daily_budget_usd,
+            max_rounds=args.max_rounds,
+            max_no_progress=args.max_no_progress,
+            execution_runtime=args.execution_runtime,
+            max_concurrency=args.max_concurrency,
+            yes=do_yes,
+            db_path=db,
+            caller_host=getattr(args, "caller", None),
+            request_id=args.request_id,
+            skip_preflight=bool(args.skip_preflight),
+        )
+        if not result.get("ok"):
+            _io.emit(result)
+            sys.exit(2 if result.get("infra_blocked") else 1)
+        if args.run and result.get("goal"):
+            store = KapiStore(db)
+            failures = 0
+
+            def _on_fail(r: dict) -> None:
+                nonlocal failures
+                failures += 1
+
+            ticks = _daemon.run_daemon(
+                store,
+                goal_id=result["goal"]["goal_id"],
+                max_ticks=1,
+                poll_sec=0.1,
+                use_worktree=True,
+                on_failure=_on_fail,
+            )
+            result["daemon_ticks"] = ticks
+            result["daemon_failures"] = failures
+            if failures:
+                result["ok"] = False
+                _io.emit(result)
+                sys.exit(1)
+        _io.emit(result)
+    except Exception as exc:
+        _io.emit_error("goal_from_spec_failed", str(exc), exit_code=1)
 
 
 def cmd_goal_start(args):
@@ -800,3 +928,85 @@ def cmd_router_list(args: argparse.Namespace) -> None:
         status = _router.check_profile_readiness(p)
         items.append({**host.binding(p), **status, "vendor": p.vendor, "tier": p.tier, "model": p.model})
     _io.emit({"ok": True, "profiles": items})
+
+
+def cmd_workspace_init(args: argparse.Namespace) -> None:
+    from . import workspace as _workspace
+
+    try:
+        res = _workspace.init_workspace(Path(args.ws_dir), name=args.name, force=bool(args.force))
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("workspace_init_failed", str(exc), exit_code=1)
+
+
+def cmd_workspace_status(args: argparse.Namespace) -> None:
+    from . import workspace as _workspace
+
+    try:
+        res = _workspace.workspace_status(
+            Path(args.ws_dir),
+            db_path=Path(args.ws_db) if args.ws_db else None,
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("workspace_status_failed", str(exc), exit_code=1)
+
+
+def cmd_workspace_goal(args: argparse.Namespace) -> None:
+    from . import workspace as _workspace
+
+    try:
+        res = _workspace.launch_workspace_goal(
+            Path(args.ws_dir),
+            change=args.change,
+            yes=bool(args.yes),
+            generator=args.generator,
+            verifier=args.verifier,
+            execution_runtime=args.execution_runtime,
+            budget_policy=args.budget_policy,
+            total_budget_usd=args.total_budget_usd,
+            daily_budget_usd=args.daily_budget_usd,
+            db_path=Path(args.ws_db) if args.ws_db else None,
+            caller_host=getattr(args, "caller", None),
+            skip_preflight=bool(args.skip_preflight),
+        )
+        if not res.get("ok"):
+            _io.emit(res)
+            sys.exit(2 if res.get("infra_blocked") else 1)
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("workspace_goal_failed", str(exc), exit_code=1)
+
+
+def cmd_workspace_verify(args: argparse.Namespace) -> None:
+    from . import workspace as _workspace
+
+    try:
+        res = _workspace.verify_workspace(
+            Path(args.ws_dir),
+            ws_goal_id=args.ws_goal_id,
+            verifier=args.verifier,
+            generator=args.generator,
+            timeout_sec=args.timeout_sec,
+            db_path=Path(args.ws_db) if args.ws_db else None,
+        )
+        _io.emit(res)
+        if not res.get("verified"):
+            sys.exit(2 if res.get("infra_blocked") else 1)
+    except Exception as exc:
+        _io.emit_error("workspace_verify_failed", str(exc), exit_code=1)
+
+
+def cmd_workspace_digest(args: argparse.Namespace) -> None:
+    from . import workspace as _workspace
+
+    try:
+        res = _workspace.workspace_digest(
+            Path(args.ws_dir),
+            ws_goal_id=args.ws_goal_id,
+            db_path=Path(args.ws_db) if args.ws_db else None,
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("workspace_digest_failed", str(exc), exit_code=1)

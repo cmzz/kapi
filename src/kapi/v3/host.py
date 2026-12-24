@@ -338,17 +338,21 @@ def routing(
     profiles,
     *,
     execution_runtime: str = "local",
+    coverage_mode: str = "strict_v2",
 ):
     gen, ver = router.assert_cross_vendor(generator, verifier, profiles)
+    if router.infer_underlying_vendor(ver) == "xiaomi" or (
+        (execution_runtime == "orca" or coverage_mode == "command_gate")
+        and ver.tier == "cheap"
+    ):
+        raise router.CrossVendorViolationError(
+            f"Verifier profile ({ver.name}) violates cost-tier invariant (cheap/mimo forbidden)"
+        )
     if execution_runtime == "orca":
         if budget_policy != "soft":
             raise ValueError(
                 "Orca runtime cannot enforce hard provider limits. "
                 "Explicitly authorize --budget-policy soft."
-            )
-        if ver.tier == "cheap" or router.infer_underlying_vendor(ver) == "xiaomi":
-            raise router.CrossVendorViolationError(
-                f"Verifier profile ({ver.name}) violates cost-tier invariant (cheap/mimo forbidden)"
             )
         from . import orca_client, orca_worker
 
@@ -359,13 +363,24 @@ def routing(
             f"{gen.name} cannot enforce {budget_policy} limits. "
             "Use a compatible worker or explicitly authorize --budget-policy soft"
         )
-    if review != "off" and not router.supports_tool_free(ver):
-        raise ValueError(
-            f"verifier profile {ver.name!r} cannot run tool-free evidence review"
-        )
+    readonly_reviewer = False
+    if review != "off":
+        if coverage_mode == "command_gate":
+            from . import readonly_review as _ro_review
+
+            if _ro_review.supports_readonly_review(ver):
+                if not router.profile_allowed_for_budget_policy(ver, budget_policy):
+                    raise ValueError(
+                        f"verifier profile {ver.name!r} cannot enforce {budget_policy} limits"
+                    )
+                readonly_reviewer = True
+        if not readonly_reviewer and not router.supports_tool_free(ver):
+            raise ValueError(
+                f"verifier profile {ver.name!r} cannot run tool-free evidence review"
+            )
     selected = {"worker": (gen, "handoff" if gen.adapter == "handoff" else "worker")}
     if review != "off":
-        selected["reviewer"] = (ver, "reviewer")
+        selected["reviewer"] = (ver, "worker" if readonly_reviewer else "reviewer")
     if planner:
         selected["planner"] = (router.resolve_profile(planner, profiles), "planner")
     readiness = {}
@@ -418,6 +433,7 @@ def set_worker(store, *, goal_id, revision, generator, preview, expect_digest):
         goal["budget_policy"],
         profiles,
         execution_runtime=goal.get("execution_runtime", "local"),
+        coverage_mode=(goal.get("contract") or {}).get("coverage_mode", "strict_v2"),
     )
     worker = roles["worker"]
     if readiness["worker"]["adapter"] == "handoff" and not goal["contract"]:

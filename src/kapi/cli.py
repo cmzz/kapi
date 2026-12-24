@@ -557,6 +557,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sr_run.add_argument("--retries", type=int, default=0, help="引擎失败重试次数")
     p_sr_run.add_argument("--codex-bin", dest="codex_bin", default=None, help="覆盖 codex 路径")
     p_sr_run.add_argument("--config", default=None, help="显式 TOML 配置路径")
+    p_sr_run.add_argument(
+        "--extra-repo",
+        action="append",
+        default=None,
+        help="只读挂载的关联仓库路径（可重复；支持跨仓契约联审，评审前后强校验零修改）",
+    )
+    p_sr_run.add_argument(
+        "--no-noise-filter",
+        action="store_true",
+        help="关闭确定性 Anchor+Noise 过滤门（保留全部 high 为阻断）",
+    )
     p_sr_run.set_defaults(
         handler=_make_handler("spec_pipeline", "cli_spec_review_run"),
         _cmd_path="spec review run",

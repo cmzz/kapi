@@ -29,6 +29,7 @@ description: Start, inspect or resume a durable OpenSpec goal with Kapi. Use whe
 ### Orca host adapter mapping
 
 - Inside an active Orca terminal (`ORCA_TERMINAL_HANDLE` set and `orca` on PATH), Kapi automatically detects `--host orca` and activates `--runtime orca` (`budget_policy = soft`, `max_concurrency = 2`, strong cross-vendor generator/verifier defaults) for maximum effectiveness and throughput. Run `kapi goal env` to inspect detected capabilities, or pass `--runtime local` to explicitly force local execution.
+- Prefer single-command `kapi goal from-spec --change "$CHANGE"` (add `--yes` to launch) for OpenSpec changes backed by `.kapi/verify.toml`, `.kapi/config.toml` `[verify]`, or standard test suites (never ask the user to hand-write a v2 Oracle script or micro-negotiate soft budget caps), and `kapi workspace {init,status,goal,verify,digest}` when operating from a non-Git virtual multi-repo project directory.
 - Bind or recover a disconnected Orca coordinator session with `kapi goal attach --host orca --goal-id "$GOAL_ID"`.
 - Mirror pending Kapi approvals to Orca Decision Gates (`kapi goal orca sync-gates`), and commit human decisions through `kapi goal approve --host orca --revision "$REVISION"` before resolving the mirrored Orca gate.
 

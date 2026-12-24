@@ -150,11 +150,78 @@ SPEC_REVIEW_SCHEMA = {
                     },
                     "detail": {"type": "string"},
                     "recommendation": {"type": "string"},
+                    "defect_type": {
+                        "type": ["string", "null"],
+                        "enum": [
+                            "contract-break",
+                            "logic-gap",
+                            "security",
+                            "untestable",
+                            "ambiguity",
+                            "style-noise",
+                            None,
+                        ],
+                        "description": "可选缺陷分类；style-noise 将被确定性过滤门归类为非阻断 noise",
+                    },
+                    "anchor": {
+                        "type": ["string", "null"],
+                        "description": "可选显式锚点（如 repo/path.go:42 或 Requirement: Foo）",
+                    },
                 },
             },
         },
     },
 }
+
+SPEC_CROSS_REPO_REVIEW_SCHEMA = {
+    **SPEC_REVIEW_SCHEMA,
+    "properties": {
+        **SPEC_REVIEW_SCHEMA["properties"],
+        "findings": {
+            "type": "array",
+            "items": {
+                **SPEC_REVIEW_SCHEMA["properties"]["findings"]["items"],
+                "properties": {
+                    **SPEC_REVIEW_SCHEMA["properties"]["findings"]["items"]["properties"],
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            *SPEC_REVIEW_SCHEMA["properties"]["findings"]["items"]["properties"]["category"]["enum"],
+                            "cross-repo-contract",
+                        ],
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+def to_codex_strict_schema(schema: dict) -> dict:
+    """Ensure every object with `additionalProperties: false` lists all properties in `required`.
+
+    OpenAI Structured Outputs (`codex exec --output-schema`) rejects strict schemas
+    where `required` omits any key present in `properties`. Optional properties in
+    Kapi schemas allow `null`, so requiring them for Codex preserves full optionality
+    while keeping local `jsonschema.validate` backward-compatible with legacy fixtures.
+    """
+    import copy
+
+    out = copy.deepcopy(schema)
+
+    def _walk(node):
+        if isinstance(node, dict):
+            props = node.get("properties")
+            if isinstance(props, dict) and node.get("additionalProperties") is False:
+                node["required"] = list(props.keys())
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(out)
+    return out
 
 
 def ensure_schema(schema_path: Path, schema: dict = REVIEW_SCHEMA) -> bool:
