@@ -52,6 +52,7 @@ class ReviewRunInputs:
     portable_timeout: Path
     extra_dirs: tuple[Path, ...] = ()
     readonly: bool = False
+    empirical_scratch: Path | None = None
 
 
 class ReviewEngine(ABC):
@@ -87,16 +88,26 @@ _CODEX_LOOP_GUARD = (
 )
 
 
-def codex_disable_mcp_args(env: Mapping[str, str] | None = None) -> list[str]:
+def codex_disable_mcp_args(
+    env: Mapping[str, str] | None = None,
+    *,
+    allow_env_allowlist: bool = False,
+) -> list[str]:
     """Return `-c` flags that disable global MCP servers & apps inside sandboxed `codex exec`.
 
     Prevents multi-minute cold-start timeouts from user-global MCP servers (e.g. OAuth
     servers in `~/.codex/config.toml`) while preserving user auth, proxy, and model_provider.
-    Set `KAPI_CODEX_KEEP_MCP=1` to opt out.
+    Set `KAPI_CODEX_KEEP_MCP=1` to keep all MCP servers.
+    When `allow_env_allowlist=True` (Worker dispatches only — NEVER read-only Verifiers),
+    `KAPI_CODEX_ALLOW_MCP=name1,name2` selectively keeps fast local tool MCPs enabled.
     """
     src = os.environ if env is None else env
-    if (src.get("KAPI_CODEX_KEEP_MCP") or "").strip().lower() in ("1", "true", "yes"):
+    if allow_env_allowlist and (src.get("KAPI_CODEX_KEEP_MCP") or "").strip().lower() in ("1", "true", "yes"):
         return []
+    if not allow_env_allowlist and (src.get("KAPI_CODEX_KEEP_MCP") or "").strip().lower() in ("1", "true", "yes"):
+        return []
+    allow_raw = (src.get("KAPI_CODEX_ALLOW_MCP") or "").strip() if allow_env_allowlist else ""
+    allowed_mcp = {item.strip() for item in allow_raw.split(",") if item.strip()} if allow_raw else set()
     args: list[str] = ["-c", "features.apps=false"]
     codex_home = (src.get("CODEX_HOME") or "").strip()
     cfg_path = (Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")) / "config.toml"
@@ -112,11 +123,54 @@ def codex_disable_mcp_args(env: Mapping[str, str] | None = None) -> list[str]:
             if (
                 isinstance(name, str)
                 and name
+                and name not in allowed_mcp
                 and "." not in name
                 and not any(ch.isspace() or ch in "=\"'" for ch in name)
             ):
                 args.extend(["-c", f"mcp_servers.{name}.enabled=false"])
     return args
+
+
+def _scrubbed_review_env(
+    engine_name: str,
+    *,
+    empirical_scratch: Path | None = None,
+) -> dict[str, str]:
+    """Minimal scrubbed env for review/verifier engines (no KAPI_* or unrelated host secrets)."""
+    safe_keys = (
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TMPDIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "UV_CACHE_DIR",
+        "NPM_CONFIG_CACHE",
+        "GOMODCACHE",
+        "XDG_CACHE_HOME",
+    )
+    engine_keys = (
+        ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME")
+        if engine_name == "codex"
+        else ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR")
+    )
+    env = {k: os.environ[k] for k in (*safe_keys, *engine_keys) if k in os.environ}
+    if empirical_scratch is not None:
+        es = str(empirical_scratch.resolve())
+        env["KAPI_VERIFIER_SCRATCH_DIR"] = es
+        env["TMPDIR"] = es
+    return env
 
 
 class CodexEngine(ReviewEngine):
@@ -136,15 +190,27 @@ class CodexEngine(ReviewEngine):
         self.reasoning_effort = reasoning_effort
 
     def run(self, inputs: ReviewRunInputs) -> int:
+        empirical_scratch = inputs.empirical_scratch.resolve() if inputs.empirical_scratch is not None else None
+        if empirical_scratch is not None:
+            # L2 Empirical Verifier Mode: ONLY empirical_scratch is writable (--cd under workspace-write).
+            # Candidate checkouts and frozen OpenSpec dirs are NEVER passed to --add-dir (which grants write access);
+            # they remain OS a-w + pre/post SHA-256 verified and readable by absolute path.
+            cd_dir = empirical_scratch
+            sandbox_mode = "workspace-write"
+            add_dirs: tuple[Path, ...] = ()
+        else:
+            cd_dir = inputs.repo_root
+            sandbox_mode = "read-only"
+            add_dirs = inputs.extra_dirs
         cmd = [
             str(inputs.portable_timeout),
             str(inputs.timeout_sec),
             self.codex_bin,
             "exec",
             "--cd",
-            str(inputs.repo_root),
+            str(cd_dir),
             "--sandbox",
-            "read-only",
+            sandbox_mode,
             "--skip-git-repo-check",
             "-c",
             f"model_reasoning_effort={self.reasoning_effort}",
@@ -156,19 +222,22 @@ class CodexEngine(ReviewEngine):
         ]
         if self.model:
             cmd += ["--model", self.model]
-        cmd += codex_disable_mcp_args()
-        for extra_dir in inputs.extra_dirs:
+        # Read-only Verifiers NEVER inherit worker KAPI_CODEX_ALLOW_MCP allowlist
+        cmd += codex_disable_mcp_args(allow_env_allowlist=False)
+        for extra_dir in add_dirs:
             cmd += ["--add-dir", str(extra_dir)]
         cmd.append("-")
         inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
         inputs.events_out.parent.mkdir(parents=True, exist_ok=True)
         stdin_text = inputs.focus_text + _CODEX_LOOP_GUARD
+        run_env = _scrubbed_review_env("codex", empirical_scratch=empirical_scratch)
         with inputs.events_out.open("wb") as ev:
             proc = subprocess.run(
                 cmd,
                 input=stdin_text.encode("utf-8"),
                 stdout=ev,
                 stderr=subprocess.STDOUT,
+                env=run_env,
                 check=False,
             )
         return proc.returncode
@@ -220,9 +289,11 @@ class ClaudeEngine(ReviewEngine):
             "--output-format",
             "text",
         ]
+        empirical_scratch = inputs.empirical_scratch.resolve() if inputs.empirical_scratch is not None else None
         if self.model:
             cmd += ["--model", self.model]
         if inputs.readonly:
+            # Always keep Bash disabled for Claude readonly reviews (no OS-level sandbox wrapper around Claude Bash).
             cmd += ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,Bash"]
         for extra_dir in inputs.extra_dirs:
             cmd += ["--add-dir", str(extra_dir)]
@@ -230,6 +301,8 @@ class ClaudeEngine(ReviewEngine):
 
         inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
         inputs.events_out.parent.mkdir(parents=True, exist_ok=True)
+
+        run_env = _scrubbed_review_env("claude", empirical_scratch=empirical_scratch)
 
         with inputs.events_out.open("wb") as ev:
             ev.write(b"# claude -p invocation\n")
@@ -245,6 +318,7 @@ class ClaudeEngine(ReviewEngine):
                 input=prompt.encode("utf-8"),
                 stdout=subprocess.PIPE,
                 stderr=ev,
+                env=run_env,
                 check=False,
             )
             stdout_bytes = proc.stdout or b""

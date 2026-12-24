@@ -117,6 +117,7 @@ class ReadonlyReviewResult:
     verifier_vendor: str = ""
     duration_ms: int = 0
     candidate_commits: dict[str, str] = field(default_factory=dict)
+    raw_verdict: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -250,12 +251,21 @@ def is_reviewer_eligible(
     *,
     is_default_dispatch: bool = True,
 ) -> tuple[bool, bool]:
-    """Single source of truth for reviewer capability across host.py and daemon.py.
+    """Single source of truth for reviewer capability across host.py, orca_worker.py, external.py, and daemon.py.
 
     Returns ``(eligible, use_readonly_sandbox)``.
+    Enables full-codebase read-only sandbox review for ``command_gate`` and soft-budget ``strict_v2`` goals
+    ONLY when ``ver_profile`` is allowed under the goal's ``budget_policy``.
     """
     cov_mode = (goal.get("contract") or {}).get("coverage_mode", "strict_v2")
-    if cov_mode == "command_gate" and is_default_dispatch and supports_readonly_review(ver_profile):
+    bpol = goal.get("budget_policy", "hard")
+    soft_budget = bpol == "soft"
+    if (
+        (cov_mode == "command_gate" or soft_budget)
+        and is_default_dispatch
+        and supports_readonly_review(ver_profile)
+        and _router.profile_allowed_for_budget_policy(ver_profile, bpol)
+    ):
         return True, True
     if _router.supports_tool_free(ver_profile):
         return True, False
@@ -311,9 +321,20 @@ def _resolve_finding_anchor(
     finding: dict[str, Any],
     mounted: dict[str, Path],
     default_repo_key: str,
+    *,
+    frozen_spec_dirs: dict[str, Path] | None = None,
+    scenario_ids: set[str] | None = None,
 ) -> bool:
-    """Verify finding points to an existing file + positive line inside a mounted checkout."""
+    """Verify finding points to an existing file + positive line inside a mounted checkout,
+    OR for `missing-requirement` findings, a valid frozen OpenSpec file or scenario ID."""
+    dtype = str(finding.get("defect_type") or "").lower()
     raw_file = finding.get("file")
+    if dtype == "missing-requirement" and scenario_ids:
+        valid_sids = {s for s in scenario_ids if isinstance(s, str) and s.strip()}
+        if isinstance(raw_file, str) and raw_file.strip().startswith("openspec:"):
+            sid = raw_file.strip()[len("openspec:") :].strip()
+            if sid and sid in valid_sids:
+                return True
     if not isinstance(raw_file, str) or not raw_file.strip() or raw_file.strip() in ("-", "N/A", "none"):
         return False
     raw_line = finding.get("line")
@@ -322,7 +343,6 @@ def _resolve_finding_anchor(
     rel_clean = raw_file.strip()
     repo_key = finding.get("repo")
     if not isinstance(repo_key, str) or repo_key not in mounted:
-        # Check if file starts with any mounted "<repo_key>/" prefix before falling back
         matched_key = next((rk for rk in mounted if rel_clean.startswith(rk + "/")), None)
         repo_key = matched_key or default_repo_key
     root = mounted[repo_key].resolve()
@@ -335,7 +355,18 @@ def _resolve_finding_anchor(
         candidate.relative_to(root)
     except ValueError:
         return False
-    return candidate.is_file()
+    if candidate.is_file():
+        return True
+    if dtype == "missing-requirement" and frozen_spec_dirs and repo_key in frozen_spec_dirs:
+        froot = frozen_spec_dirs[repo_key].resolve()
+        fcand = (froot / p).resolve()
+        try:
+            fcand.relative_to(froot)
+        except ValueError:
+            return False
+        if fcand.is_file():
+            return True
+    return False
 
 
 def filter_readonly_findings(
@@ -343,6 +374,9 @@ def filter_readonly_findings(
     raw_findings: list[dict[str, Any]],
     mounted: dict[str, Path],
     default_repo_key: str,
+    *,
+    frozen_spec_dirs: dict[str, Path] | None = None,
+    scenario_ids: set[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Deterministically classify findings into blocking, non_blocking, noise, and escalation_findings."""
     blocking: list[dict[str, Any]] = []
@@ -356,7 +390,13 @@ def filter_readonly_findings(
         sev = str(row.get("severity") or "medium").lower()
         dtype = str(row.get("defect_type") or "bug").lower()
         issue = str(row.get("issue") or "")
-        anchored = _resolve_finding_anchor(row, mounted, default_repo_key)
+        anchored = _resolve_finding_anchor(
+            row,
+            mounted,
+            default_repo_key,
+            frozen_spec_dirs=frozen_spec_dirs,
+            scenario_ids=scenario_ids,
+        )
         is_style = dtype in _STYLE_DEFECT_TYPES or (dtype == "bug" and bool(_STYLE_ISSUE_RE.search(issue)) and not anchored)
 
         enriched = {
@@ -472,8 +512,9 @@ def _default_engine_runner(
     output_path: Path,
     timeout_sec: int,
     portable_timeout: Path | None = None,
+    empirical_scratch: Path | None = None,
 ) -> str:
-    """Invoke the REAL CodexEngine (--sandbox read-only) or ClaudeEngine (readonly=True)."""
+    """Invoke the REAL CodexEngine or ClaudeEngine (L1 strict read-only, or L2 empirical scratch)."""
     vendor_l = verifier_profile.vendor.lower()
     bin_l = (verifier_profile.cli_bin or verifier_profile.name).lower()
     events_path = output_path.parent / "readonly-review.events.log"
@@ -513,6 +554,7 @@ def _default_engine_runner(
         portable_timeout=pt,
         extra_dirs=extra_checkouts,
         readonly=True,
+        empirical_scratch=empirical_scratch,
     )
     rc = engine.run(inputs)
     if rc != 0:
@@ -534,9 +576,13 @@ def run_readonly_review(
     generator_identities: list[str] | None = None,
     timeout_sec: int = 300,
     review_runner: Callable[..., str] | None = None,
+    empirical: bool | None = None,
+    scenario_ids: list[str] | None = None,
 ) -> ReadonlyReviewResult:
     """Mount 1..N clean detached candidate checkouts read-only and run cross-vendor review."""
     t0 = time.monotonic()
+    if empirical is None:
+        empirical = (os.environ.get("KAPI_VERIFIER_EMPIRICAL") or "").strip().lower() in ("1", "true", "yes")
     if not candidates:
         raise ReadonlyReviewError("readonly_review_requires_at_least_one_candidate")
     all_gens: list[_router.ModelProfile] = list(generator_profiles or [])
@@ -551,8 +597,21 @@ def run_readonly_review(
         tmp_root = Path(tmp).resolve()
         mounted: dict[str, Path] = {}
         pre_snaps: dict[str, tuple[str, str, str]] = {}
+        pre_spec_snaps: dict[str, str] = {}
         diff_stats: dict[str, str] = {}
         frozen_spec_dirs: dict[str, Path] = {}
+
+        def _hash_dir(d: Path) -> str:
+            h = hashlib.sha256()
+            for p in sorted(d.rglob("*")):
+                rel = p.relative_to(d).as_posix()
+                if p.is_symlink():
+                    h.update(f"L:{rel}:{os.readlink(p)}\n".encode("utf-8", errors="replace"))
+                elif p.is_file():
+                    h.update(f"F:{rel}:".encode("utf-8"))
+                    h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
+                    h.update(b"\n")
+            return h.hexdigest()
 
         try:
             for idx, cand in enumerate(candidates):
@@ -590,6 +649,7 @@ def run_readonly_review(
                             out_f.write_text(str(body_s), encoding="utf-8")
                     if fdir.is_dir():
                         frozen_spec_dirs[cand.repo_key] = fdir
+                        pre_spec_snaps[cand.repo_key] = _hash_dir(fdir)
 
                 stat_proc = _git(dest, "diff", "--no-ext-diff", "--stat", f"{cand.base_sha}..{cand.candidate_sha}")
                 diff_stats[cand.repo_key] = _oracle._redact(stat_proc.stdout or "") if stat_proc.returncode == 0 else ""
@@ -602,6 +662,23 @@ def run_readonly_review(
                 diff_stats=diff_stats,
                 frozen_spec_dirs=frozen_spec_dirs,
             )
+            verifier_scratch: Path | None = None
+            # Only advertise & provision L2 empirical scratchpad when the verifier engine actually
+            # supports OS-sandboxed L2 execution (Codex). Claude keeps Bash disabled in readonly=True.
+            _ver_vendor_l = verifier_profile.vendor.lower()
+            _ver_bin_l = (verifier_profile.cli_bin or verifier_profile.name).lower()
+            engine_supports_l2 = "codex" in _ver_vendor_l or "codex" in _ver_bin_l
+            if empirical and engine_supports_l2:
+                verifier_scratch = (tmp_root / "verifier-scratch").resolve()
+                verifier_scratch.mkdir(parents=True, exist_ok=True)
+                prompt = (
+                    prompt
+                    + "\n## L2 Empirical Verification Scratchpad\n"
+                    + f"- Candidate checkout(s) are strictly read-only (`a-w`, SHA-256 verified).\n"
+                    + f"- Isolated writable scratchpad: `{verifier_scratch}` (`$KAPI_VERIFIER_SCRATCH_DIR` / `$TMPDIR`).\n"
+                    + "- You may write and execute temporary repro probes, dry-run checks, or localhost tests inside "
+                    + "the scratchpad to empirically confirm suspected defects without mutating any candidate checkout.\n"
+                )
             schema_path = tmp_root / "readonly-review-schema.json"
             output_path = tmp_root / "readonly-review-output.json"
             schema_path.write_text(json.dumps(READONLY_REVIEW_SCHEMA, ensure_ascii=False), encoding="utf-8")
@@ -611,10 +688,12 @@ def run_readonly_review(
                 [mounted[c.repo_key] for c in candidates[1:]] + list(frozen_spec_dirs.values())
             )
 
-            # Enforce OS-level read-only permissions on detached trees for real engine runs
+            # Enforce OS-level read-only permissions on detached trees AND frozen OpenSpec dirs
             if review_runner is None:
                 for wt in mounted.values():
                     _set_tree_readonly(wt, True)
+                for fdir in frozen_spec_dirs.values():
+                    _set_tree_readonly(fdir, True)
 
             if review_runner is not None:
                 raw_text = review_runner(
@@ -636,13 +715,17 @@ def run_readonly_review(
                     schema_path=schema_path,
                     output_path=output_path,
                     timeout_sec=timeout_sec,
+                    empirical_scratch=verifier_scratch,
                 )
 
-            # Fail-Closed content-sensitive immutability verification on EVERY mounted checkout!
+            # Fail-Closed content-sensitive immutability verification on EVERY mounted checkout AND frozen spec dir!
             mutated: list[str] = []
             for rk, wt in mounted.items():
                 if _snapshot_checkout(wt) != pre_snaps[rk]:
                     mutated.append(rk)
+            for rk, fdir in frozen_spec_dirs.items():
+                if _hash_dir(fdir) != pre_spec_snaps.get(rk):
+                    mutated.append(f"{rk}:frozen-specs")
             if mutated:
                 return ReadonlyReviewResult(
                     verdict="reject",
@@ -653,6 +736,7 @@ def run_readonly_review(
                     verifier_vendor=verifier_profile.vendor,
                     duration_ms=int((time.monotonic() - t0) * 1000),
                     candidate_commits=candidate_commits,
+                    raw_verdict="reject",
                 )
 
             parsed = _extract_json_object(raw_text)
@@ -665,7 +749,12 @@ def run_readonly_review(
             raw_findings = parsed["findings"]
 
             verdict, blocking, non_blocking, noise, escalation, rej = filter_readonly_findings(
-                raw_verdict, raw_findings, mounted, primary_key
+                raw_verdict,
+                raw_findings,
+                mounted,
+                primary_key,
+                frozen_spec_dirs=frozen_spec_dirs,
+                scenario_ids=set(scenario_ids or ()),
             )
             return ReadonlyReviewResult(
                 verdict=verdict,
@@ -680,7 +769,61 @@ def run_readonly_review(
                 verifier_vendor=verifier_profile.vendor,
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 candidate_commits=candidate_commits,
+                raw_verdict=raw_verdict,
             )
         finally:
             for wt in mounted.values():
                 _set_tree_readonly(wt, False)
+            for fdir in frozen_spec_dirs.values():
+                _set_tree_readonly(fdir, False)
+
+
+def adjudicate_test_tampering(
+    *,
+    repo_root: Path,
+    base_sha: str,
+    candidate_sha: str,
+    tampering_candidates: list[dict[str, Any]],
+    refactor_declaration: str,
+    verifier_profile: _router.ModelProfile,
+    generator_profile: _router.ModelProfile,
+    generator_identities: list[str] | None = None,
+    timeout_sec: int = 180,
+    review_runner: Callable[..., str] | None = None,
+) -> ReadonlyReviewResult:
+    """Cross-vendor semantic adjudication for legitimate test refactors flagged by AST tampering gate.
+
+    Zero auto-exemption: worker's `Kapi-Test-Refactor:` trailer is treated as an unverified claim.
+    Only an explicit cross-vendor non-cheap Verifier `approve` with 0 blocking/escalation findings
+    on the read-only mounted candidate checkout can uphold semantic test equivalence.
+    """
+    cand_json = json.dumps(tampering_candidates, ensure_ascii=False, indent=2)
+    objective = (
+        "Adjudicate whether the test changes between base_sha and candidate_sha preserve or strengthen "
+        "semantic test coverage (e.g., valid refactoring into @pytest.mark.parametrize or shared assert helpers), "
+        "OR whether they weaken, delete, skip, or bypass assertions.\n\n"
+        f"Worker's claimed justification (`Kapi-Test-Refactor:` trailer):\n{refactor_declaration.strip()[:1000]}\n\n"
+        f"Deterministic AST signals flagged:\n{cand_json}\n\n"
+        "Rule: Return `verdict: \"approve\"` ONLY if you verify in the read-only checkout that EVERY flagged test/assertion "
+        "remains semantically covered without weakening. If ANY coverage was dropped, weakened, or bypassed, return "
+        "`verdict: \"reject\"` with anchored `critical` or `high` findings."
+    )
+    return run_readonly_review(
+        title="Test Refactor Semantic Equivalence Adjudication",
+        objective=objective,
+        candidates=[
+            RepoCandidate(
+                repo_key=repo_root.name,
+                repo_root=repo_root,
+                base_sha=base_sha,
+                candidate_sha=candidate_sha,
+                oracle_summary=f"AST test_tampering candidates: {len(tampering_candidates)}",
+            )
+        ],
+        verifier_profile=verifier_profile,
+        generator_profile=generator_profile,
+        generator_identities=generator_identities,
+        timeout_sec=timeout_sec,
+        review_runner=review_runner,
+        empirical=False,
+    )

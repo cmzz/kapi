@@ -109,10 +109,14 @@ def resolve_effective_task_profile(
             "Orca runtime requires explicit --budget-policy soft authorization"
         )
 
-    if goal.get("verifier_review_mode", "off") != "off" and not router.supports_tool_free(ver):
-        raise ValueError(
-            f"verifier profile {ver.name!r} cannot run tool-free evidence review"
-        )
+    if goal.get("verifier_review_mode", "off") != "off":
+        from . import readonly_review as _ro_review
+
+        eligible, _ = _ro_review.is_reviewer_eligible(goal, ver)
+        if not eligible:
+            raise ValueError(
+                f"verifier profile {ver.name!r} cannot run independent evidence review"
+            )
 
     role = "handoff" if gen.adapter == "handoff" else "worker"
     issue = router.profile_issue(gen, role)

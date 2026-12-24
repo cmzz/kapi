@@ -609,6 +609,223 @@ def _cleanup_worktree(
         _git(["branch", "-D", attempt_branch], repo_root)
 
 
+def _destroy_scratch_dir(path: Path) -> bool:
+    """Recursively chmod u+rwx and remove a scratch directory; returns True iff completely gone."""
+    if path.is_symlink():
+        # Never traverse or chmod through a symlink root; unlink the symlink itself.
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return not path.exists() and not path.is_symlink()
+    if not path.exists():
+        return True
+    try:
+        # Only chmod directories (never files!) so POSIX unlink succeeds on read-only dirs
+        # without ever mutating mode bits on hard-linked files outside scratch.
+        for dirpath, _dirnames, _filenames in os.walk(path, topdown=True, followlinks=False):
+            try:
+                os.chmod(dirpath, 0o700)
+            except OSError:
+                pass
+        shutil.rmtree(path, ignore_errors=False)
+    except OSError:
+        pass
+    return not path.exists() and not path.is_symlink()
+
+
+def _maybe_adjudicate_test_tampering(
+    *,
+    store: KapiStore,
+    goal: dict[str, Any],
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    verify_token: str,
+    repo_root: Path,
+    base_commit: str | None,
+    candidate_commit: str,
+    receipt: _oracle.OracleReceipt,
+    oracle_fn: Callable[..., _oracle.OracleReceipt],
+    profiles: dict[str, _router.ModelProfile] | None = None,
+) -> tuple[str, _oracle.OracleReceipt, dict[str, Any] | None]:
+    """Cross-vendor semantic adjudication for declared `Kapi-Test-Refactor:` test refactors.
+
+    Shared by `run_tick`, `reconcile_goal`, and `merge_queue_v3`.
+    Returns `(outcome, final_receipt, adjudication_meta)`:
+      - `"unchanged"`: no declaration or rejected -> keep original `test_tampering_detected` receipt
+      - `"upheld"`: cross-vendor Verifier explicitly returned raw_verdict == "approve" AND re-ran Oracle passed/evaluated
+      - `"defer"`: budget exceeded or auxiliary reservation contention -> caller should defer without burning task retries
+    """
+    if (
+        receipt.passed
+        or receipt.rejection_reason != "test_tampering_detected"
+        or not candidate_commit
+        or candidate_commit == "no-git-commit"
+        or not base_commit
+        or not receipt.test_tampering_candidates
+    ):
+        return "unchanged", receipt, None
+
+    # Inspect ALL commits in base_commit..candidate_commit (supports multi-commit candidates!)
+    msg_proc = _git(["log", "--format=%B", f"{base_commit}..{candidate_commit}"], repo_root)
+    commit_msgs = msg_proc.stdout if msg_proc.returncode == 0 else ""
+    trailer_lines = [
+        ln.split(":", 1)[1].strip()
+        for ln in commit_msgs.splitlines()
+        if ln.strip().lower().startswith("kapi-test-refactor:")
+    ]
+    refactor_decl = " ".join(x for x in trailer_lines if x).strip()
+    if not refactor_decl:
+        return "unchanged", receipt, None
+
+    from . import readonly_review as _ro_adj
+
+    goal_id = goal["goal_id"]
+    aid = attempt["attempt_id"]
+    try:
+        eff_profiles = profiles if profiles is not None else _router.load_goal_profiles(repo_root)
+        gen_name = (task.get("generator_profile") or goal["generator_profile"]).strip()
+        gen_p = _router.resolve_profile(gen_name, eff_profiles)
+        ver_p = _router.resolve_profile(goal["verifier_profile"], eff_profiles)
+    except Exception:
+        return "unchanged", receipt, None
+
+    if _role_changed(goal, "reviewer", ver_p):
+        return "unchanged", receipt, None
+    persisted_gen_ident = str(attempt.get("generator_vendor") or "").strip()
+    if persisted_gen_ident and _router.identities_conflict(persisted_gen_ident, ver_p):
+        return "unchanged", receipt, None
+    adj_eligible, adj_use_ro = _ro_adj.is_reviewer_eligible(goal, ver_p)
+    if not (adj_eligible and adj_use_ro):
+        return "unchanged", receipt, None
+
+    adj_est = _router.estimate_max_reservation_usd(ver_p)
+    try:
+        adj_resv = store.reserve_auxiliary_budget(
+            goal_id=goal_id,
+            provider=ver_p.name,
+            model=ver_p.model,
+            estimated_max_usd=adj_est,
+            note=f"test_tampering_adjudication:{aid}",
+            expected_revision=int(attempt["goal_revision"]),
+            require_dispatch_mark=True,
+        )
+    except BudgetExceededError:
+        if verify_token:
+            store.handle_budget_block(
+                goal_id=goal_id,
+                expected_revision=int(attempt["goal_revision"]),
+                estimated_needed_usd=adj_est,
+                action_key=f"adjudicate:{aid}",
+                verify_attempt=(aid, verify_token),
+            )
+        return "defer", receipt, None
+    except ConflictError:
+        return "defer", receipt, None
+
+    did_dispatch = False
+    adj_res: _ro_adj.ReadonlyReviewResult | None = None
+    try:
+        if not store.is_auxiliary_reservation_active(
+            goal_id,
+            adj_resv["reservation_id"],
+            expected_revision=int(attempt["goal_revision"]),
+            mark_dispatched=True,
+            verify_attempt=(aid, verify_token),
+        ):
+            return "defer", receipt, None
+        did_dispatch = True
+        adj_res = _ro_adj.adjudicate_test_tampering(
+            repo_root=repo_root,
+            base_sha=base_commit,
+            candidate_sha=candidate_commit,
+            tampering_candidates=list(receipt.test_tampering_candidates),
+            refactor_declaration=refactor_decl,
+            verifier_profile=ver_p,
+            generator_profile=gen_p,
+            generator_identities=[persisted_gen_ident] if persisted_gen_ident else None,
+        )
+    except Exception:
+        adj_res = None
+    finally:
+        settled_ok = store.settle_auxiliary_budget(
+            goal_id=goal_id,
+            provider=ver_p.name,
+            model=ver_p.model,
+            reserved_usd=adj_resv["reserved_usd"],
+            reserve_utc_day=adj_resv["utc_day"],
+            actual_usd=None if did_dispatch else 0.0,
+            reservation_id=adj_resv["reservation_id"],
+            usage_source="reserved" if did_dispatch else "pre_dispatch_abort",
+            note=f"test_tampering_adjudication:{aid}",
+        )
+    if not settled_ok:
+        return "defer", receipt, None
+
+    # Re-verify goal revision & verification lease ownership after settlement BEFORE
+    # writing evidence or running a second Oracle pass (guards against expired/reclaimed leases).
+    fresh_goal = store.get_goal(goal_id)
+    fresh_att = store.get_attempt(aid)
+    if (
+        fresh_goal.get("phase") != "active"
+        or int(fresh_goal.get("revision") or 0) != int(attempt["goal_revision"])
+        or fresh_att.get("status") != "verifying"
+        or fresh_att.get("lease_token") != verify_token
+        or float(fresh_att.get("lease_expires_at") or 0.0) <= time.time()
+    ):
+        return "defer", receipt, None
+
+    if adj_res is None:
+        return "unchanged", receipt, None
+
+    # Require explicit RAW approval (never accept empty raw_verdict or fallback to filtered verdict!)
+    explicit_raw_ok = adj_res.raw_verdict == "approve"
+    upheld = bool(
+        explicit_raw_ok
+        and adj_res.verdict == "approve"
+        and not adj_res.blocking
+        and not adj_res.escalation_findings
+        and not adj_res.mutated_repos
+    )
+    meta = {
+        "verdict": "upheld" if upheld else "rejected",
+        "raw_verdict": adj_res.raw_verdict,
+        "verifier_profile": adj_res.verifier_profile,
+        "verifier_vendor": adj_res.verifier_vendor,
+        "summary": adj_res.summary,
+        "refactor_declaration": refactor_decl[:400],
+        "flagged_candidates": list(receipt.test_tampering_candidates),
+    }
+    store.add_evidence(
+        goal_id=goal_id,
+        task_id=task["task_id"],
+        attempt_id=aid,
+        kind="review_finding",
+        summary=f"Test refactor adjudication: {meta['verdict']} by {ver_p.name}",
+        commit_sha=candidate_commit,
+        payload=meta,
+    )
+    if not upheld:
+        return "unchanged", receipt, meta
+
+    rerun_receipt = _run_oracle_on_clean_commit(
+        goal=goal,
+        task=task,
+        repo_root=repo_root,
+        candidate_commit=candidate_commit,
+        oracle_cmd=goal["oracle_cmd"],
+        oracle_version=goal["oracle_version"],
+        protected_paths=goal["protected_paths"],
+        protected_hashes=goal["protected_hashes"],
+        base_commit=base_commit,
+        oracle_fn=oracle_fn,
+        holdout_dir=goal.get("holdout_dir") or None,
+        holdout_hashes=goal.get("holdout_hashes") if goal.get("holdout_dir") else None,
+        check_test_tampering=False,
+    )
+    return "upheld", rerun_receipt, meta
+
+
 def _run_oracle_on_clean_commit(
     *,
     repo_root: Path,
@@ -623,6 +840,7 @@ def _run_oracle_on_clean_commit(
     holdout_hashes: dict[str, str] | None = None,
     goal: dict | None = None,
     task: dict | None = None,
+    check_test_tampering: bool = True,
 ) -> _oracle.OracleReceipt:
     """Create a clean detached checkout of ``candidate_commit`` for isolated Oracle verification."""
     if goal and goal.get("contract") and task:
@@ -661,6 +879,8 @@ def _run_oracle_on_clean_commit(
                 scope = ("final" if task["kind"] == "final" else "stage") if task else "baseline"
                 oracle_kwargs.update(contract=goal["contract"],scope=scope,candidate_commit=candidate_commit,
                                      scenario_ids=task["scenario_ids"] if task else [])
+            if not check_test_tampering:
+                oracle_kwargs["check_test_tampering"] = False
             return oracle_fn(**oracle_kwargs)
         finally:
             _git(["worktree", "remove", "--force", str(verify_wt)], repo_root)
@@ -1711,8 +1931,9 @@ def reconcile_goal(
             if not vtoken:
                 continue
             cand_sha = att.get("candidate_commit") or ""
+            rec_task = store.get_task(att["task_id"])
             receipt_obj = _run_oracle_on_clean_commit(
-                goal=goal, task=store.get_task(att["task_id"]),
+                goal=goal, task=rec_task,
                 repo_root=repo_root,
                 candidate_commit=cand_sha,
                 oracle_cmd=goal["oracle_cmd"],
@@ -1724,10 +1945,29 @@ def reconcile_goal(
                 holdout_dir=goal.get("holdout_dir") or None,
                 holdout_hashes=goal.get("holdout_hashes") if goal.get("holdout_dir") else None,
             )
+            adj_outcome, receipt_obj, adj_meta = _maybe_adjudicate_test_tampering(
+                store=store,
+                goal=goal,
+                task=rec_task,
+                attempt=att,
+                verify_token=vtoken,
+                repo_root=repo_root,
+                base_commit=att.get("base_commit"),
+                candidate_commit=cand_sha,
+                receipt=receipt_obj,
+                oracle_fn=oracle_runner,
+                profiles=profiles,
+            )
+            if adj_outcome == "defer":
+                store.release_verification_lease(aid, vtoken)
+                actions.append({"attempt_id": aid, "reconciled": "adjudication_deferred"})
+                continue
             passed = receipt_obj.passed
             rej_reason = receipt_obj.rejection_reason
             receipt_dict = receipt_obj.to_dict()
             receipt_dict["candidate_commit"] = cand_sha
+            if adj_meta is not None:
+                receipt_dict["test_refactor_adjudication"] = adj_meta
             if passed and _should_run_evidence_review(store, goal, att["task_id"], receipt_obj):
                 # Persist completed Oracle receipt BEFORE evidence review so early deferral never loses Oracle work
                 if store.get_attempt(aid).get("oracle_receipt") is None:
@@ -1857,6 +2097,7 @@ def _build_worker_prompt(
     *,
     prior_attempts: list[dict[str, Any]] | None = None,
     adapter: str = "cli",
+    scratch_dir: Path | None = None,
 ) -> str:
     """Build a unified, host-agnostic outer-loop worker assignment prompt."""
     lines = [
@@ -1868,9 +2109,12 @@ def _build_worker_prompt(
         "## Task Instructions",
         task["description"],
         "",
-        "## Hard Rules",
-        "- Work strictly inside this isolated git worktree.",
+        "## Delivery Boundaries (Zero-Trust Hard Rules)",
+        "- Keep all production/delivery edits strictly inside this isolated git worktree and allowed write scopes.",
     ]
+    prot = goal.get("protected_paths") or []
+    if prot:
+        lines.append(f"- Protected Paths (DO NOT MODIFY): {prot}")
     if goal.get("contract"):
         lines += [f"Target: {goal['target_metric']}. Allowed paths: {task['write_scopes']}",
                   f"Required IDs: {goal['contract']['scenario_ids']}. This stage: {task['scenario_ids']}",
@@ -1879,7 +2123,7 @@ def _build_worker_prompt(
                   "If already satisfied, leave the tree unchanged for independent verification."]
     if adapter == "openai_compat":
         lines.append(
-            "- Use the available tools (`list_files`, `read_file`, `write_file`, `edit_file`, `run_command`) "
+            "- Use the available tools (`list_files`, `grep_files`, `read_file`, `write_file`, `edit_file`, `run_command`) "
             "to inspect code, test locally, and leave your changes committed or cleanly written in the worktree."
         )
     else:
@@ -1890,10 +2134,23 @@ def _build_worker_prompt(
     lines.extend(
         [
             "- NEVER modify protected Verifier/Oracle, Holdout test, or Kapi kernel files.",
-            "- Do NOT delete, skip, or weaken existing tests.",
-            "- An independent read-only Verifier/Oracle will evaluate your candidate; self-reported pass is ignored.",
+            "- NEVER inject mock/stub fallbacks into business runtime code to fake passing.",
+            "- Do NOT delete, skip, or weaken existing tests (if legitimately refactoring tests into parametrized cases or assertion helpers, include a `Kapi-Test-Refactor: <reason>` trailer in your commit message for mandatory cross-vendor Verifier adjudication).",
+            "- An independent Verifier/Oracle will evaluate your candidate on a clean checkout; self-reported pass is ignored.",
         ]
     )
+    if scratch_dir is not None:
+        lines.extend(
+            [
+                "",
+                "## Experimentation Scratchpad & Tool Leverage (`$KAPI_SCRATCH_DIR`)",
+                f"- Designated isolated scratch directory (outside git): `{scratch_dir}` (also set in `$KAPI_SCRATCH_DIR` and `$TMPDIR`).",
+                "- You are explicitly encouraged to build temporary non-intrusive verification harnesses here "
+                "(e.g. local reverse proxies on `localhost`, in-memory state fixtures, schema/dry-run probes, or E2E verification scripts) "
+                "to thoroughly prove end-to-end behavior WITHOUT polluting the git worktree or adding mock code to production files.",
+                "- Kapi automatically deletes `$KAPI_SCRATCH_DIR` BEFORE independent Oracle verification runs, so production code MUST NEVER import or depend on scratch files.",
+            ]
+        )
 
     # Ralph Loop Retry Handoff: inject concise prior failure diagnostics so fresh workers never repeat blindly
     retry_count = int(task.get("retry_count") or 0)
@@ -2969,6 +3226,7 @@ def _run_independent_evidence_review(
                         verifier_profile=ver_profile,
                         generator_profile=gen_p,
                         timeout_sec=ro_timeout,
+                        scenario_ids=list(contract_obj.get("scenario_ids") or []),
                     )
                     # Conservative reservation settlement for opaque CLI reviews (never fake $0.00 reported)
                     aux_actual_usd = None
@@ -3742,6 +4000,7 @@ def run_tick(
     aid = attempt["attempt_id"]
     lease = attempt["lease_token"]
     wt_path: Path | None = None
+    scratch_dir: Path | None = None
     attempt_branch: str | None = None
     base_sha: str | None = None
     pending_budget_viol: _PendingWorkerBudgetViolation | None = None
@@ -3788,15 +4047,18 @@ def run_tick(
         if goal.get("contract"):
             contracts.expose_snapshot(goal["contract"],exec_cwd)
             snapshot_exposed = True
+        scratch_dir = Path(tempfile.mkdtemp(prefix=f"kapi-scratch-{aid}-")).resolve()
         prompt = _build_worker_prompt(
             goal,
             task,
             falsified,
             prior_attempts=prior_attempts,
             adapter=gen_profile.adapter,
+            scratch_dir=scratch_dir,
         )
 
         if _has_wrapped_cycle(dispatch_fn):
+            shutil.rmtree(scratch_dir, ignore_errors=True)
             store.fail_attempt(
                 attempt_id=aid,
                 reason="cyclic_dispatch_wrapper",
@@ -3810,6 +4072,8 @@ def run_tick(
                 "error": "cyclic_dispatch_wrapper",
             }
         dispatch_kwargs: dict[str, Any] = {"prompt": prompt, "cwd": exec_cwd}
+        if _dispatch_accepts_kw(dispatch_fn, "scratch_dir"):
+            dispatch_kwargs["scratch_dir"] = scratch_dir
         caller_cap = _extract_bound_kw(dispatch_fn, "max_budget_usd")
         eff_attempt_cap = max(0.0, min(float(caller_cap), est_usd)) if caller_cap is not None else est_usd
         if _dispatch_accepts_kw(dispatch_fn, "max_budget_usd") or _dispatch_accepts_kw(dispatch_fn, "timeout_sec"):
@@ -3977,6 +4241,7 @@ def run_tick(
                 "action": "lease_expired_before_dispatch",
                 "reason": "lease_expired_before_dispatch",
             }
+        scratch_cleaned = True
         try:
             exec_res = dispatch_fn(gen_profile, **dispatch_kwargs)
         except Exception:
@@ -3999,6 +4264,10 @@ def run_tick(
                     budget_overrun=False,
                 )
             raise
+        finally:
+            # Zero-Trust invariant: ALWAYS destroy $KAPI_SCRATCH_DIR BEFORE Oracle runs
+            # and verify complete removal (fail-closed checked right after budget/lease guards).
+            scratch_cleaned = _destroy_scratch_dir(scratch_dir)
         if frozen_skill:
             learning.optional(learning.observe, store, goal["repo_root"], aid, exec_res)
 
@@ -4101,6 +4370,25 @@ def run_tick(
             )
             return {"ok": True, "goal_id": goal_id, "attempt_id": aid,
                     "action": "needs_human" if unknown else "lease_expired_deferred", "reason": reason}
+
+        # Fail-closed on residual scratch directory AFTER budget/drift/uncertain/lease checks
+        # and strictly BEFORE any Git sealing or independent Oracle verification.
+        if not scratch_cleaned:
+            store.fail_attempt(
+                attempt_id=aid,
+                reason="scratch_cleanup_failed",
+                actual_usd=settle_actual,
+                input_tokens=exec_res.input_tokens if not was_preflight_skip else 0,
+                output_tokens=exec_res.output_tokens if not was_preflight_skip else 0,
+                usage_source=exec_usage_src,
+            )
+            return {
+                "ok": False,
+                "goal_id": goal_id,
+                "attempt_id": aid,
+                "action": "worker_failed",
+                "error": "scratch_cleanup_failed",
+            }
 
         # A T3 run needs a confirmed successful reply. A commit made before
         # failure cannot substitute for it, even when that commit passes Oracle.
@@ -4535,10 +4823,35 @@ def run_tick(
                 if goal.get("holdout_hashes") is not None:
                     oracle_kwargs["holdout_hashes"] = goal["holdout_hashes"]
             receipt = oracle_fn(**oracle_kwargs)
+        adj_meta: dict[str, Any] | None = None
+        if use_worktree and cand_commit != "no-git-commit":
+            adj_outcome, receipt, adj_meta = _maybe_adjudicate_test_tampering(
+                store=store,
+                goal=goal,
+                task=task,
+                attempt=store.get_attempt(aid),
+                verify_token=vtoken,
+                repo_root=repo_root,
+                base_commit=base_sha,
+                candidate_commit=cand_commit,
+                receipt=receipt,
+                oracle_fn=oracle_fn,
+                profiles=profiles,
+            )
+            if adj_outcome == "defer":
+                store.release_verification_lease(aid, vtoken)
+                return {
+                    "ok": True,
+                    "goal_id": goal_id,
+                    "attempt_id": aid,
+                    "action": "verification_deferred",
+                }
         passed = receipt.passed
         rej_reason = receipt.rejection_reason
         receipt_dict = receipt.to_dict()
         receipt_dict["candidate_commit"] = cand_commit
+        if adj_meta is not None:
+            receipt_dict["test_refactor_adjudication"] = adj_meta
         if passed and _should_run_evidence_review(store, goal, task["task_id"], receipt):
             # Persist completed Oracle receipt BEFORE evidence review so early deferral never loses Oracle work
             if store.get_attempt(aid).get("oracle_receipt") is None:
@@ -4701,6 +5014,8 @@ def run_tick(
                 store.fail_attempt(attempt_id=aid, reason=f"unhandled_exception:{exc}", actual_usd=None)
         raise
     finally:
+        if scratch_dir is not None:
+            _destroy_scratch_dir(scratch_dir)
         if isinstance(frozen_skill, str) and frozen_skill.startswith("exp:"):
             try:
                 att_now = store.get_attempt(aid)

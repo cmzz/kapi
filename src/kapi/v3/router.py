@@ -25,6 +25,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -927,6 +928,7 @@ def dispatch_profile(
     progress_callback: Callable[[], bool] | None = None,
     attempt_id: str = "",
     session_path: Path | None = None,
+    scratch_dir: Path | None = None,
 ) -> ExecutionResult:
     """Execute a prompt against either a CLI coding tool or an OpenAI-compatible HTTP endpoint."""
     role = "worker" if enable_tools else "planner"
@@ -950,6 +952,7 @@ def dispatch_profile(
             timeout_sec=timeout_sec,
             runner=runner,
             max_budget_usd=max_budget_usd,
+            scratch_dir=scratch_dir,
         )
     if profile.adapter == "openai_compat":
         return _dispatch_openai_compat(
@@ -962,6 +965,7 @@ def dispatch_profile(
             enable_tools=enable_tools,
             max_budget_usd=max_budget_usd,
             progress_callback=progress_callback,
+            scratch_dir=scratch_dir,
         )
     raise RouterError(f"unsupported adapter: {profile.adapter}")
 
@@ -975,8 +979,12 @@ def resume_t3(
                       timeout_sec=timeout_sec, max_budget_usd=max_budget_usd, runner=runner)
 
 
-def _scrubbed_worker_env(profile: ModelProfile) -> dict[str, str]:
-    """Build a minimal scrubbed environment for CLI workers (no Kapi DB/Oracle/unrelated secrets)."""
+def _scrubbed_worker_env(
+    profile: ModelProfile,
+    *,
+    scratch_dir: Path | None = None,
+) -> dict[str, str]:
+    """Build a scrubbed environment for CLI workers (no Kapi DB/Oracle/unrelated secrets, preserving safe toolchain caches)."""
     safe_keys = (
         "PATH",
         "HOME",
@@ -996,13 +1004,28 @@ def _scrubbed_worker_env(profile: ModelProfile) -> dict[str, str]:
         "no_proxy",
         "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
+        # Non-secret developer toolchain & browser cache paths (never credential config dirs)
+        "GOPATH",
+        "GOMODCACHE",
+        "NPM_CONFIG_CACHE",
+        "PNPM_HOME",
+        "UV_CACHE_DIR",
+        "VIRTUAL_ENV",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "XDG_CACHE_HOME",
     )
     env = {k: os.environ[k] for k in safe_keys if k in os.environ}
+    if (os.environ.get("KAPI_ALLOW_DOCKER") or "").strip().lower() in ("1", "true", "yes") and "DOCKER_HOST" in os.environ:
+        env["DOCKER_HOST"] = os.environ["DOCKER_HOST"]
     if profile.api_key_env and not profile.api_key_env.startswith(_INTERNAL_ENV_PREFIXES) and profile.api_key_env in os.environ:
         env[profile.api_key_env] = os.environ[profile.api_key_env]
     for extra_key in profile.passthrough_env:
         if extra_key and not extra_key.startswith(_INTERNAL_ENV_PREFIXES) and extra_key in os.environ:
             env[extra_key] = os.environ[extra_key]
+    if scratch_dir is not None:
+        resolved_scratch = str(scratch_dir.resolve())
+        env["KAPI_SCRATCH_DIR"] = resolved_scratch
+        env["TMPDIR"] = resolved_scratch
     return env
 
 
@@ -6648,6 +6671,7 @@ def _dispatch_cli(
     runner: Callable[..., subprocess.CompletedProcess[str]],
     progress_callback: Callable[[], bool] | None = None,
     max_budget_usd: float | None = None,
+    scratch_dir: Path | None = None,
 ) -> ExecutionResult:
     if not profile.cli_bin:
         raise RouterError(f"profile {profile.name!r} missing cli_bin")
@@ -6659,10 +6683,16 @@ def _dispatch_cli(
     if protocol == "codex":
         from ..engines import codex_disable_mcp_args
 
-        mcp_flags = codex_disable_mcp_args()
+        mcp_flags = codex_disable_mcp_args(allow_env_allowlist=True)
         if mcp_flags:
             pos = cmd.index("-") if "-" in cmd else len(cmd)
             cmd[pos:pos] = mcp_flags
+        if scratch_dir is not None:
+            pos = cmd.index("-") if "-" in cmd else len(cmd)
+            cmd[pos:pos] = ["--add-dir", str(scratch_dir.resolve())]
+    elif protocol == "claude" and scratch_dir is not None and "--add-dir" not in cmd:
+        opt_end_ad = cmd.index("--") if "--" in cmd else len(cmd)
+        cmd[opt_end_ad:opt_end_ad] = ["--add-dir", str(scratch_dir.resolve())]
     if protocol == "opencode" and not _cli_requests_json_output(profile.cli_args):
         cmd[2:2] = ["--format", "json"]
         profile = replace(profile, cli_args=tuple(cmd[1:]))
@@ -6735,7 +6765,7 @@ def _dispatch_cli(
     if not use_stdin:
         cmd.append(prompt)
     try:
-        kwargs = dict(cwd=str(cwd), env=_scrubbed_worker_env(profile),
+        kwargs = dict(cwd=str(cwd), env=_scrubbed_worker_env(profile, scratch_dir=scratch_dir),
                       input=prompt if use_stdin else None, timeout=timeout_sec)
         if runner is subprocess.run:
             proc = cli_events.monitored_run(cmd, progress=progress_callback, **kwargs)
@@ -7264,10 +7294,14 @@ _NATIVE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file inside the workspace.",
+            "description": "Read a text file inside the workspace or $KAPI_SCRATCH_DIR (supports optional 1-indexed start_line/end_line pagination).",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                },
                 "required": ["path"],
             },
         },
@@ -7275,8 +7309,24 @@ _NATIVE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "grep_files",
+            "description": "Search text/regex pattern across files in the workspace (skips .git).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "subdir": {"type": "string", "default": "."},
+                    "max_matches": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_file",
-            "description": "Write or overwrite a file inside the workspace.",
+            "description": "Write or overwrite a file inside the workspace or $KAPI_SCRATCH_DIR.",
             "parameters": {
                 "type": "object",
                 "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
@@ -7288,7 +7338,7 @@ _NATIVE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace an exact substring in a workspace file.",
+            "description": "Replace an exact substring in a workspace or $KAPI_SCRATCH_DIR file.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -7304,7 +7354,7 @@ _NATIVE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Run a shell command inside the isolated workspace (tests, grep, git commit).",
+            "description": "Run a shell command inside the isolated workspace (supports localhost loopback and $KAPI_SCRATCH_DIR).",
             "parameters": {
                 "type": "object",
                 "properties": {"command": {"type": "string"}},
@@ -7315,8 +7365,20 @@ _NATIVE_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-def _resolve_in_cwd(cwd: Path, rel: str) -> Path:
+def _resolve_in_cwd(cwd: Path, rel: str, *, scratch_dir: Path | None = None) -> Path:
     root = cwd.resolve()
+    raw_p = Path(rel)
+    if scratch_dir is not None and raw_p.is_absolute():
+        sroot = scratch_dir.resolve()
+        target_s = raw_p.resolve()
+        try:
+            rel_s = target_s.relative_to(sroot)
+        except ValueError:
+            pass
+        else:
+            if any(p.casefold() == ".git" for p in rel_s.parts):
+                raise RouterError("cannot modify .git metadata or read it directly")
+            return target_s
     target = (root / rel).resolve()
     try:
         target.relative_to(root)
@@ -7413,7 +7475,29 @@ def _validate_native_tool_args(name: str, args: dict[str, Any]) -> bool:
             )
         )
     if name == "read_file":
-        return set(args) == {"path"} and _is_valid_rel_file_arg(args["path"])
+        if not set(args).issubset({"path", "start_line", "end_line"}) or "path" not in args:
+            return False
+        if not _is_valid_rel_file_arg(args["path"]):
+            return False
+        sl = args.get("start_line")
+        el = args.get("end_line")
+        if sl is not None and (type(sl) is not int or sl < 1):
+            return False
+        if el is not None and (type(el) is not int or el < 1):
+            return False
+        if sl is not None and el is not None and sl > el:
+            return False
+        return True
+    if name == "grep_files":
+        if not set(args).issubset({"pattern", "subdir", "max_matches"}) or "pattern" not in args:
+            return False
+        if type(args["pattern"]) is not str or not args["pattern"] or not _is_valid_utf8_str(args["pattern"]) or "\x00" in args["pattern"]:
+            return False
+        if "subdir" in args and (type(args["subdir"]) is not str or not _is_valid_utf8_str(args["subdir"]) or "\x00" in args["subdir"]):
+            return False
+        if "max_matches" in args and (type(args["max_matches"]) is not int or args["max_matches"] < 1 or args["max_matches"] > 200):
+            return False
+        return True
     if name == "write_file":
         return (
             set(args) == {"path", "content"}
@@ -7451,6 +7535,7 @@ def _execute_native_tool(
     cancel_event: threading.Event | None = None,
     progress_callback: Callable[[], bool] | None = None,
     lease_lost_event: threading.Event | None = None,
+    scratch_dir: Path | None = None,
 ) -> str:
     """Execute one sandboxed workspace tool call for an OpenAI-compatible HTTP model."""
     def _mark_lease_lost() -> str:
@@ -7475,28 +7560,130 @@ def _execute_native_tool(
         if _tool_lease_lost():
             return _mark_lease_lost()
         root = cwd.resolve()
+        sroot = scratch_dir.resolve() if scratch_dir is not None else None
         if name == "list_files":
-            base = _resolve_in_cwd(cwd, str(arguments.get("subdir") or "."))
-            files = [
-                p.relative_to(root).as_posix()
-                for p in sorted(base.rglob("*"))
-                if p.is_file() and ".git" not in p.parts
-            ][:200]
+            base = _resolve_in_cwd(cwd, str(arguments.get("subdir") or "."), scratch_dir=scratch_dir)
+            base_anchor = sroot if (sroot is not None and base.is_relative_to(sroot)) else root
+            files: list[str] = []
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d != ".git" and not (Path(dirpath) / d).is_symlink()
+                )
+                for fn in sorted(filenames):
+                    p = Path(dirpath) / fn
+                    if p.is_symlink():
+                        continue
+                    try:
+                        rp = p.resolve()
+                        rel_p = rp.relative_to(base_anchor)
+                    except (OSError, ValueError):
+                        continue
+                    if any(part.casefold() == ".git" for part in rel_p.parts):
+                        continue
+                    files.append(rel_p.as_posix())
+                    if len(files) >= 500:
+                        break
+                if len(files) >= 500:
+                    break
             return json.dumps({"files": files}, ensure_ascii=False)
+        if name == "grep_files":
+            if not _validate_native_tool_args(name, arguments):
+                return json.dumps({"ok": False, "error": "invalid_tool_call: invalid grep_files arguments"})
+            base = _resolve_in_cwd(cwd, str(arguments.get("subdir") or "."), scratch_dir=scratch_dir)
+            base_anchor = sroot if (sroot is not None and base.is_relative_to(sroot)) else root
+            max_m = int(arguments.get("max_matches", 50))
+            pat_str = str(arguments["pattern"])
+            if len(pat_str) > 500:
+                return json.dumps({"ok": False, "error": "invalid_tool_call: grep pattern too long"})
+            try:
+                rx = re.compile(pat_str)
+            except re.error:
+                rx = re.compile(re.escape(pat_str))
+            skip_dirs = frozenset({".git", "node_modules", ".venv", "__pycache__"})
+            matches: list[dict[str, Any]] = []
+            files_scanned = 0
+            bytes_scanned = 0
+            grep_deadline = time.monotonic() + 5.0
+            truncated = False
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in skip_dirs and not (Path(dirpath) / d).is_symlink()
+                )
+                for fn in sorted(filenames):
+                    if len(matches) >= max_m:
+                        truncated = True
+                        break
+                    if files_scanned >= 2000 or bytes_scanned >= 20_000_000 or time.monotonic() >= grep_deadline:
+                        truncated = True
+                        break
+                    if _tool_lease_lost():
+                        return _mark_lease_lost()
+                    p = Path(dirpath) / fn
+                    if p.is_symlink():
+                        continue
+                    try:
+                        rp = p.resolve()
+                        rel_obj = rp.relative_to(base_anchor)
+                    except (OSError, ValueError):
+                        continue
+                    if any(part.casefold() == ".git" for part in rel_obj.parts):
+                        continue
+                    try:
+                        st = rp.lstat()
+                        # Only read regular files so FIFOs/named pipes/sockets/devices cannot block indefinitely.
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > 2_000_000:
+                            continue
+                        raw = rp.read_bytes()
+                    except OSError:
+                        continue
+                    files_scanned += 1
+                    bytes_scanned += len(raw)
+                    if b"\x00" in raw[:4096]:
+                        continue
+                    lines = raw.decode("utf-8", errors="replace").splitlines()
+                    rel_p = rel_obj.as_posix()
+                    for lno, line in enumerate(lines, start=1):
+                        if rx.search(line):
+                            matches.append({"file": rel_p, "line": lno, "text": line[:300]})
+                            if len(matches) >= max_m:
+                                truncated = True
+                                break
+                if truncated:
+                    break
+            return json.dumps({"matches": matches, "truncated": truncated}, ensure_ascii=False)
         if name == "read_file":
             if not _validate_native_tool_args(name, arguments):
                 return json.dumps({"ok": False, "error": "invalid_tool_call: invalid read_file arguments"})
-            p = _resolve_in_cwd(cwd, arguments["path"])
-            if p == root or p.is_dir():
+            p = _resolve_in_cwd(cwd, arguments["path"], scratch_dir=scratch_dir)
+            if p == root or (sroot is not None and p == sroot) or p.is_dir():
                 return json.dumps({"ok": False, "error": f"target is a directory: {arguments['path']}"})
             text = p.read_text(encoding="utf-8", errors="replace")
+            sl = arguments.get("start_line")
+            el = arguments.get("end_line")
+            if sl is not None or el is not None:
+                all_lines = text.splitlines()
+                start_i = max(1, int(sl or 1))
+                end_i = min(len(all_lines), int(el or len(all_lines)))
+                snippet = "\n".join(all_lines[start_i - 1 : end_i])[:20_000]
+                return json.dumps(
+                    {
+                        "path": arguments["path"],
+                        "start_line": start_i,
+                        "end_line": end_i,
+                        "total_lines": len(all_lines),
+                        "content": snippet,
+                    },
+                    ensure_ascii=False,
+                )
             return text[:20_000]
         if name == "write_file":
             if not _validate_native_tool_args(name, arguments):
                 return json.dumps({"ok": False, "error": "invalid_tool_call: invalid write_file arguments"})
             payload_bytes = arguments["content"].encode("utf-8")
-            p = _resolve_in_cwd(cwd, arguments["path"])
-            if p == root or p.is_dir():
+            p = _resolve_in_cwd(cwd, arguments["path"], scratch_dir=scratch_dir)
+            if p == root or (sroot is not None and p == sroot) or p.is_dir():
                 return json.dumps({"ok": False, "error": f"target is a directory: {arguments['path']}"})
             if _tool_lease_lost():
                 return _mark_lease_lost()
@@ -7508,8 +7695,8 @@ def _execute_native_tool(
         if name == "edit_file":
             if not _validate_native_tool_args(name, arguments):
                 return json.dumps({"ok": False, "error": "invalid_tool_call: invalid edit_file arguments"})
-            p = _resolve_in_cwd(cwd, arguments["path"])
-            if p == root or p.is_dir():
+            p = _resolve_in_cwd(cwd, arguments["path"], scratch_dir=scratch_dir)
+            if p == root or (sroot is not None and p == sroot) or p.is_dir():
                 return json.dumps({"ok": False, "error": f"target is a directory: {arguments['path']}"})
             orig = p.read_text(encoding="utf-8")
             old = arguments["old_text"]
@@ -7522,7 +7709,14 @@ def _execute_native_tool(
             return json.dumps({"ok": True, "path": arguments["path"]})
         if name == "run_command":
             deadline = time.monotonic() + cmd_timeout_sec
-            for invocation in worker_commands.commands(str(arguments["command"]), cwd):
+            cmd_env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
+            if sroot is not None:
+                scratch_home = sroot / ".home"
+                scratch_home.mkdir(parents=True, exist_ok=True)
+                cmd_env["KAPI_SCRATCH_DIR"] = str(sroot)
+                cmd_env["TMPDIR"] = str(sroot)
+                cmd_env["HOME"] = str(scratch_home)
+            for invocation in worker_commands.commands(str(arguments["command"]), cwd, scratch_dir=sroot):
                 if _tool_lease_lost():
                     return _mark_lease_lost()
                 try:
@@ -7536,7 +7730,7 @@ def _execute_native_tool(
                             else None
                         ),
                         cwd=str(cwd),
-                        env={k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ},
+                        env=cmd_env,
                     )
                 except cli_events.LostLease:
                     return _mark_lease_lost()
@@ -7562,10 +7756,11 @@ def _dispatch_openai_compat(
     http_opener: Callable[..., Any],
     system_prompt: str = "",
     max_input_tokens: int = 80_000,
-    max_tool_turns: int = 12,
+    max_tool_turns: int = 48,
     enable_tools: bool = True,
     max_budget_usd: float | None = None,
     progress_callback: Callable[[], bool] | None = None,
+    scratch_dir: Path | None = None,
 ) -> ExecutionResult:
     if not _is_valid_http_url(profile.base_url or ""):
         return ExecutionResult(
@@ -8987,18 +9182,18 @@ def _dispatch_openai_compat(
                         for _ch_tc, ch_fn_chk, ch_args_chk in ch_decoded_batch:
                             if ch_fn_chk in ("read_file", "write_file", "edit_file") and type(ch_args_chk.get("path")) is str:
                                 try:
-                                    _resolve_in_cwd(cwd, ch_args_chk["path"])
+                                    _resolve_in_cwd(cwd, ch_args_chk["path"], scratch_dir=scratch_dir)
                                 except (RouterError, ValueError, OSError):
                                     return ExecutionResult(
                                         False, "", 1, profile.name, profile.model, total_in_tok, total_out_tok,
                                         _accrued_cost(), error="tool_scope_rejected", usage_source=_http_usage_source(),
                                         known_usd=provable_floor_now,
                                     )
-                            elif ch_fn_chk == "list_files" and (
+                            elif ch_fn_chk in ("list_files", "grep_files") and (
                                 "subdir" not in ch_args_chk or type(ch_args_chk.get("subdir")) is str
                             ):
                                 try:
-                                    _resolve_in_cwd(cwd, ch_args_chk.get("subdir") or ".")
+                                    _resolve_in_cwd(cwd, ch_args_chk.get("subdir") or ".", scratch_dir=scratch_dir)
                                 except (RouterError, ValueError, OSError):
                                     return ExecutionResult(
                                         False, "", 1, profile.name, profile.model, total_in_tok, total_out_tok,
@@ -9016,24 +9211,35 @@ def _dispatch_openai_compat(
                         ch_batch_parent_dirs: set[tuple[str, ...]] = set()
                         try:
                             ch_root_chk = cwd.resolve()
+                            ch_sroot_chk = scratch_dir.resolve() if scratch_dir is not None else None
                             ch_ci_fs = _fs_is_case_insensitive(ch_root_chk)
                             ch_norm_nfc = sys.platform == "darwin" or ch_ci_fs
 
                             def _ch_rel_norm_key(target_p: Path) -> tuple[str, ...]:
-                                parts = target_p.relative_to(ch_root_chk).parts
-                                out_parts: list[str] = []
+                                if ch_sroot_chk is not None and target_p.is_relative_to(ch_sroot_chk):
+                                    ns = "scratch:"
+                                    parts = target_p.relative_to(ch_sroot_chk).parts
+                                else:
+                                    ns = "ws:"
+                                    parts = target_p.relative_to(ch_root_chk).parts
+                                out_parts: list[str] = [ns]
                                 for seg in parts:
                                     s_norm = unicodedata.normalize("NFC", seg) if ch_norm_nfc else seg
                                     out_parts.append(s_norm.casefold() if ch_ci_fs else s_norm)
                                 return tuple(out_parts)
 
                             for _ch_tc, ch_fn_chk, ch_args_chk in ch_decoded_batch:
-                                if ch_fn_chk == "list_files":
-                                    ch_sub_p = _resolve_in_cwd(cwd, ch_args_chk.get("subdir") or ".")
+                                if ch_fn_chk in ("list_files", "grep_files"):
+                                    ch_sub_p = _resolve_in_cwd(cwd, ch_args_chk.get("subdir") or ".", scratch_dir=scratch_dir)
                                     _ = ch_sub_p.exists()
                                 elif ch_fn_chk in ("read_file", "write_file", "edit_file"):
-                                    ch_resolved = _resolve_in_cwd(cwd, ch_args_chk["path"])
-                                    if ch_resolved == ch_root_chk or ch_resolved.is_dir():
+                                    ch_resolved = _resolve_in_cwd(cwd, ch_args_chk["path"], scratch_dir=scratch_dir)
+                                    ch_anchor = (
+                                        ch_sroot_chk
+                                        if (ch_sroot_chk is not None and ch_resolved.is_relative_to(ch_sroot_chk))
+                                        else ch_root_chk
+                                    )
+                                    if ch_resolved == ch_anchor or ch_resolved.is_dir():
                                         return ExecutionResult(
                                             False, "", 1, profile.name, profile.model, total_in_tok, total_out_tok,
                                             _accrued_cost(), error="invalid_tool_call", usage_source=_http_usage_source(),
@@ -9042,7 +9248,7 @@ def _dispatch_openai_compat(
                                     ch_ancs = [
                                         anc
                                         for anc in ch_resolved.parents
-                                        if anc != ch_root_chk and anc.is_relative_to(ch_root_chk)
+                                        if anc != ch_anchor and anc.is_relative_to(ch_anchor)
                                     ]
                                     if any(anc.exists() and not anc.is_dir() for anc in ch_ancs):
                                         return ExecutionResult(
@@ -9206,16 +9412,16 @@ def _dispatch_openai_compat(
             for _tc_chk, fn_chk, args_chk in decoded_batch:
                 if fn_chk in ("read_file", "write_file", "edit_file") and type(args_chk.get("path")) is str:
                     try:
-                        _resolve_in_cwd(cwd, args_chk["path"])
+                        _resolve_in_cwd(cwd, args_chk["path"], scratch_dir=scratch_dir)
                     except (RouterError, ValueError, OSError):
                         return ExecutionResult(
                             False, "", 1, profile.name, profile.model, total_in_tok, total_out_tok,
                             _accrued_cost(), error="tool_scope_rejected", usage_source=_http_usage_source(),
                             known_usd=provable_floor_now,
                         )
-                elif fn_chk == "list_files" and ("subdir" not in args_chk or type(args_chk.get("subdir")) is str):
+                elif fn_chk in ("list_files", "grep_files") and ("subdir" not in args_chk or type(args_chk.get("subdir")) is str):
                     try:
-                        _resolve_in_cwd(cwd, args_chk.get("subdir") or ".")
+                        _resolve_in_cwd(cwd, args_chk.get("subdir") or ".", scratch_dir=scratch_dir)
                     except (RouterError, ValueError, OSError):
                         return ExecutionResult(
                             False, "", 1, profile.name, profile.model, total_in_tok, total_out_tok,
@@ -9233,24 +9439,35 @@ def _dispatch_openai_compat(
             batch_parent_dirs: set[tuple[str, ...]] = set()
             try:
                 root_chk = cwd.resolve()
+                sroot_chk = scratch_dir.resolve() if scratch_dir is not None else None
                 ci_fs = _fs_is_case_insensitive(root_chk)
                 norm_nfc = sys.platform == "darwin" or ci_fs
 
                 def _rel_norm_key(target_p: Path) -> tuple[str, ...]:
-                    parts = target_p.relative_to(root_chk).parts
-                    out_parts: list[str] = []
+                    if sroot_chk is not None and target_p.is_relative_to(sroot_chk):
+                        ns = "scratch:"
+                        parts = target_p.relative_to(sroot_chk).parts
+                    else:
+                        ns = "ws:"
+                        parts = target_p.relative_to(root_chk).parts
+                    out_parts: list[str] = [ns]
                     for seg in parts:
                         s_norm = unicodedata.normalize("NFC", seg) if norm_nfc else seg
                         out_parts.append(s_norm.casefold() if ci_fs else s_norm)
                     return tuple(out_parts)
 
                 for _tc_chk, fn_chk, args_chk in decoded_batch:
-                    if fn_chk == "list_files":
-                        sub_p = _resolve_in_cwd(cwd, args_chk.get("subdir") or ".")
+                    if fn_chk in ("list_files", "grep_files"):
+                        sub_p = _resolve_in_cwd(cwd, args_chk.get("subdir") or ".", scratch_dir=scratch_dir)
                         _ = sub_p.exists()
                     elif fn_chk in ("read_file", "write_file", "edit_file"):
-                        resolved_chk = _resolve_in_cwd(cwd, args_chk["path"])
-                        if resolved_chk == root_chk or resolved_chk.is_dir():
+                        resolved_chk = _resolve_in_cwd(cwd, args_chk["path"], scratch_dir=scratch_dir)
+                        anchor_chk = (
+                            sroot_chk
+                            if (sroot_chk is not None and resolved_chk.is_relative_to(sroot_chk))
+                            else root_chk
+                        )
+                        if resolved_chk == anchor_chk or resolved_chk.is_dir():
                             return ExecutionResult(
                                 False, "", 1, profile.name, profile.model, total_in_tok, total_out_tok,
                                 _accrued_cost(), error="invalid_tool_call", usage_source=_http_usage_source(),
@@ -9259,7 +9476,7 @@ def _dispatch_openai_compat(
                         ancs = [
                             anc
                             for anc in resolved_chk.parents
-                            if anc != root_chk and anc.is_relative_to(root_chk)
+                            if anc != anchor_chk and anc.is_relative_to(anchor_chk)
                         ]
                         if any(anc.exists() and not anc.is_dir() for anc in ancs):
                             return ExecutionResult(
@@ -9314,10 +9531,10 @@ def _dispatch_openai_compat(
                         error=f"dispatch timeout exceeded ({timeout_sec}s)",
                     )
                 cmd_rem = int(min(120.0, rem_tool_sec))
-                if fn_name in ("read_file", "write_file", "edit_file", "list_files"):
-                    key = "subdir" if fn_name == "list_files" else "path"
+                if fn_name in ("read_file", "write_file", "edit_file", "list_files", "grep_files"):
+                    key = "subdir" if fn_name in ("list_files", "grep_files") else "path"
                     try:
-                        _resolve_in_cwd(cwd, str(parsed_args.get(key, ".")))
+                        _resolve_in_cwd(cwd, str(parsed_args.get(key, ".")), scratch_dir=scratch_dir)
                     except (RouterError, ValueError, OSError):
                         return ExecutionResult(
                             False, "", 1, profile.name, profile.model, total_in_tok, total_out_tok,
@@ -9334,6 +9551,7 @@ def _dispatch_openai_compat(
                         cmd_timeout_sec=cmd_rem,
                         progress_callback=_http_lease_ok if progress_callback is not None else None,
                         lease_lost_event=tool_lease_lost_ev,
+                        scratch_dir=scratch_dir,
                     )
                     if tool_lease_lost_ev.is_set():
                         return ExecutionResult(
@@ -9372,6 +9590,7 @@ def _dispatch_openai_compat(
                                 cancel_event=_c,
                                 progress_callback=_http_lease_ok if progress_callback is not None else None,
                                 lease_lost_event=_ll,
+                                scratch_dir=scratch_dir,
                             )
                         except Exception as exc:
                             tool_box["out"] = json.dumps({"ok": False, "error": str(exc)})

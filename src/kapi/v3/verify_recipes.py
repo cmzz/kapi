@@ -141,67 +141,286 @@ def _validate_str_list(raw: Any, label: str) -> tuple[str, ...]:
     return tuple(x.strip() for x in raw)
 
 
-def discover_referenced_scripts(tokens: list[str], root: Path, cwd_rel: str = ".") -> set[str]:
-    """Identify repo-internal scripts & config files invoked by a check command so they get SHA-256 pinned.
+_CHECKER_TOOLS: frozenset[str] = frozenset({
+    "ruff", "mypy", "flake8", "pylint", "pyright", "black", "isort", "bandit",
+    "eslint", "biome", "prettier", "tsc", "pytest", "vitest", "jest", "mocha",
+    "unittest",
+})
+_CHECKER_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "go": frozenset({"test", "vet"}),
+    "cargo": frozenset({"test", "check", "clippy"}),
+}
+_SHELL_BINS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_WRAPPER_TOOLS: frozenset[str] = frozenset({
+    "uv", "poetry", "pdm", "pipenv", "npx", "pnpx", "pnpm", "npm", "yarn", "bunx", "bun", "env", "time", "timeout",
+})
+_CONFIG_FLAGS: frozenset[str] = frozenset({
+    "-c", "--config", "--config-file", "--pyproject", "--settings", "--project",
+    "--rcfile", "--tsconfig", "--ini", "-o",
+})
+_CONFIG_FILENAMES: frozenset[str] = frozenset({
+    "pyproject.toml", "pytest.ini", "setup.cfg", "ruff.toml", ".ruff.toml",
+    "mypy.ini", ".mypy.ini", "tsconfig.json", "package.json", "go.mod", "Cargo.toml",
+})
 
-    Fail-closed on symlinks in any path component (never swallows VerifyRecipeError).
-    Ordinary directory arguments like `.` are skipped cleanly.
+
+def has_unquoted_shell_ops(cmd: str) -> bool:
+    """Return True iff `cmd` contains unquoted shell control/redirection/substitution operators."""
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(cmd)
+    i = 0
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if in_double:
+            if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+                return True
+            i += 1
+            continue
+        # Outside all quotes:
+        if ch in (";", "|", "&", ">", "<", "`"):
+            return True
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            return True
+        i += 1
+    return False
+
+
+def _has_unquoted_pipe(cmd: str) -> bool:
+    """Return True iff `cmd` contains an unquoted single pipe `|` (not `||`), even next to `(`/`)`."""
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and ch == "|":
+            if i + 1 < n and cmd[i + 1] == "|":
+                i += 2
+                continue
+            return True
+        i += 1
+    return False
+
+
+def tokenize_shell_for_discovery(cmd: str) -> list[str]:
+    """Tokenize a shell command preserving unquoted operators and newlines as separate tokens."""
+    out: list[str] = []
+    # Split unquoted newlines cleanly by letting shlex treat \n as punctuation rather than whitespace.
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    for tok in lexer:
+        out.append(tok)
+    return out
+
+
+def _subcommand_is_builtin_checker(sub_tokens: list[str], root_res: Path, base_dir: Path) -> bool:
+    """Return True iff sub_tokens invokes a known non-repo checker/test-runner (never a repo-local script)."""
+    i = 0
+    n = len(sub_tokens)
+    while i < n:
+        tok = sub_tokens[i]
+        if "=" in tok and not tok.startswith("-"):
+            i += 1
+            continue
+        base = Path(tok).name.lower()
+        # Repo-local executable wrappers (e.g. `./scripts/pytest`, `bin/ruff`) must ALWAYS be pinned!
+        if "/" in tok or "\\" in tok or (base_dir / tok).exists() or (root_res / tok).exists():
+            return False
+        if base in _WRAPPER_TOOLS:
+            i += 1
+            while i < n:
+                nxt = sub_tokens[i]
+                if nxt in ("run", "exec", "x"):
+                    i += 1
+                    continue
+                if nxt.startswith("-"):
+                    i += 1
+                    if nxt in ("--extra", "--group", "--with", "--python", "--directory", "-C", "--cwd", "-p") and i < n:
+                        i += 1
+                    continue
+                break
+            continue
+        if base.startswith("python") and i + 2 < n and sub_tokens[i + 1] == "-m":
+            mod = Path(sub_tokens[i + 2]).name.lower()
+            return mod in _CHECKER_TOOLS
+        if base in _CHECKER_SUBCOMMANDS:
+            subcmd = sub_tokens[i + 1].lower() if i + 1 < n else ""
+            return subcmd in _CHECKER_SUBCOMMANDS[base]
+        return base in _CHECKER_TOOLS
+    return False
+
+
+def _is_shell_c_flag(tok: str) -> bool:
+    return bool(re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", tok))
+
+
+def _split_shell_subcommands(tokens: list[str]) -> list[list[str]]:
+    """Split a token stream into sub-commands at shell control operators (`&&`, `||`, `;`, `|`, `\\n`).
+
+    Preserves `-c <script>` (and combined flags like `-ec`, `-ce`, `-lc`) payloads intact for
+    `sh`/`bash`/`zsh` so recursive `tokenize_shell_for_discovery` parses nested commands accurately.
     """
-    root_res = root.resolve()
-    base_dir = _resolve_inside(root_res, cwd_rel, allow_dot=True)
-    found: set[str] = set()
-    expanded_tokens: list[str] = []
+    groups: list[list[str]] = []
+    cur: list[str] = []
     for raw_tok in tokens:
         if not raw_tok:
             continue
-        # Handle shell punctuation attached to paths (e.g., `scripts/check.py;`, `check.py&&`)
-        for piece in re.split(r"[;|&()]+", raw_tok):
-            piece = piece.strip()
-            if not piece:
-                continue
-            # Handle `--config=pyproject.toml` style flag=path arguments
-            if piece.startswith("-") and "=" in piece:
-                _, rhs = piece.split("=", 1)
-                if rhs:
-                    expanded_tokens.append(rhs)
-                continue
-            expanded_tokens.append(piece)
-
-    for tok in expanded_tokens:
-        if not tok or tok.startswith("-") or "=" in tok or len(tok) > 255:
+        if cur and _is_shell_c_flag(cur[-1]) and Path(cur[0]).name.lower() in _SHELL_BINS:
+            cur.append(raw_tok)
             continue
+        if raw_tok in ("&&", "||", ";", "|", "(", ")", "\n"):
+            if cur:
+                groups.append(cur)
+                cur = []
+            continue
+        pieces = re.split(r"(&&|\|\||[;|()\n])", raw_tok)
+        for piece in pieces:
+            p = piece.strip()
+            if not p:
+                continue
+            if p in ("&&", "||", ";", "|", "(", ")"):
+                if cur:
+                    groups.append(cur)
+                    cur = []
+            else:
+                cur.append(p)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def discover_referenced_scripts(tokens: list[str], root: Path, cwd_rel: str = ".", *, _depth: int = 0) -> set[str]:
+    """Identify repo-internal scripts & config files invoked by a check command so they get SHA-256 pinned.
+
+    For known non-repo linters/typecheckers/test-runners (`ruff`, `mypy`, `pytest`, `go test`, `cargo test`, etc.),
+    pins only explicit config files (e.g. `-c pytest.toml`, `--config=ruff.toml`) and NEVER auto-locks target
+    source or test files passed as positional arguments. For script interpreters (`python scripts/x.py`,
+    `bash scripts/verify`, `go run scripts/verify.go`, `./scripts/pytest`, `sh -c "..."`), pins every referenced
+    repo-internal script/file recursively.
+
+    Fail-closed on symlinks in any pinned path component (never swallows VerifyRecipeError).
+    """
+    if _depth > 3:
+        return set()
+    root_res = root.resolve()
+    base_dir = _resolve_inside(root_res, cwd_rel, allow_dot=True)
+    found: set[str] = set()
+
+    def _pin_candidate(tok: str) -> None:
+        if not tok or tok.startswith("-") or "=" in tok or len(tok) > 255:
+            return
         p = Path(tok)
         if p.is_absolute():
             try:
                 p_res = p.resolve()
             except OSError:
-                continue
+                return
             if p_res.is_relative_to(root_res):
                 rel_in_root = p_res.relative_to(root_res).as_posix()
                 if rel_in_root not in (".", ""):
-                    # Reject symlinks anywhere along the repo-internal path
                     resolved = _resolve_inside(root_res, rel_in_root, allow_dot=False)
                     if resolved.is_file():
                         found.add(resolved.relative_to(root_res).as_posix())
-            continue
+            return
         if ".." in p.parts:
             cand_raw = base_dir / p
             if cand_raw.exists() or cand_raw.is_symlink():
                 raise VerifyRecipeError(f"verify_script_escapes_root:{tok}")
-            continue
+            return
         raw_rel = p.as_posix() if cwd_rel == "." else (Path(cwd_rel) / p).as_posix()
         if raw_rel in (".", ""):
-            continue
+            return
         cand = root_res / raw_rel
         if not cand.exists() and not cand.is_symlink():
-            continue
-        # Walk every component to reject symlinks anywhere in the path!
+            return
         resolved = _resolve_inside(root_res, raw_rel, allow_dot=False)
         if not resolved.is_file():
-            continue
-        # Pin every existing repo-internal file directly referenced by the command
-        # (including extensionless non-executable scripts like `bash scripts/verify` and configs).
+            return
         found.add(resolved.relative_to(root_res).as_posix())
+
+    for sub in _split_shell_subcommands(tokens):
+        if not sub:
+            continue
+        first_bin = Path(sub[0]).name.lower()
+        c_idx = next((i for i, t in enumerate(sub[1:], start=1) if _is_shell_c_flag(t)), None)
+        if first_bin in _SHELL_BINS and c_idx is not None:
+            if c_idx + 1 < len(sub):
+                nested_cmd = sub[c_idx + 1]
+                try:
+                    nested_toks = tokenize_shell_for_discovery(nested_cmd)
+                except ValueError:
+                    nested_toks = nested_cmd.split()
+                found.update(discover_referenced_scripts(nested_toks, root_res, cwd_rel, _depth=_depth + 1))
+                # Also pin any trailing positional arguments passed to `sh -c '...' _ scripts/check.py`!
+                for trailing in sub[c_idx + 2 :]:
+                    _pin_candidate(trailing)
+                continue
+        is_checker = _subcommand_is_builtin_checker(sub, root_res, base_dir)
+        expect_cfg_next = False
+        for tok in sub:
+            if expect_cfg_next:
+                expect_cfg_next = False
+                _pin_candidate(tok)
+                continue
+            if tok.startswith("-"):
+                if "=" in tok:
+                    flag, rhs = tok.split("=", 1)
+                    if rhs and (not is_checker or flag in _CONFIG_FLAGS or "config" in flag.lower()):
+                        _pin_candidate(rhs)
+                elif tok in _CONFIG_FLAGS:
+                    expect_cfg_next = True
+                continue
+            if not is_checker:
+                _pin_candidate(tok)
+            else:
+                name_low = Path(tok).name.lower()
+                if (
+                    name_low in _CONFIG_FILENAMES
+                    or name_low.endswith((".toml", ".ini", ".cfg"))
+                    or ".config." in name_low
+                ):
+                    _pin_candidate(tok)
     return found
 
 
@@ -313,17 +532,17 @@ def parse_verify_data(
         for p in chk.protect_paths:
             _resolve_inside(root, p)
             protected.add(p)
-        tokens: list[str] = []
         if chk.argv:
-            tokens.extend(chk.argv)
+            protected.update(discover_referenced_scripts(list(chk.argv), root, chk.cwd))
         elif chk.shell_cmd:
             try:
-                tokens.extend(shlex.split(chk.shell_cmd))
+                shell_tokens = tokenize_shell_for_discovery(chk.shell_cmd)
             except ValueError as exc:
                 raise VerifyRecipeError(f"verify_unparseable_shell_cmd:{chk.name}") from exc
+            protected.update(discover_referenced_scripts(shell_tokens, root, chk.cwd))
         if chk.preflight_argv:
-            tokens.extend(chk.preflight_argv)
-        protected.update(discover_referenced_scripts(tokens, root, chk.cwd))
+            # Discover preflight scripts independently so main checker classification never hides them!
+            protected.update(discover_referenced_scripts(list(chk.preflight_argv), root, chk.cwd))
 
     return VerifyConfig(
         version=version,
@@ -493,7 +712,20 @@ def detect_default_verify_config(
     for marker in ("pyproject.toml", "pytest.ini", "setup.cfg"):
         if (root / marker).is_file():
             if (root / "uv.lock").is_file() and which_fn("uv"):
-                argv = ("uv", "run", "pytest", "-q")
+                uv_extra: tuple[str, ...] = ()
+                pyproj_path = root / "pyproject.toml"
+                if pyproj_path.is_file():
+                    try:
+                        pyproj = tomllib.loads(pyproj_path.read_text(encoding="utf-8"))
+                        opt_deps = (pyproj.get("project") or {}).get("optional-dependencies")
+                        if isinstance(opt_deps, dict):
+                            if "dev" in opt_deps:
+                                uv_extra = ("--extra", "dev")
+                            elif "test" in opt_deps:
+                                uv_extra = ("--extra", "test")
+                    except (OSError, tomllib.TOMLDecodeError):
+                        pass
+                argv = ("uv", "run", *uv_extra, "pytest", "-q")
                 req_bins: tuple[str, ...] = ("uv",)
             else:
                 argv = (sys.executable, "-m", "pytest", "-q")
@@ -714,19 +946,55 @@ def run_verify_recipes(
                 )
             else:
                 assert chk.shell_cmd is not None
-                proc = runner(
-                    chk.shell_cmd,
-                    cwd=str(cwd),
-                    shell=True,
-                    env=run_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=chk.timeout_sec,
-                    check=False,
-                )
-            exit_code = int(proc.returncode)
-            stdout_text = proc.stdout or ""
-            stderr_text = proc.stderr or ""
+                has_pipe = _has_unquoted_pipe(chk.shell_cmd)
+                bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else which_fn("bash")
+                if has_pipe:
+                    if not bash_bin:
+                        # Fail-closed: never silently drop pipefail semantics on pipelines!
+                        if chk.required:
+                            return {
+                                "passed": False,
+                                "infra_blocked": True,
+                                "rejection_reason": f"infra_blocked:missing_bash_for_pipefail={chk.name}",
+                                "preflight": preflight,
+                                "checks": results,
+                            }
+                        exit_code = 127
+                        stderr_text = "bash not found; cannot enforce pipefail for pipeline shell_cmd"
+                        stdout_text = ""
+                    else:
+                        # Enforce pipefail so pipelines like `pytest | tee out.log` cannot mask a failing first stage!
+                        proc = runner(
+                            [bash_bin, "-o", "pipefail", "-c", chk.shell_cmd],
+                            cwd=str(cwd),
+                            shell=False,
+                            env=run_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=chk.timeout_sec,
+                            check=False,
+                        )
+                        exit_code = int(proc.returncode)
+                        stdout_text = proc.stdout or ""
+                        stderr_text = proc.stderr or ""
+                else:
+                    proc = runner(
+                        chk.shell_cmd,
+                        cwd=str(cwd),
+                        shell=True,
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=chk.timeout_sec,
+                        check=False,
+                    )
+                    exit_code = int(proc.returncode)
+                    stdout_text = proc.stdout or ""
+                    stderr_text = proc.stderr or ""
+            if chk.argv is not None:
+                exit_code = int(proc.returncode)
+                stdout_text = proc.stdout or ""
+                stderr_text = proc.stderr or ""
         except FileNotFoundError as exc:
             if chk.required:
                 return {

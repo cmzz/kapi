@@ -50,8 +50,14 @@ def _git(argv: list[str], root: Path) -> list[str] | None:
     return None
 
 
-def commands(command: str, cwd: Path) -> list[list[str]]:
+def commands(
+    command: str,
+    cwd: Path,
+    *,
+    scratch_dir: Path | None = None,
+) -> list[list[str]]:
     root = cwd.resolve()
+    scratch = scratch_dir.resolve() if scratch_dir is not None else None
     git_chain = [_git(shlex.split(c), root) for c in command.split("&&")]
     if all(git_chain):
         return git_chain
@@ -69,11 +75,30 @@ def commands(command: str, cwd: Path) -> list[list[str]]:
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
         paths = " ".join(f'(subpath "{p}")' for p in system)
         path = json.dumps(str(root), ensure_ascii=False)
+        scratch_rule_r = ""
+        scratch_rule_w = ""
+        meta_literals: set[str] = {"/", "/private", "/private/var", "/private/tmp", "/tmp", "/var", "/opt"}
+        for anchor in [root, *( [scratch] if scratch is not None else [] )]:
+            cur_a = anchor
+            while True:
+                meta_literals.add(str(cur_a))
+                if cur_a.parent == cur_a:
+                    break
+                cur_a = cur_a.parent
+        meta_rules = " ".join(f"(literal {json.dumps(m, ensure_ascii=False)})" for m in sorted(meta_literals))
+        if scratch is not None:
+            sp = json.dumps(str(scratch), ensure_ascii=False)
+            scratch_rule_r = f" (subpath {sp})"
+            scratch_rule_w = f" (subpath {sp})"
         policy = f"""(version 1)
           (deny default)
           (allow process-fork process-exec sysctl-read mach-lookup)
-          (allow file-read* {paths} (subpath {path}) (subpath "/dev") (subpath "/private/var/db/dyld"))
-          (allow file-write* (subpath {path}) (literal "/dev/null"))
+          (allow network-bind (local ip "localhost:*"))
+          (allow network-inbound (local ip "localhost:*"))
+          (allow network-outbound (remote ip "localhost:*"))
+          (allow file-read-metadata {meta_rules} {paths} (subpath {path}){scratch_rule_r})
+          (allow file-read* (literal "/") {paths} (subpath {path}){scratch_rule_r} (subpath "/dev") (subpath "/private/var/db/dyld"))
+          (allow file-write* (subpath {path}){scratch_rule_w} (literal "/dev/null"))
           (deny file-write* (subpath {json.dumps(str(root / ".git"), ensure_ascii=False)}))"""
         return [["/usr/bin/sandbox-exec", "-p", policy, *shell]]
     bwrap = shutil.which("bwrap")
@@ -84,6 +109,7 @@ def commands(command: str, cwd: Path) -> list[list[str]]:
             if (root / ".git").exists()
             else []
         )
+        scratch_bind = ["--bind", str(scratch), str(scratch)] if scratch is not None else []
         return [
             [
                 bwrap,
@@ -99,6 +125,7 @@ def commands(command: str, cwd: Path) -> list[list[str]]:
                 "--bind",
                 str(root),
                 "/workspace",
+                *scratch_bind,
                 *metadata,
                 "--chdir",
                 "/workspace",

@@ -207,24 +207,37 @@ def resolve_verification_plan(
         tokens = shlex.split(test_cmd)
         if not tokens:
             raise ValueError("from_spec_empty_test_cmd")
-        discovered_scripts = verify_recipes.discover_referenced_scripts(tokens, root, ".")
+        has_shell_ops = verify_recipes.has_unquoted_shell_ops(test_cmd)
+        disc_tokens = verify_recipes.tokenize_shell_for_discovery(test_cmd) if has_shell_ops else tokens
+        discovered_scripts = verify_recipes.discover_referenced_scripts(disc_tokens, root, ".")
+        chk = (
+            verify_recipes.VerifyCheck(
+                name="command-gate",
+                shell_cmd=test_cmd,
+                requires_bin=tuple(requires_bin or ()),
+            )
+            if has_shell_ops
+            else verify_recipes.VerifyCheck(
+                name="command-gate",
+                argv=tuple(tokens),
+                requires_bin=tuple(requires_bin or ()),
+            )
+        )
         cfg = verify_recipes.VerifyConfig(
             version=1,
             source_path=None,
-            checks=(
-                verify_recipes.VerifyCheck(
-                    name="command-gate",
-                    argv=tuple(tokens),
-                    requires_bin=tuple(requires_bin or ()),
-                ),
-            ),
+            checks=(chk,),
             preflight_requires_bin=tuple(requires_bin or ()),
             protected_paths=tuple(sorted(discovered_scripts | set(extra_protected))),
         )
-        oracle_cmd = oracle_adapter.build_adapter_command(test_cmd=test_cmd, requires_bin=requires_bin)
+        oracle_cmd = oracle_adapter.build_adapter_command(
+            test_cmd=test_cmd,
+            requires_bin=requires_bin,
+            use_shell=has_shell_ops,
+        )
         prot = sorted(set(cfg.protected_paths))
         if not prot:
-            for candidate in ("pyproject.toml", "go.mod", "package.json", "Makefile", "README.md"):
+            for candidate in ("pyproject.toml", "go.mod", "package.json", "Makefile"):
                 if (root / candidate).is_file():
                     prot = [candidate]
                     break
@@ -425,7 +438,7 @@ def launch_from_spec(
         "repo_root": str(root),
         "verify_source": vplan["source"],
     }
-    eff_write_scopes = list(write_scopes) if write_scopes else ["."]
+    eff_write_scopes = ["."] if write_scopes is None else list(write_scopes)
     contract = contracts.compile_contract(
         root,
         change,
@@ -517,7 +530,7 @@ def launch_from_spec(
             if t["task_key"] in key_to_task_id:
                 continue
             dep_ids = [key_to_task_id[dk] for dk in t["depends_on"] if dk in key_to_task_id]
-            task_scopes = t["write_scopes"] or eff_write_scopes
+            task_scopes = t["write_scopes"] if t["write_scopes"] else eff_write_scopes
             created = store.add_task(
                 goal_id,
                 subject=t["subject"],

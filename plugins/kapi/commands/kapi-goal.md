@@ -15,6 +15,7 @@ category: Workflow
 - **非 Git 多仓虚拟项目**：若当前目录包含多个独立或软链 Git 仓库（如前后端分离项目），优先使用 `kapi workspace init` / `kapi workspace status` / `kapi workspace goal --change "$CHANGE" --yes` / `kapi workspace verify` / `kapi workspace digest`。每个子仓跑独立 v3 Goal，终验时同时只读挂载全部子仓的不可变候选提交做跨仓契约审查并写入 Composite Checkpoint。
 - **强制路由原则**：只要已有冻结 OpenSpec 且进入多轮或过夜无人值守实施，一律进入 `kapi goal from-spec` 或 `kapi workspace goal`，禁止退回裸 subagent 手工编排。
 - **启动前 Live 鉴权自检**：创建或启动前确认实际执行端 OAuth/API 可用（例如执行端若为 `claude` / `codex`，不轻信静态二进制存在）；若运行时仍遇鉴权/配额 0-token 秒挂，Kapi 会自动熔断为 `needs_human`（`worker_<auth_code>`，不烧重试次数与预留额）。
+- **v1.2.0 Harness 临时沙盒与受控工具自由**：每个 Worker attempt 都会获得仓库外的临时工作区 `$KAPI_SCRATCH_DIR`（支持本机 `localhost` 回环起临时验证服务/代理，验收前自动强制销毁、绝不污染 Git 交付树）；本地 Codex Worker 可按需通过 `KAPI_CODEX_ALLOW_MCP` 放行局部工具 MCP（仅限 Worker，Verifier 保持纯净），Verifier 可通过 `KAPI_VERIFIER_EMPIRICAL=1` 启用 L2 只读实证沙盒；若合理重构既有测试（如 `@pytest.mark.parametrize`），可在提交信息声明 `Kapi-Test-Refactor: <原因>`，由异源 Verifier 进行语义裁决（不自动豁免、零信任不降级）。
 
 ## 1. 先识别请求
 

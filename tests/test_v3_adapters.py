@@ -92,7 +92,7 @@ def test_gpt_http_dialect_tools_and_pure_text(tmp_path, monkeypatch):
             and "max_tokens" not in data
             and data["max_completion_tokens"] > 0
         )
-        assert len(data["tools"]) == 5
+        assert len(data["tools"]) == 6
         if len(calls) == 1:
             msg = {
                 "role": "assistant",

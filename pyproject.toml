@@ -1,6 +1,6 @@
 [project]
 name = "kapi"
-version = "1.1.1"
+version = "1.2.0"
 description = "The zero-trust agent harness for AI coding agents — nested dual-loop verification, 7-stage durable delivery & A/B/C self-evolution, and full Orca multi-harness parallelism."
 requires-python = ">=3.11"
 authors = [{ name = "Kapi Contributors" }]

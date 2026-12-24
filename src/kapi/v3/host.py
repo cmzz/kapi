@@ -365,7 +365,7 @@ def routing(
         )
     readonly_reviewer = False
     if review != "off":
-        if coverage_mode == "command_gate":
+        if coverage_mode == "command_gate" or budget_policy == "soft":
             from . import readonly_review as _ro_review
 
             if _ro_review.supports_readonly_review(ver):

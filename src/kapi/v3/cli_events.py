@@ -3573,18 +3573,16 @@ def monitored_run(
                         out_s, err_s = _terminate_and_drain()
                         raise LostLease(started=True, stdout=out_s, stderr=err_s)
     finally:
-        if not completed_normally:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+        # Always terminate the entire child process group (start_new_session=True)
+        # even after normal exit so background localhost servers spawned during an
+        # attempt cannot survive into independent Oracle verification.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
         if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
             proc.wait()

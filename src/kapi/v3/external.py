@@ -33,6 +33,11 @@ def _profile(goal, profiles):
         goal["verifier_profile"],
         profiles=profiles,
     )
+    from . import readonly_review as _ro_review
+
+    rev_ok = True
+    if goal["verifier_review_mode"] != "off":
+        rev_ok, _ = _ro_review.is_reviewer_eligible(goal, reviewer)
     if (
         gen.name != "zcode"
         or gen.adapter != "handoff"
@@ -40,10 +45,7 @@ def _profile(goal, profiles):
         or not router.check_profile_readiness(
             gen, role="handoff", budget_policy="soft"
         )["ready"]
-        or (
-            goal["verifier_review_mode"] != "off"
-            and not router.supports_tool_free(reviewer)
-        )
+        or not rev_ok
     ):
         raise ValueError(
             "requires a soft-budget ZCode handoff and an independent verifier"

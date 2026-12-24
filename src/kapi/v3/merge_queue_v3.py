@@ -534,9 +534,28 @@ def verify_and_promote_rebased_candidate(
             goal=goal,
             task=task,
         )
+        adj_outcome, receipt_obj, adj_meta = daemon._maybe_adjudicate_test_tampering(
+            store=store,
+            goal=goal,
+            task=task,
+            attempt=store.get_attempt(aid),
+            verify_token=vtoken,
+            repo_root=repo_root,
+            base_commit=effective_base,
+            candidate_commit=effective_cand,
+            receipt=receipt_obj,
+            oracle_fn=oracle_fn,
+            profiles=eff_profiles,
+        )
+        if adj_outcome == "defer":
+            store.release_verification_lease(aid, vtoken)
+            cleanup_merge_candidate_ref(repo_root, gid, aid)
+            return store.get_attempt(aid), True
         passed = receipt_obj.passed
         receipt_dict = receipt_obj.to_dict()
         receipt_dict["candidate_commit"] = effective_cand
+        if adj_meta is not None:
+            receipt_dict["test_refactor_adjudication"] = adj_meta
         if rb.status == "rebased" and not passed:
             base_rej = receipt_obj.rejection_reason or f"exit={receipt_obj.exit_code}"
             rej = f"merge_queue_regression:{base_rej}"

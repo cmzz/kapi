@@ -116,7 +116,7 @@ def resolve_config_for_adapter(
                 shell_cmd=test_cmd,
                 requires_bin=tuple(requires_bin or ()),
             )
-            tokens = shlex.split(test_cmd)
+            tokens = verify_recipes.tokenize_shell_for_discovery(test_cmd)
         else:
             argv = tuple(shlex.split(test_cmd))
             if not argv:
