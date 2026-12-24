@@ -474,13 +474,21 @@ def set_worker(store, *, goal_id, revision, generator, preview, expect_digest):
         current = conn.execute(
             "SELECT * FROM goals WHERE goal_id=?", (goal_id,)
         ).fetchone()
-        if (
-            not current
-            or current["revision"] != revision
-            or current["phase"] not in ("paused", "active")
-        ):
+        if not current or current["revision"] != revision:
             raise ConflictError("goal closed, blocked or revision changed")
-        if current["wait_kind"] or store._pending_approval(conn, goal_id):
+        pending_aprs = conn.execute(
+            "SELECT approval_id, kind FROM human_approvals WHERE goal_id=? AND status='pending'",
+            (goal_id,),
+        ).fetchall()
+        pending_kinds = {str(r["kind"]) for r in pending_aprs}
+        recovering_worker_block = (
+            current["phase"] == "needs_human"
+            and str(current["blocked_code"] or "").startswith("worker_")
+            and (not pending_kinds or pending_kinds == {"switch_worker"})
+        )
+        if current["phase"] not in ("paused", "active") and not recovering_worker_block:
+            raise ConflictError("goal closed, blocked or revision changed")
+        if current["wait_kind"] or (pending_aprs and not recovering_worker_block):
             raise ConflictError("goal has pending authorization or budget wait")
         if conn.execute(
             """SELECT 1 FROM attempts WHERE goal_id=? AND
@@ -494,11 +502,29 @@ def set_worker(store, *, goal_id, revision, generator, preview, expect_digest):
             or worker["reservation_usd"] > snap.dispatchable_usd
         ):
             raise ConflictError("budget does not cover replacement worker")
-        conn.execute(
-            """UPDATE goals SET generator_profile=?, profile_hash=?, revision=revision+1,
-                     updated_at=? WHERE goal_id=?""",
-            (worker["name"], worker["fingerprint"], time.time(), goal_id),
-        )
+        now_ts = time.time()
+        if recovering_worker_block:
+            conn.execute(
+                """UPDATE goals
+                   SET generator_profile=?, profile_hash=?, phase='paused',
+                       blocked_code=NULL, blocked_message=NULL,
+                       revision=revision+1, updated_at=?
+                   WHERE goal_id=?""",
+                (worker["name"], worker["fingerprint"], now_ts, goal_id),
+            )
+            if pending_aprs:
+                conn.execute(
+                    """UPDATE human_approvals
+                       SET status='approved', decision_note=?, decided_at=?
+                       WHERE goal_id=? AND kind='switch_worker' AND status='pending'""",
+                    (f"switched worker to {worker['name']}", now_ts, goal_id),
+                )
+        else:
+            conn.execute(
+                """UPDATE goals SET generator_profile=?, profile_hash=?, revision=revision+1,
+                         updated_at=? WHERE goal_id=?""",
+                (worker["name"], worker["fingerprint"], now_ts, goal_id),
+            )
         store._append_event(conn, goal_id, "goal.worker_changed", change)
     return {"goal": store.get_goal(goal_id)}
 

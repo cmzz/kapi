@@ -183,6 +183,8 @@ class ExecutionResult:
     session_id: str = ""
     identity_drift: bool = False
     known_usd: float | None = None
+    provider_failure_code: str = ""
+    pre_inference_auth_failure: bool = False
     _usage_source_explicit_empty: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -6940,22 +6942,105 @@ def _dispatch_cli(
         else exact_cost
     )
     ok = proc.returncode == 0 and not budget_err and not decoded.failure and not drift
+    auth_codes = ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable")
+    cli_auth_code = (
+        safe_failure
+        if safe_failure in auth_codes
+        else (decoded.failure if decoded.failure in auth_codes else "")
+    )
+    has_non_error_or_usage_event = any(
+        isinstance(b, dict)
+        and (
+            bool(b.get("usage"))
+            or bool(b.get("total_cost_usd"))
+            or bool(b.get("cost_usd"))
+            or bool(b.get("cost"))
+            or (isinstance(b.get("num_turns"), (int, float)) and not isinstance(b.get("num_turns"), bool) and b["num_turns"] > 0)
+            or (not b.get("is_error") and b.get("type") not in ("error", "turn.failed"))
+        )
+        for b in decoded.billing
+    )
+    has_cli_out, has_cli_tool, has_cli_activity = _cli_stream_has_generated_activity(protocol, out, decoded)
+    has_unparseable_json_line = False
+    has_non_error_structured_event = False
+    _PRE_INF_ALLOWED_TYPES = frozenset({"error", "turn.failed", "system", "thread.started", "session.started", "session.created"})
+    if structured and out:
+        for _raw_ln in cli_events.split_jsonl_lines(out):
+            _s_ln = _raw_ln.strip()
+            if not _s_ln:
+                continue
+            if _s_ln.startswith(("{", "[")):
+                try:
+                    _parsed_obj = cli_events.loads_billing_json(_s_ln)
+                except ValueError:
+                    has_unparseable_json_line = True
+                    break
+                if isinstance(_parsed_obj, dict):
+                    _ev_type = str(_parsed_obj.get("type") or "").strip().lower()
+                    _is_err_res = _ev_type == "result" and _parsed_obj.get("is_error") is True
+                    if not (_ev_type in _PRE_INF_ALLOWED_TYPES or _is_err_res):
+                        has_non_error_structured_event = True
+                else:
+                    has_non_error_structured_event = True
+            else:
+                # Non-JSON line on stdout in structured mode is only safe if it is itself a pure provider failure text
+                if not cli_events.classify_provider_failure_text(_s_ln):
+                    has_non_error_structured_event = True
+    has_non_error_output = bool(
+        has_cli_tool
+        or has_cli_activity
+        or has_non_error_structured_event
+        or getattr(decoded, "delegation_seen", False)
+        or (
+            (bool(decoded.output) or has_cli_out)
+            and not (
+                structured
+                and decoded.billing
+                and all(isinstance(b, dict) and b.get("is_error") is True for b in decoded.billing)
+            )
+        )
+    )
+    pre_inf_auth = bool(
+        not ok
+        and not budget_err
+        and not drift
+        and cli_auth_code
+        and not decoded.models
+        and not has_unparseable_json_line
+        and not has_non_error_or_usage_event
+        and not has_non_error_output
+        and (not out if not structured else True)
+        and min_known_cost == 0.0
+        and (exact_cost is None or exact_cost == 0.0)
+    )
     return ExecutionResult(
         ok=ok,
         output=decoded.output,
-        usage_source=(protocol + ":usage") if exact_cost is not None else "reserved",
+        usage_source=(
+            "zero_token_auth_error"
+            if pre_inf_auth
+            else ((protocol + ":usage") if exact_cost is not None else "reserved")
+        ),
         session_id=decoded.session,
         identity_drift=drift,
         exit_code=proc.returncode if ok else (proc.returncode or 1),
         provider=profile.name,
         model=profile.model,
-        input_tokens=est_in,
-        output_tokens=est_out,
-        cached_input_tokens=cached_in,
-        actual_usd=actual_out_cost,
-        known_usd=float(min_known_cost)
-        if ((decoded.billing or min_known_cost > 0.0) and math.isfinite(min_known_cost) and min_known_cost >= 0.0)
-        else None,
+        input_tokens=0 if pre_inf_auth else est_in,
+        output_tokens=0 if pre_inf_auth else est_out,
+        cached_input_tokens=0 if pre_inf_auth else cached_in,
+        actual_usd=0.0 if pre_inf_auth else actual_out_cost,
+        known_usd=(
+            0.0
+            if pre_inf_auth
+            else (
+                float(min_known_cost)
+                if ((decoded.billing or min_known_cost > 0.0) and math.isfinite(min_known_cost) and min_known_cost >= 0.0)
+                else None
+            )
+        ),
+        provider_failure_code=cli_auth_code,
+        pre_inference_auth_failure=pre_inf_auth,
         error="" if ok else (budget_err or safe_failure or decoded.failure or f"exit_code={proc.returncode}"),
     )
 
@@ -8210,7 +8295,7 @@ def _dispatch_openai_compat(
                 try:
                     fetch_box["err_raw"] = _read_resp_into_chunks(exc)
                 except Exception:
-                    pass
+                    fetch_box["err_read_failed"] = True
                 fetch_box["exc"] = exc
             except Exception as exc:
                 fetch_box["exc"] = exc
@@ -8242,10 +8327,36 @@ def _dispatch_openai_compat(
                     err_raw = b"".join(partial_chunks)[:2_000_000]
             err_drift = False
             err_model = profile.model
+            err_body_dict: dict[str, Any] | None = None
+            err_body_has_output = False
+            err_json_parse_failed = bool(fetch_box.get("err_read_failed"))
+            if err_json_parse_failed:
+                all_usage_known = False
+            def _has_top_level_gen_payload(raw_b: Any) -> bool:
+                if not isinstance(raw_b, dict):
+                    return False
+                if _http_body_has_generated_output(raw_b):
+                    return True
+                dups_b = raw_b.get("_json_dup_keys") if isinstance(raw_b.get("_json_dup_keys"), dict) else {}
+                for gk in ("output_text", "output", "content", "candidates", "completion", "text"):
+                    vals = [raw_b.get(gk)]
+                    if gk in dups_b and isinstance(dups_b[gk], list):
+                        vals.extend(dups_b[gk])
+                    for v in vals:
+                        if isinstance(v, str) and v != "":
+                            return True
+                        if isinstance(v, (list, dict)) and len(v) > 0:
+                            return True
+                return False
+
             if isinstance(err_raw, (bytes, bytearray)) and err_raw:
                 try:
                     err_body = cli_events.loads_billing_json(err_raw.decode("utf-8", errors="replace"))
                     if isinstance(err_body, dict):
+                        err_body_dict = err_body
+                        err_body_has_output = _has_top_level_gen_payload(err_body)
+                        if err_body_has_output:
+                            all_usage_known = False
                         if err_body.get("_json_dup_conflict"):
                             all_usage_known = False
                         err_dups = err_body.get("_json_dup_keys")
@@ -8255,7 +8366,7 @@ def _dispatch_openai_compat(
                                 est_next_in_tok,
                                 turn_max_tokens,
                                 alt_usages=err_dups.get("usage") if isinstance(err_dups, dict) else None,
-                                has_nonempty_output=_http_body_has_generated_output(err_body),
+                                has_nonempty_output=err_body_has_output,
                             )
                         err_models: list[str] = []
                         if isinstance(err_body.get("model"), str) and err_body["model"].strip():
@@ -8268,7 +8379,8 @@ def _dispatch_openai_compat(
                                 err_model = em
                                 break
                 except Exception:
-                    pass
+                    err_json_parse_failed = True
+                    all_usage_known = False
             known_err_cost = _known_cost()
             provable_err_floor = _opt_provable_floor()
             err_over_cap = (
@@ -8276,18 +8388,68 @@ def _dispatch_openai_compat(
                 and budget_cap >= 0
                 and known_err_cost > budget_cap + 1e-9
             )
+            is_http_error = isinstance(exc, urllib.error.HTTPError)
+            http_status_code = getattr(exc, "code", None) if is_http_error else None
+            http_auth_map = {
+                401: "auth_required",
+                403: "permission_denied",
+                402: "quota_or_rate_limit",
+                429: "quota_or_rate_limit",
+            }
+            http_auth_code = http_auth_map.get(http_status_code, "")
+            if (
+                not http_auth_code
+                and is_http_error
+                and isinstance(err_body_dict, dict)
+                and not err_body_has_output
+                and isinstance(err_body_dict.get("error"), (dict, str))
+            ):
+                err_field = err_body_dict.get("error")
+                err_txt = (
+                    " ".join(
+                        str(err_field.get(k) or "")
+                        for k in ("code", "type", "message")
+                        if err_field.get(k)
+                    )
+                    if isinstance(err_field, dict)
+                    else str(err_field)
+                )
+                raw_auth = cli_events.classify_provider_failure_text(err_txt[:1000])
+                if raw_auth in ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable"):
+                    http_auth_code = raw_auth
+            pre_inf_http_auth = bool(
+                http_auth_code
+                and is_http_error
+                and not err_json_parse_failed
+                and not err_body_has_output
+                and turn_idx == 0
+                and total_in_tok == 0
+                and total_out_tok == 0
+                and total_cached_in_tok == 0
+                and known_err_cost == 0.0
+                and (provable_err_floor or 0.0) == 0.0
+                and all_usage_known
+                and not err_drift
+                and not err_over_cap
+            )
             return ExecutionResult(
                 ok=False,
                 output="",
-                usage_source=_http_usage_source() if err_over_cap else "reserved",
+                usage_source=(
+                    "zero_token_auth_error"
+                    if pre_inf_http_auth
+                    else (_http_usage_source() if err_over_cap else "reserved")
+                ),
                 exit_code=1,
                 provider=profile.name,
                 model=err_model,
                 input_tokens=total_in_tok,
                 output_tokens=total_out_tok,
-                actual_usd=_accrued_cost() if err_over_cap else None,
-                known_usd=provable_err_floor,
+                actual_usd=0.0 if pre_inf_http_auth else (_accrued_cost() if err_over_cap else None),
+                known_usd=0.0 if pre_inf_http_auth else provable_err_floor,
                 identity_drift=err_drift,
+                provider_failure_code=http_auth_code,
+                pre_inference_auth_failure=pre_inf_http_auth,
                 error=f"http dispatch failed: {type(exc).__name__} {getattr(exc, 'code', '')}".strip(),
             )
 
@@ -8436,17 +8598,46 @@ def _dispatch_openai_compat(
         body_dups = _dup_key_map(body)
         top_http_err = _extract_http_envelope_error(body, body_dups)
         if top_http_err is not None:
+            env_auth_code = (
+                top_http_err
+                if top_http_err in ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable")
+                else ""
+            )
+            top_level_gen_out = turn_has_nonempty_output or (
+                isinstance(body, dict)
+                and any(
+                    (isinstance(v, str) and v != "") or (isinstance(v, (list, dict)) and len(v) > 0)
+                    for gk in ("output_text", "output", "content", "candidates", "completion", "text")
+                    for v in (
+                        [body.get(gk)]
+                        + (body_dups[gk] if isinstance(body_dups.get(gk), list) else [])
+                    )
+                )
+            )
+            pre_inf_env_auth = bool(
+                env_auth_code
+                and not top_level_gen_out
+                and turn_idx == 0
+                and total_in_tok == 0
+                and total_out_tok == 0
+                and total_cached_in_tok == 0
+                and _known_cost() == 0.0
+                and (provable_floor_now or 0.0) == 0.0
+                and all_usage_known
+            )
             return ExecutionResult(
                 ok=False,
                 output="",
-                usage_source=_http_usage_source(),
+                usage_source="zero_token_auth_error" if pre_inf_env_auth else _http_usage_source(),
                 exit_code=1,
                 provider=profile.name,
                 model=profile.model,
                 input_tokens=total_in_tok,
                 output_tokens=total_out_tok,
-                actual_usd=_accrued_cost(),
-                known_usd=provable_floor_now,
+                actual_usd=0.0 if pre_inf_env_auth else _accrued_cost(),
+                known_usd=0.0 if pre_inf_env_auth else provable_floor_now,
+                provider_failure_code=env_auth_code,
+                pre_inference_auth_failure=pre_inf_env_auth,
                 error=top_http_err,
             )
         if (

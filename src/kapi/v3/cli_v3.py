@@ -174,6 +174,19 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
                       help="Optional per-task executor profile (enforces cross-vendor & cost-tier checks)")
     p_gt.set_defaults(handler=cmd_goal_add_task, _cmd_path="goal add-task")
 
+    p_gat = sub_goal.add_parser(
+        "amend-task",
+        help="Clarify a task description (and optionally reset a failed task) while goal is paused/needs_human",
+    )
+    p_gat.add_argument("--goal-id", required=True)
+    p_gat.add_argument("--task-id", required=True)
+    p_gat.add_argument("--revision", type=int, required=True, help="Current revision from goal show")
+    amend_text = p_gat.add_mutually_exclusive_group()
+    amend_text.add_argument("--append-note", default=None, help="Clarification note appended to task description")
+    amend_text.add_argument("--description", default=None, help="Full replacement task description")
+    p_gat.add_argument("--retry", dest="retry_failed", action="store_true", help="Reset a failed task back to pending with retry_count=0")
+    p_gat.set_defaults(handler=cmd_goal_amend_task, _cmd_path="goal amend-task")
+
     p_start = sub_goal.add_parser("start", help="Atomically confirm and start the initial task plan")
     p_start.add_argument("--goal-id", required=True)
     p_start.add_argument("--plan-digest", required=True)
@@ -275,7 +288,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_or.add_argument("--blocker", default=None)
     p_or.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca reply")
 
-    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gt, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_series, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
+    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gt, p_gat, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_series, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
         cmd.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
     for cmd in (p_gp, p_gr, p_ga):
         cmd.add_argument("--revision", type=int, help="Current revision from goal show")
@@ -292,6 +305,11 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_dr.add_argument("--once", action="store_true")
     p_dr.add_argument("--max-ticks", type=int, default=None)
     p_dr.add_argument("--poll-sec", type=float, default=5.0)
+    p_dr.add_argument(
+        "--exit-on-block",
+        action="store_true",
+        help="In single-goal mode (--goal-id), exit immediately with code 3 when blocked without wake_at (needs_human/paused)",
+    )
     p_dr.set_defaults(handler=cmd_daemon_run, _cmd_path="daemon run")
 
     p_drec = sub_daemon.add_parser("reconcile", help="Manually trigger 3-fault-point crash recovery reconciliation")
@@ -635,8 +653,8 @@ def cmd_goal_add_task(args: argparse.Namespace) -> None:
         store = _store_from_args(args)
         task_gen = getattr(args, "generator", None)
         task_gen_hash = None
+        goal = store.get_goal(args.goal_id)
         if task_gen:
-            goal = store.get_goal(args.goal_id)
             profiles = _router.load_goal_profiles(goal["repo_root"])
             binding = host.validate_task_profile(goal, task_gen, profiles)
             task_gen = binding["name"]
@@ -653,9 +671,33 @@ def cmd_goal_add_task(args: argparse.Namespace) -> None:
             generator_profile=task_gen,
             generator_profile_hash=task_gen_hash,
         )
-        _io.emit({"ok": True, "task": task})
+        out: dict = {"ok": True, "task": task}
+        contract = goal.get("contract") or {}
+        if contract and contract.get("coverage_mode", "strict_v2") == "strict_v2" and args.kind == "code" and not args.scenario:
+            out["warning"] = (
+                "zero_scenario_task_in_strict_v2_goal: attach at least one --scenario "
+                "(or ensure your Oracle passes empty stage scenario_ids, or use `kapi goal from-spec` command_gate)"
+            )
+        _io.emit(out)
     except Exception as exc:
         _io.emit_error("add_task_failed", str(exc), exit_code=1)
+
+
+def cmd_goal_amend_task(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        res = store.amend_task(
+            args.goal_id,
+            args.task_id,
+            expected_revision=args.revision,
+            description=args.description,
+            append_note=args.append_note,
+            retry_failed=bool(args.retry_failed),
+            host=_resolved_caller(args),
+        )
+        _io.emit({"ok": True, **res})
+    except Exception as exc:
+        _io.emit_error("amend_task_failed", str(exc), exit_code=1)
 
 
 def cmd_goal_pause(args: argparse.Namespace) -> None:
@@ -835,17 +877,42 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
         _io.warn(f"daemon {result['action']} goal={result['goal_id']!r}")
 
     try:
+        store = _store_from_args(args)
+        exit_on_block = bool(getattr(args, "exit_on_block", False))
         results = _daemon.run_daemon(
-            _store_from_args(args),
+            store,
             goal_id=args.goal_id,
             max_ticks=1 if args.once else args.max_ticks,
             poll_sec=args.poll_sec,
             use_worktree=True,
             on_failure=on_failure,
+            exit_on_block=exit_on_block,
         )
     except Exception as exc:
         _io.emit_error("daemon_failed", type(exc).__name__, exit_code=1)
         return
+    if exit_on_block and args.goal_id:
+        try:
+            cur = store.get_goal(args.goal_id)
+        except NotFoundError:
+            cur = None
+        if (
+            cur is not None
+            and cur["phase"] in ("needs_human", "paused", "paused_budget", "blocked")
+            and not cur.get("wake_at")
+        ):
+            _io.emit({
+                "ok": False,
+                "exit_reason": "blocked",
+                "goal_id": args.goal_id,
+                "phase": cur["phase"],
+                "blocked_code": cur.get("blocked_code"),
+                "blocked_message": cur.get("blocked_message"),
+                "pending_approvals": store.list_approvals(args.goal_id, status="pending"),
+                "failure_count": failures,
+                "ticks": results,
+            })
+            raise SystemExit(3)
     if failures:
         _io.emit({"ok": False, "failure_count": failures, "ticks": results})
         raise SystemExit(1)

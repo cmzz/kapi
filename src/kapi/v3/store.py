@@ -814,6 +814,41 @@ class KapiStore:
             (revision, now, clear_deferral, gid, prior_revision, current, current, gid),
         )
 
+    @staticmethod
+    def _pending_resume_blocker_in_conn(
+        conn: sqlite3.Connection,
+        goal_id: str,
+        *,
+        exclude_approval_id: str | None = None,
+    ) -> tuple[str, str] | None:
+        """Return ``(approval_id, blocker_label)`` if an unresolved safety/worker approval blocks resuming."""
+        if exclude_approval_id is not None:
+            rows = conn.execute(
+                """SELECT approval_id, kind, details_json FROM human_approvals
+                   WHERE goal_id = ? AND status = 'pending' AND approval_id != ?
+                     AND kind IN ('switch_worker', 'fenced_unknown', 'external_result', 'blocked_escalation')""",
+                (goal_id, exclude_approval_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT approval_id, kind, details_json FROM human_approvals
+                   WHERE goal_id = ? AND status = 'pending'
+                     AND kind IN ('switch_worker', 'fenced_unknown', 'external_result', 'blocked_escalation')""",
+                (goal_id,),
+            ).fetchall()
+        for r in rows:
+            kind = str(r["kind"])
+            if kind in ("switch_worker", "fenced_unknown", "external_result"):
+                return str(r["approval_id"]), kind
+            if kind == "blocked_escalation":
+                try:
+                    det = json.loads(r["details_json"] or "{}")
+                except Exception:
+                    det = {}
+                if isinstance(det, dict) and det.get("worktree_locked") is True:
+                    return str(r["approval_id"]), "fenced_unknown"
+        return None
+
     def update_goal_phase(
         self,
         goal_id: str,
@@ -858,6 +893,17 @@ class KapiStore:
                         "SELECT 1 FROM human_approvals WHERE goal_id = ? AND kind = 'budget_increase' AND status = 'pending' LIMIT 1",
                         (goal_id,),
                     ).fetchone()
+                    pending_blocker = self._pending_resume_blocker_in_conn(conn, goal_id)
+                    if pending_blocker is not None:
+                        baid, bkind = pending_blocker
+                        if bkind == "switch_worker":
+                            raise ConflictError(
+                                f"cannot resume goal {goal_id} with pending switch_worker approval ({baid}); "
+                                f"run `kapi goal set-worker` to switch workers or `kapi goal approve --approval-id {baid} --decision approved --resume-goal` after re-authenticating"
+                            )
+                        raise ConflictError(
+                            f"cannot resume goal {goal_id} with pending {bkind} approval ({baid}); decide it via `kapi goal approve` first"
+                        )
                     snap_act = self._budget_snapshot_in_conn(conn, goal_id, utc_day=_utc_day(now))
                     if (
                         pending_bud is not None
@@ -1041,6 +1087,142 @@ class KapiStore:
     def plan_digest(self, goal_id: str) -> str:
         with self._ro() as conn:
             return policy.plan_digest(conn, goal_id)
+
+    def amend_task(
+        self,
+        goal_id: str,
+        task_id: str,
+        *,
+        expected_revision: int,
+        description: str | None = None,
+        append_note: str | None = None,
+        retry_failed: bool = False,
+        host: str = "cli",
+    ) -> dict[str, Any]:
+        """Clarify a task's description (and optionally reset a failed task) while goal is paused/needs_human.
+
+        Zero-Trust invariant: never modifies contract, protected_paths, oracle_cmd, write_scopes,
+        or scenario_ids. Logs an immutable `task.amended` audit event and bumps goal revision.
+        """
+        from .registry import scan_secrets
+
+        if description is not None and append_note is not None:
+            raise ValueError("specify at most one of --description or --append-note")
+        if description is None and append_note is None and not retry_failed:
+            raise ValueError("amend_task requires --description, --append-note, or --retry")
+        if description is not None and not description.strip():
+            raise ValueError("description must be non-empty")
+        if append_note is not None and not append_note.strip():
+            raise ValueError("append_note must be non-empty")
+        if scan_secrets(description or "") or scan_secrets(append_note or ""):
+            raise ValueError("task_amendment_contains_secrets")
+
+        now = _utc_now()
+        with self._tx() as conn:
+            grow = conn.execute("SELECT * FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            if grow is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            if int(grow["revision"]) != int(expected_revision):
+                raise ConflictError("stale goal revision")
+            if grow["phase"] not in ("needs_human", "paused", "paused_budget", "blocked"):
+                raise ConflictError(
+                    f"amend_task requires goal in needs_human or paused phase (got {grow['phase']!r})"
+                )
+            if grow["contract_json"] and not grow["start_key"]:
+                raise ConflictError("goal has not started yet; modify plan via add-task before start")
+            trow = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ? AND goal_id = ?",
+                (task_id, goal_id),
+            ).fetchone()
+            if trow is None:
+                raise NotFoundError(f"task not found: {task_id}")
+            if trow["kind"] == "final":
+                raise ConflictError("cannot amend final verification task")
+            if trow["status"] not in ("pending", "failed"):
+                raise ConflictError(f"cannot amend task in status {trow['status']!r} (must be pending or failed)")
+            # Prevent bumping goals.revision while ANY attempt in this goal is in-flight or awaiting verification/review
+            inflight = conn.execute(
+                """SELECT task_id, status FROM attempts WHERE goal_id = ?
+                   AND status IN ('reserved', 'running', 'committed', 'verifying')
+                   LIMIT 1""",
+                (goal_id,),
+            ).fetchone()
+            if inflight is not None:
+                raise ConflictError(
+                    f"cannot amend task while goal has in-flight/verifying attempt on {inflight['task_id']} ({inflight['status']})"
+                )
+            # Do not allow amending/resetting tasks guarded by pending fenced_unknown / external_result approvals
+            pending_safety_aprs = conn.execute(
+                """SELECT approval_id, kind, details_json FROM human_approvals
+                   WHERE goal_id = ? AND status = 'pending'
+                   AND kind IN ('fenced_unknown', 'external_result', 'blocked_escalation')""",
+                (goal_id,),
+            ).fetchall()
+            for apr_row in pending_safety_aprs:
+                try:
+                    det = json.loads(apr_row["details_json"] or "{}")
+                except Exception:
+                    det = {}
+                if not isinstance(det, dict):
+                    continue
+                if apr_row["kind"] == "blocked_escalation" and det.get("worktree_locked") is not True:
+                    continue
+                guarded_task_id = det.get("task_id")
+                if not guarded_task_id and det.get("attempt_id"):
+                    att_owner = conn.execute(
+                        "SELECT task_id FROM attempts WHERE attempt_id = ? AND goal_id = ?",
+                        (str(det["attempt_id"]), goal_id),
+                    ).fetchone()
+                    if att_owner is not None:
+                        guarded_task_id = att_owner["task_id"]
+                if guarded_task_id == task_id:
+                    raise ConflictError(
+                        f"cannot amend task guarded by pending {apr_row['kind']} approval ({apr_row['approval_id']})"
+                    )
+
+            new_desc = trow["description"]
+            if description is not None:
+                new_desc = description.strip()
+            elif append_note is not None:
+                new_desc = f"{trow['description'].rstrip()}\n\n[Clarification]\n{append_note.strip()}"
+
+            reset_applied = bool(
+                retry_failed and (trow["status"] == "failed" or int(trow["retry_count"] or 0) > 0)
+            )
+            if description is None and append_note is None and not reset_applied:
+                raise ConflictError("task is already pending with retry_count=0; nothing to amend")
+            if reset_applied:
+                conn.execute(
+                    """UPDATE tasks
+                       SET description = ?, status = 'pending', retry_count = 0,
+                           last_error = NULL, revision = revision + 1, updated_at = ?
+                       WHERE task_id = ?""",
+                    (new_desc, now, task_id),
+                )
+            else:
+                conn.execute(
+                    """UPDATE tasks
+                       SET description = ?, revision = revision + 1, updated_at = ?
+                       WHERE task_id = ?""",
+                    (new_desc, now, task_id),
+                )
+            conn.execute(
+                "UPDATE goals SET revision = revision + 1, updated_at = ? WHERE goal_id = ?",
+                (now, goal_id),
+            )
+            self._append_event(
+                conn,
+                goal_id,
+                "task.amended",
+                {
+                    "task_id": task_id,
+                    "host": host,
+                    "retry_reset": reset_applied,
+                    "note_appended": append_note is not None,
+                    "description_sha256": hashlib.sha256(new_desc.encode("utf-8")).hexdigest(),
+                },
+            )
+        return {"goal": self.get_goal(goal_id), "task": self.get_task(task_id)}
 
     def start(
         self,
@@ -2643,11 +2825,16 @@ class KapiStore:
         input_tokens: int = 0,
         output_tokens: int = 0,
         usage_source: str | None = None,
+        consume_retry: bool = True,
+        pause_on_same_revision: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Mark an in-flight (reserved/running) attempt failed/timed_out, settle cost, update stagnation."""
         now = _utc_now()
         day = _utc_day(now)
         status = "timed_out" if timed_out else "failed"
+        goal_paused_atomically = False
+        final_goal_phase: str | None = None
+        atomic_approval_id: str | None = None
         with self._tx() as conn:
             arow = conn.execute(
                 "SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)
@@ -2920,7 +3107,7 @@ class KapiStore:
                 (arow["task_id"],),
             ).fetchone()
             if trow is not None:
-                if same_revision:
+                if same_revision and consume_retry:
                     next_retry = int(trow["retry_count"]) + 1
                     next_status = "pending" if next_retry < int(trow["max_retries"]) else "failed"
                     conn.execute(
@@ -2933,15 +3120,15 @@ class KapiStore:
                         (next_status, next_retry, reason, now, arow["task_id"]),
                     )
                 else:
-                    # Stale-revision failure must NOT burn retries or fail a task under the new revision
+                    # Stale-revision or infra/auth circuit-breaker failure must NOT burn task retries
                     conn.execute(
                         """
                         UPDATE tasks
                         SET status = CASE WHEN status = 'in_progress' THEN 'pending' ELSE status END,
-                            owner_attempt_id = NULL, revision = revision + 1, updated_at = ?
+                            owner_attempt_id = NULL, last_error = ?, revision = revision + 1, updated_at = ?
                         WHERE task_id = ? AND owner_attempt_id = ?
                         """,
-                        (now, arow["task_id"], attempt_id),
+                        (reason, now, arow["task_id"], attempt_id),
                     )
             if outcome_unknown and grow is not None:
                 # Do not re-dispatch an external request until someone has
@@ -2961,7 +3148,54 @@ class KapiStore:
                      "Check external outcome before retrying",
                      json.dumps({"attempt_id": attempt_id, "reason": reason}), now),
                 )
-            elif same_revision and grow is not None and grow["phase"] == "active":
+            elif (
+                pause_on_same_revision is not None
+                and same_revision
+                and grow is not None
+                and grow["phase"] == "active"
+            ):
+                p_phase = str(pause_on_same_revision.get("phase") or "needs_human")
+                if p_phase not in ("paused", "paused_budget", "needs_human", "blocked"):
+                    raise ValueError(f"invalid pause_on_same_revision phase: {p_phase}")
+                p_code = str(pause_on_same_revision.get("blocked_code") or "worker_blocked")
+                p_msg = str(pause_on_same_revision.get("blocked_message") or reason)
+                p_kind = str(pause_on_same_revision.get("approval_kind") or "switch_worker")
+                p_title = str(pause_on_same_revision.get("approval_title") or p_msg)
+                p_details = pause_on_same_revision.get("details")
+                atomic_approval_id = f"apr-{uuid.uuid4().hex[:8]}"
+                conn.execute(
+                    """
+                    UPDATE goals
+                    SET phase = ?, blocked_code = ?, blocked_message = ?,
+                        revision = revision + 1, updated_at = ?
+                    WHERE goal_id = ? AND revision = ? AND phase = 'active'
+                    """,
+                    (p_phase, p_code, p_msg, now, arow["goal_id"], int(grow["revision"])),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO human_approvals (
+                        approval_id, goal_id, kind, title, details_json, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (
+                        atomic_approval_id,
+                        arow["goal_id"],
+                        p_kind,
+                        p_title,
+                        json.dumps(p_details if isinstance(p_details, dict) else {}, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                self._append_event(
+                    conn,
+                    arow["goal_id"],
+                    "goal.paused_with_approval",
+                    {"phase": p_phase, "blocked_code": p_code, "approval_id": atomic_approval_id},
+                )
+                goal_paused_atomically = True
+                final_goal_phase = p_phase
+            elif same_revision and consume_retry and grow is not None and grow["phase"] == "active":
                 new_streak = int(grow["no_progress_streak"]) + 1
                 new_rounds = int(grow["rounds_completed"]) + 1
                 new_phase = grow["phase"]
@@ -3023,13 +3257,24 @@ class KapiStore:
                     now=now,
                 )
             self._pause_if_budget_exhausted_in_conn(conn, arow["goal_id"], now)
+            grow_end = conn.execute(
+                "SELECT phase FROM goals WHERE goal_id = ?", (arow["goal_id"],)
+            ).fetchone()
+            if grow_end is not None:
+                final_goal_phase = str(grow_end["phase"])
             self._append_event(
                 conn,
                 arow["goal_id"],
                 f"attempt.{status}",
                 {"attempt_id": attempt_id, "task_id": arow["task_id"], "reason": reason},
             )
-        return self.get_attempt(attempt_id)
+        out_att = self.get_attempt(attempt_id)
+        if pause_on_same_revision is not None:
+            out_att["goal_paused"] = goal_paused_atomically
+            out_att["goal_phase"] = final_goal_phase
+            if atomic_approval_id is not None:
+                out_att["approval_id"] = atomic_approval_id
+        return out_att
 
     # ------------------------------------------------------------------
     # Evidence, Checkpoints & Human Sign-Off Inbox
@@ -4090,6 +4335,14 @@ class KapiStore:
                     if other_bud is not None:
                         raise ConflictError(
                             f"cannot resume goal {row['goal_id']} while another budget_increase approval is pending"
+                        )
+                    other_blocker = self._pending_resume_blocker_in_conn(
+                        conn, row["goal_id"], exclude_approval_id=approval_id
+                    )
+                    if other_blocker is not None:
+                        baid, bkind = other_blocker
+                        raise ConflictError(
+                            f"cannot resume goal {row['goal_id']} while pending {bkind} approval ({baid}) is unresolved"
                         )
                     snap_dec = self._budget_snapshot_in_conn(conn, row["goal_id"], utc_day=_utc_day(now))
                     if (

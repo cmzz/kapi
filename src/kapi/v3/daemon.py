@@ -279,6 +279,7 @@ from .store import (
     CapabilityCommitRejectedError,
     ConflictError,
     KapiStore,
+    NotFoundError,
     compute_receipt_fingerprint as _compute_receipt_fingerprint,
     review_matches_receipt as _review_matches_receipt,
     tail_utf8_bytes as _tail_utf8_bytes,
@@ -4338,6 +4339,90 @@ def run_tick(
 
         if not exec_res.ok and not has_tree_change:
             fail_reason = exec_res.error or f"worker_failed:rc={exec_res.exit_code}"
+            auth_codes = ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable")
+            adapter_code = str(getattr(exec_res, "provider_failure_code", "") or "")
+            classified_auth = (
+                adapter_code
+                if adapter_code in auth_codes
+                else (fail_reason if fail_reason in auth_codes else "")
+            )
+            if classified_auth in auth_codes:
+                known_usd_val = getattr(exec_res, "known_usd", None)
+                known_usd_pos = (
+                    isinstance(known_usd_val, (int, float))
+                    and not isinstance(known_usd_val, bool)
+                    and math.isfinite(float(known_usd_val))
+                    and float(known_usd_val) > 0.0
+                )
+                zero_known_spend = known_usd_val is None or (
+                    isinstance(known_usd_val, (int, float))
+                    and not isinstance(known_usd_val, bool)
+                    and math.isfinite(float(known_usd_val))
+                    and float(known_usd_val) == 0.0
+                )
+                pre_inf_zero = bool(
+                    getattr(exec_res, "pre_inference_auth_failure", False)
+                    and int(exec_res.input_tokens or 0) == 0
+                    and int(exec_res.output_tokens or 0) == 0
+                    and int(getattr(exec_res, "cached_input_tokens", 0) or 0) == 0
+                    and zero_known_spend
+                    and (settle_actual is None or settle_actual == 0.0)
+                )
+                if pre_inf_zero:
+                    auth_settle_usd: float | None = 0.0
+                    auth_usage_src = "zero_token_auth_error"
+                elif known_usd_pos and (
+                    (settle_actual is not None and float(settle_actual) < float(known_usd_val))
+                    or (settle_actual is None and float(known_usd_val) > float(est_usd) + 1e-9)
+                ):
+                    auth_settle_usd = float(known_usd_val)
+                    auth_usage_src = exec_usage_src
+                else:
+                    auth_settle_usd = settle_actual
+                    auth_usage_src = exec_usage_src
+                att_res = store.fail_attempt(
+                    attempt_id=aid,
+                    reason=f"infra_auth_error:{classified_auth}:{fail_reason}",
+                    actual_usd=auth_settle_usd,
+                    budget_violation=False,
+                    usage_source=auth_usage_src,
+                    consume_retry=False,
+                    pause_on_same_revision={
+                        "phase": "needs_human",
+                        "blocked_code": f"worker_{classified_auth}",
+                        "blocked_message": (
+                            f"Worker {gen_profile.name!r} failed with {classified_auth} ({fail_reason}). "
+                            "Switch workers via `kapi goal set-worker` then `kapi goal resume`, "
+                            "or re-authenticate and run `kapi goal approve --approval-id <id> --decision approved --resume-goal`."
+                        ),
+                        "approval_kind": "switch_worker",
+                        "approval_title": f"Worker {gen_profile.name} blocked by {classified_auth}",
+                        "details": {
+                            "attempt_id": aid,
+                            "provider": gen_profile.name,
+                            "auth_code": classified_auth,
+                            "error": fail_reason,
+                        },
+                    },
+                )
+                if att_res.get("goal_paused"):
+                    return {
+                        "ok": False,
+                        "goal_id": goal_id,
+                        "attempt_id": aid,
+                        "action": "needs_human",
+                        "blocked_code": f"worker_{classified_auth}",
+                        "approval_id": att_res.get("approval_id"),
+                        "error": fail_reason,
+                    }
+                return {
+                    "ok": False,
+                    "goal_id": goal_id,
+                    "attempt_id": aid,
+                    "action": "worker_failed",
+                    "goal_phase": att_res.get("goal_phase"),
+                    "error": fail_reason,
+                }
             store.fail_attempt(
                 attempt_id=aid,
                 reason=fail_reason,
@@ -4660,6 +4745,7 @@ def run_daemon(
     use_worktree: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_failure: Callable[[dict[str, Any]], None] | None = None,
+    exit_on_block: bool = False,
 ) -> list[dict[str, Any]]:
     """Schedule independent goals and report failures even in a never-ending run."""
     results: list[dict[str, Any]] = []
@@ -4732,9 +4818,18 @@ def run_daemon(
 
         if max_ticks is None:
             learning.optional(learning.drain,store)
-        if goal_id and max_ticks is None:
-            cur_goal = store.get_goal(goal_id)
-            if cur_goal["phase"] in ("verified", "aborted"):
+        if goal_id and (max_ticks is None or exit_on_block):
+            try:
+                cur_goal = store.get_goal(goal_id)
+            except NotFoundError:
+                break
+            if max_ticks is None and cur_goal["phase"] in ("verified", "aborted"):
+                break
+            if (
+                exit_on_block
+                and cur_goal["phase"] in ("needs_human", "paused", "paused_budget", "blocked")
+                and not cur_goal.get("wake_at")
+            ):
                 break
         if max_ticks is not None and tick >= max_ticks:
             break

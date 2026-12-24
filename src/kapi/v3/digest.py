@@ -73,33 +73,50 @@ class _Snapshot(KapiStore):
 
 def _summary(goal, tasks, attempts, checkpoints, approvals, now):
     current = checkpoints[-1]["commit_sha"] if checkpoints else goal["base_sha"]
+    checkpoint_shas = {cp["commit_sha"] for cp in checkpoints if cp.get("commit_sha")}
+    if current:
+        checkpoint_shas.add(current)
+    if goal.get("base_sha"):
+        checkpoint_shas.add(goal["base_sha"])
     contract = goal["contract"]
-    required = set(contract["scenario_ids"]) if contract else set()
+    is_command_gate = bool(contract and contract.get("coverage_mode") == "command_gate")
+    required = (
+        set(contract.get("required_recipe_ids") or [])
+        if is_command_gate
+        else (set(contract["scenario_ids"]) if contract else set())
+    )
     proof = {}
+    cumulative_proof = {}
     final = False
     review = None
     reviewed = {}
     for att in attempts:
         receipt = att.get("oracle_receipt")
         task = tasks.get(att["task_id"])
+        att_sha = att.get("candidate_commit")
         if (not contract or not task or task["status"] != "verified" or att["status"] != "verified"
-                or att.get("candidate_commit") != current or att.get("rejection_reason") is not None
+                or not att_sha or att_sha not in checkpoint_shas
+                or att.get("rejection_reason") is not None
                 or not isinstance(receipt, dict) or receipt.get("passed") is not True):
             continue
         scope = "final" if task["kind"] == "final" else "stage"
-        if scope == "final" and not oracle.final_bound(goal, task, att, current):
+        is_current = att_sha == current
+        if scope == "final" and (not is_current or not oracle.final_bound(goal, task, att, current)):
             continue
         ids = task["scenario_ids"]
         try:
-            oracle.validate_receipt(contract, receipt, scope=scope, candidate_commit=current, scenario_ids=ids)
+            oracle.validate_receipt(contract, receipt, scope=scope, candidate_commit=att_sha, scenario_ids=ids)
         except (KeyError, TypeError, ValueError):
             continue
         for check in receipt["checks"]:
-            if check["passed"] and check["id"] not in proof:
-                proof[check["id"]] = {"attempt_id": att["attempt_id"], **check}
-        if scope == "final":
+            if check["passed"]:
+                if check["id"] not in cumulative_proof:
+                    cumulative_proof[check["id"]] = {"attempt_id": att["attempt_id"], "commit": att_sha, **check}
+                if is_current and check["id"] not in proof:
+                    proof[check["id"]] = {"attempt_id": att["attempt_id"], **check}
+        if is_current and scope == "final":
             final = True
-        if att.get("evidence_review") and not review:
+        if is_current and att.get("evidence_review") and not review:
             reviewed = _safe_attempt_projection(att, now)["review"]
             review = reviewed.get("status")
     verified = goal["phase"] == "verified" and (final if contract else bool(current))
@@ -130,6 +147,8 @@ def _summary(goal, tasks, attempts, checkpoints, approvals, now):
         "current_sha": current, "delivery_sha": current if verified else None,
         "required": len(required) if contract else None, "passed": len(proof) if contract else None,
         "missing": sorted(required - proof.keys()), "proof": proof,
+        "cumulative_passed": len(cumulative_proof) if contract else None,
+        "cumulative_missing": sorted(required - cumulative_proof.keys()),
         "baseline": (goal["baseline"] or {}).get("metric_value"), "target": goal["target_metric"],
         "next_action": action, "wake_at": goal["wake_at"], "reason": goal["blocked_message"],
         "expired_leases": expired, "lease_expires_at": min(expiries, default=None),
@@ -193,12 +212,17 @@ def render_digest_markdown(store: KapiStore, goal_id: str) -> str:
     b = d["budget"]
     s = d["summary"]
     history = (g["contract"] or {}).get("series")
+    cum_note = (
+        f" (cumulative: {s['cumulative_passed']}/{s['required']})"
+        if s["required"] is not None
+        else ""
+    )
     lines = [
         f"# Kapi {__version__} Executive Digest — {g['title']}",
         "",
         f"- **Goal ID**: `{g['goal_id']}` (rev `{g['revision']}`) | **Phase**: `{g['phase']}`",
         f"- **Scope** {s['scope']} · current {s['current_sha']} · delivery {s['delivery_sha']}",
-        f"- **Acceptance** {s['verification']} · {s['passed']}/{s['required']} · gaps {', '.join(s['missing']) or '—'}",
+        f"- **Acceptance** {s['verification']} · {s['passed']}/{s['required']}{cum_note} · gaps {', '.join(s['missing']) or '—'}",
         f"- **Baseline** {s['baseline']} · target {s['target']} · model review {s['model_review']}",
         f"- **Spend** ${b['total_committed_usd']:.6f} committed + ${b['total_reserved_usd']:.6f} reserved",
         f"- **Next** {s['next_action']} · wake {s['wake_at']} · {s['reason'] or ''}",

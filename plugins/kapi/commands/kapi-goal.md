@@ -14,6 +14,7 @@ category: Workflow
 - **严禁多余盘问与手写 Oracle**：当仓库已有 `.kapi/verify.toml`、`.kapi/config.toml` `[verify]` 或标准测试命令时，**禁止**退回旧版 `kapi goal create --verifier-cmd` 触发 `oracle_describe_failed:1` 或要求用户手写 v2 Oracle 脚本，也**禁止**就 `--budget-policy soft` / 小额预算微调反复追问用户——直接以 `from-spec` 一屏预览交付确认即可。
 - **非 Git 多仓虚拟项目**：若当前目录包含多个独立或软链 Git 仓库（如前后端分离项目），优先使用 `kapi workspace init` / `kapi workspace status` / `kapi workspace goal --change "$CHANGE" --yes` / `kapi workspace verify` / `kapi workspace digest`。每个子仓跑独立 v3 Goal，终验时同时只读挂载全部子仓的不可变候选提交做跨仓契约审查并写入 Composite Checkpoint。
 - **强制路由原则**：只要已有冻结 OpenSpec 且进入多轮或过夜无人值守实施，一律进入 `kapi goal from-spec` 或 `kapi workspace goal`，禁止退回裸 subagent 手工编排。
+- **启动前 Live 鉴权自检**：创建或启动前确认实际执行端 OAuth/API 可用（例如执行端若为 `claude` / `codex`，不轻信静态二进制存在）；若运行时仍遇鉴权/配额 0-token 秒挂，Kapi 会自动熔断为 `needs_human`（`worker_<auth_code>`，不烧重试次数与预留额）。
 
 ## 1. 先识别请求
 
@@ -56,8 +57,8 @@ kapi goal show --host "$HOST" --goal-id "$GOAL_ID"
 kapi goal start --host "$HOST" --goal-id "$GOAL_ID" --plan-digest "$PLAN_DIGEST" --start-key "$START_KEY"
 ```
 
-核对初始计划完整性后使用 show 返回的计划摘要和原启动键。优先交给已有 daemon，否则由授权的运行环境托管 `kapi daemon run --goal-id "$GOAL_ID"`。仅试跑一次时使用 `--once`。外部进程中断后重新启动会从持久记录恢复。
+核对初始计划完整性后使用 show 返回的计划摘要和原启动键。优先交给已有 daemon，否则由授权的运行环境托管 `kapi daemon run --goal-id "$GOAL_ID" --exit-on-block`（单目标遇 `needs_human`/`paused` 且无 `wake_at` 时立刻返回退出码 `3` 与结构化阻塞摘要，避免上层协调者空等超时）。仅试跑一次时使用 `--once`。外部进程中断后重新启动会从持久记录恢复。
 
 ## 4. 交接和停止条件
 
-`kapi goal digest --host "$HOST" --goal-id "$GOAL_ID" --format json` 提供可复查记录。回报当前提交、已验收版本、必验缺口、实付与预留、下次唤醒或待决事项。审批前先核对当前待批项，明确授权后才调用 `kapi goal approve`、`kapi goal pause`、`kapi goal resume` 或 `kapi goal set-worker` 对应操作。暂停、恢复或审批均附上 `--host "$HOST" --revision "$REVISION"`，审批还需同一待批项的 `--approval-id` 和明确决定。若版本变化，先重读。更换执行端先执行 `kapi goal set-worker --host "$HOST" --goal-id "$GOAL_ID" --revision "$REVISION" --worker "$WORKER" --preview`，核对上游和费用后将预览参数替换为 `--expect-digest "$DIGEST"`。已有权限不足时停止并说明。日限等待、正常复审补证和对账由 daemon 接续。ZCode 仅按显式交接处理。禁止将未运行的复审、模拟试验或人工交接标为自动完成。终验通过交回证据，不自动发布、合并或归档。
+`kapi goal digest --host "$HOST" --goal-id "$GOAL_ID" --format json` 提供可复查记录。回报当前提交、已验收版本（区分当前提交 `passed` 与阶段累计 `cumulative_passed`）、必验缺口、实付与预留、下次唤醒或待决事项。若单个任务因契约歧义或细节留白失败导致目标进入 `needs_human`/`paused`，无需重建整条 Goal——可直接用 `kapi goal amend-task --host "$HOST" --goal-id "$GOAL_ID" --task-id "$TASK_ID" --revision "$REVISION" --append-note "$NOTE" --retry` 补充任务说明并重置重试计数（不触碰契约、受保护路径、Oracle 命令、写范围或场景集），再用新版本恢复运行。审批前先核对当前待批项，明确授权后才调用 `kapi goal approve`、`kapi goal pause`、`kapi goal resume` 或 `kapi goal set-worker` 对应操作。暂停、恢复或审批均附上 `--host "$HOST" --revision "$REVISION"`，审批还需同一待批项的 `--approval-id` 和明确决定。若版本变化，先重读。更换执行端先执行 `kapi goal set-worker --host "$HOST" --goal-id "$GOAL_ID" --revision "$REVISION" --worker "$WORKER" --preview`，核对上游和费用后将预览参数替换为 `--expect-digest "$DIGEST"`。已有权限不足时停止并说明。日限等待、正常复审补证和对账由 daemon 接续。ZCode 仅按显式交接处理。禁止将未运行的复审、模拟试验或人工交接标为自动完成。终验通过交回证据，不自动发布、合并或归档。
