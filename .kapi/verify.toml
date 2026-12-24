@@ -1,0 +1,8 @@
+version = 1
+
+[[check]]
+name = "v130-regression-and-feature-suite"
+argv = ["uv", "run", "python", "scripts/verify_v130.py"]
+timeout_sec = 300
+required = true
+protect_paths = ["scripts/verify_v130.py"]
