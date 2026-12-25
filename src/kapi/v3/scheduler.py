@@ -1117,11 +1117,13 @@ def run_async_scheduler_loop(
                     "error": type(exc).__name__,
                 }
             if mkind == "prep":
-                pending_reconcile.discard(gid_m)
-                goal_cooldown_until.pop(gid_m, None)
                 if not res.get("ok", True):
                     _record_result(res)
+                    if gid_m:
+                        goal_cooldown_until[gid_m] = time.monotonic() + eff_poll_sec
                 else:
+                    pending_reconcile.discard(gid_m)
+                    goal_cooldown_until.pop(gid_m, None)
                     made_progress = True
                 continue
             _record_result(res)

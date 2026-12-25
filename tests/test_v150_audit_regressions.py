@@ -718,7 +718,9 @@ def test_p1_07_mcp_cli_commands_parse_against_real_cli_and_jsonrpc_envelope() ->
         assert resp is not None and resp["result"]["isError"] is False
         data = json.loads(resp["result"]["content"][0]["text"])
         instr = data["instructions"]
-        for cmd_str in [instr["cli_approve"], instr["cli_reject"], *instr["cli_commands"].values()]:
+        for cmd_str in [
+            c for c in [instr["cli_approve"], instr["cli_reject"], *instr["cli_commands"].values()] if c
+        ]:
             tokens = shlex.split(cmd_str)
             assert tokens[0] == "kapi"
             parsed = parser.parse_args(tokens[1:])
@@ -738,3 +740,157 @@ def test_p1_07_mcp_cli_commands_parse_against_real_cli_and_jsonrpc_envelope() ->
     # Valid notifications without "id" MUST suppress responses across all methods
     assert _mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "method": "ping"}) is None
     assert _mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "method": "tools/list"}) is None
+
+
+# ---------------------------------------------------------------------------
+# P1-R2-01: End-to-end remote Hub decision rewrites <node>: -> local: cleanly
+# ---------------------------------------------------------------------------
+
+
+def test_p1_r2_01_remote_hub_decision_roundtrip_and_node_mismatch(tmp_path: Path) -> None:
+    from kapi.v3 import remote_node as _remote_node
+
+    repo = _init_repo(tmp_path)
+    remote_db = tmp_path / "remote-node.db"
+    remote_store = KapiStore(remote_db)
+    g = remote_store.create_goal(
+        title="Remote Approval Goal",
+        objective="Test end-to-end remote item_id routing",
+        repo_root=repo,
+        oracle_cmd="python3 judge.py",
+        protected_paths=["judge.py"],
+        protected_hashes=_oracle.snapshot_protected_hashes(repo, ["judge.py"]),
+        total_budget_usd=10.0,
+        daily_budget_usd=10.0,
+    )
+    g_paused, apr = remote_store.pause_with_approval(
+        goal_id=g["goal_id"],
+        expected_revision=g["revision"],
+        phase="paused_budget",
+        blocked_code="budget_exceeded",
+        blocked_message="Need more budget",
+        approval_kind="budget_increase",
+        approval_title="Need budget",
+        details={"needed_usd": 4.0},
+    )
+
+    nodes_toml = tmp_path / "nodes.toml"
+    _remote_node.save_node(
+        _remote_node.NodeConfig(name="macmini", transport="ssh", ssh_target="ethan@100.64.0.2"),
+        path=nodes_toml,
+    )
+
+    class _InProcessRemoteTransport:
+        def list_decisions(self, *, include_delivered: bool = True, goal_id: str | None = None) -> dict[str, Any]:
+            return _hub.collect_inbox(
+                local_stores=[remote_db],
+                include_remote=False,
+                include_delivered=include_delivered,
+                goal_id=goal_id,
+            )
+
+        def decide_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
+            # Executes the REAL destination handler (`remote_node.remote_decide`), which runs with node_id="local"
+            return _remote_node.remote_decide(store=remote_store, payload=payload)
+
+    inbox = _hub.collect_inbox(
+        local_stores=[],
+        nodes_path=nodes_toml,
+        include_remote=True,
+        transport_factory=lambda _cfg: _InProcessRemoteTransport(),
+    )
+    assert len(inbox["items"]) == 1
+    rem_item = inbox["items"][0]
+    assert rem_item["node_id"] == "macmini"
+    assert rem_item["item_id"].startswith("macmini:")
+
+    # 1. Forged cross-node item_id MUST fail closed BEFORE transport dispatch
+    with pytest.raises(ConflictError, match="item_node_mismatch"):
+        _hub.execute_hub_decision(
+            item_id=rem_item["item_id"].replace("macmini:", "other-node:", 1),
+            node_id="macmini",
+            goal_id=rem_item["goal_id"],
+            decision_id=rem_item["decision_id"],
+            decision="approved",
+            expected_revision=rem_item["goal_revision"],
+            facts_digest=rem_item["facts_digest"],
+            idempotency_key="idem-rem-mismatch",
+            nodes_path=nodes_toml,
+            transport_factory=lambda _cfg: _InProcessRemoteTransport(),
+        )
+
+    # 2. Legitimate remote item_id MUST translate macmini: -> local: and succeed end-to-end!
+    res = _hub.execute_hub_decision(
+        item_id=rem_item["item_id"],
+        node_id="macmini",
+        goal_id=rem_item["goal_id"],
+        decision_id=rem_item["decision_id"],
+        decision="approved",
+        expected_revision=rem_item["goal_revision"],
+        facts_digest=rem_item["facts_digest"],
+        idempotency_key="idem-rem-ok-1",
+        add_total_budget_usd=6.0,
+        resume_goal=True,
+        nodes_path=nodes_toml,
+        transport_factory=lambda _cfg: _InProcessRemoteTransport(),
+    )
+    assert res["ok"] is True
+    assert res["node_id"] == "macmini"
+    assert KapiStore(remote_db).get_goal(g["goal_id"])["phase"] == "active"
+    assert KapiStore(remote_db).get_goal(g["goal_id"])["total_budget_usd"] == pytest.approx(16.0)
+
+
+# ---------------------------------------------------------------------------
+# P1-R2-02: Durable SQLite idempotency conflict is database-wide across Goals
+# ---------------------------------------------------------------------------
+
+
+def test_p1_r2_02_durable_idempotency_database_wide_cross_goal_conflict(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    db_path = tmp_path / "cross-goal-idem.db"
+    store = KapiStore(db_path)
+
+    g_a = store.create_goal(
+        title="Goal A",
+        objective="Pause A",
+        repo_root=repo,
+        oracle_cmd="python3 judge.py",
+        protected_paths=["judge.py"],
+        protected_hashes=_oracle.snapshot_protected_hashes(repo, ["judge.py"]),
+    )
+    g_b = store.create_goal(
+        title="Goal B",
+        objective="Pause B",
+        repo_root=repo,
+        oracle_cmd="python3 judge.py",
+        protected_paths=["judge.py"],
+        protected_hashes=_oracle.snapshot_protected_hashes(repo, ["judge.py"]),
+    )
+
+    first = _hub.execute_hub_decision(
+        node_id="local",
+        db_path=db_path,
+        goal_id=g_a["goal_id"],
+        decision="pause",
+        expected_revision=g_a["revision"],
+        idempotency_key="same-db-wide-key",
+    )
+    assert first["ok"] is True
+    assert store.get_goal(g_a["goal_id"])["phase"] == "paused"
+
+    # Delete JSON journal to simulate crash before journal write or >500 eviction!
+    _, journal_path = _hub._idempotency_paths(db_path)
+    if journal_path.exists():
+        journal_path.unlink()
+
+    # Reusing the SAME key on Goal B MUST fail closed with ConflictError, leaving Goal B active!
+    with pytest.raises(ConflictError, match="idempotency_command_conflict"):
+        _hub.execute_hub_decision(
+            node_id="local",
+            db_path=db_path,
+            goal_id=g_b["goal_id"],
+            decision="pause",
+            expected_revision=g_b["revision"],
+            idempotency_key="same-db-wide-key",
+        )
+    assert store.get_goal(g_b["goal_id"])["phase"] == "active"

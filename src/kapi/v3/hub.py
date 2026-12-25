@@ -1234,6 +1234,16 @@ def execute_hub_decision(
 
     # Remote routing: Fail-Closed with `remote_node_offline` when unreachable
     if clean_node_id != "local":
+        item_node, _item_sid = _parse_item_id(item_id)
+        if item_node is not None and item_node != clean_node_id:
+            raise ConflictError(
+                f"item_node_mismatch: item_id node {item_node!r} != {clean_node_id!r}"
+            )
+        forwarded_item_id = (
+            f"local:{item_id[len(clean_node_id) + 1:]}"
+            if isinstance(item_id, str) and item_id.startswith(f"{clean_node_id}:")
+            else item_id
+        )
         try:
             cfg = _remote_node.get_node(clean_node_id, path=nodes_path)
         except RemoteNodeError as exc:
@@ -1244,7 +1254,7 @@ def execute_hub_decision(
             ) from exc
 
         remote_payload = {
-            "item_id": item_id,
+            "item_id": forwarded_item_id,
             "goal_id": clean_goal_id,
             "decision_id": clean_decision_id,
             "decision": clean_decision,
@@ -1314,17 +1324,17 @@ def execute_hub_decision(
         ro_store = KapiStore(resolved_db)
         goal = ro_store.get_goal(clean_goal_id)
 
-        # Durable SQLite-transactional idempotency lookup (survives crash before journal write
-        # or journal eviction beyond 500 entries without changing DDL_31).
-        durable_ev = ro_store.find_decision_idempotency_event(
-            clean_goal_id,
-            clean_idem,
-            approval_id=clean_decision_id,
-        )
+        # Durable SQLite-transactional idempotency lookup (database-wide across goals & approvals;
+        # survives crash before journal write or journal eviction beyond 500 entries without DDL changes).
+        durable_ev = ro_store.find_decision_idempotency_event(clean_idem)
         if durable_ev is not None:
             ev_payload = durable_ev.get("payload") or {}
             stored_digest = str(ev_payload.get("command_digest") or "")
             if not stored_digest or not hmac.compare_digest(stored_digest, command_digest):
+                raise ConflictError("idempotency_command_conflict")
+            if str(durable_ev.get("goal_id") or "") != clean_goal_id:
+                raise ConflictError("idempotency_command_conflict")
+            if clean_decision_id is not None and ev_payload.get("approval_id") not in (None, clean_decision_id):
                 raise ConflictError("idempotency_command_conflict")
             replay_out: dict[str, Any] = {
                 "ok": True,

@@ -395,7 +395,7 @@ def _fallback_collect_inbox(
             items.append(
                 {
                     "item_id": f"blocker:{gid}",
-                    "decision_id": f"blocker:{gid}",
+                    "decision_id": None,
                     "node_id": "local",
                     "store_id": str(resolved),
                     "goal_id": gid,
@@ -626,26 +626,32 @@ def _tool_decision_inspect(
             parts.extend(["--add-total-budget-usd", str(suggested_add_usd)])
         return " ".join(shlex.quote(p) for p in parts)
 
+    is_delivered = str(item.get("category") or item.get("kind") or "").strip().lower() == "delivered"
+    dec_id_raw = item.get("decision_id") or item.get("approval_id")
+    has_approval_id = bool(dec_id_raw) and not is_delivered
+
     raw_actions = item.get("allowed_actions")
     norm_actions: list[str] = []
-    if isinstance(raw_actions, list):
+    if not is_delivered and isinstance(raw_actions, list):
         for act in raw_actions:
             a = str(act).strip().lower()
             if a == "approve":
                 a = "approved"
             elif a == "reject":
                 a = "rejected"
+            if a in ("approved", "rejected") and not has_approval_id:
+                continue
             if a in ("approved", "rejected", "resume", "retry_failed", "pause") and a not in norm_actions:
                 norm_actions.append(a)
-    if not norm_actions:
-        norm_actions = ["approved", "rejected"] if (item.get("decision_id") or item.get("approval_id")) else ["resume", "retry_failed"]
+    if not is_delivered and not norm_actions:
+        norm_actions = ["approved", "rejected"] if has_approval_id else ["resume", "retry_failed"]
 
     cli_commands = {
         act: _build_cli_cmd(act, include_budget=(act in ("approved", "resume", "retry_failed")))
         for act in norm_actions
     }
-    cli_approve = cli_commands.get("approved") or cli_commands.get("resume") or _build_cli_cmd("approved", include_budget=True)
-    cli_reject = cli_commands.get("rejected") or cli_commands.get("pause") or _build_cli_cmd("rejected")
+    cli_approve = cli_commands.get("approved") or cli_commands.get("resume")
+    cli_reject = cli_commands.get("rejected") or cli_commands.get("pause")
 
     result = {
         "ok": True,
@@ -662,7 +668,7 @@ def _tool_decision_inspect(
         "budget_shortfall": shortfall or None,
         "rounds_shortfall": item.get("rounds_shortfall"),
         "allowed_actions": norm_actions,
-        "human_action_required": True,
+        "human_action_required": not is_delivered,
         "mcp_approval_forbidden": True,
         "instructions": {
             "policy": HUMAN_APPROVAL_POLICY,
@@ -1012,15 +1018,15 @@ def _read_next_raw_message(stream: Any) -> tuple[str | None, str | None]:
         if raw_line == "" or raw_line == b"":
             return None, None
         is_bytes = isinstance(raw_line, (bytes, bytearray))
+        ends_nl = raw_line.endswith(b"\n") if is_bytes else raw_line.endswith("\n")
         raw_byte_len = len(raw_line) if is_bytes else len(raw_line.encode("utf-8"))
-        if raw_byte_len > MAX_FRAME_BYTES and not (
-            (raw_line.endswith(b"\n") if is_bytes else raw_line.endswith("\n"))
-        ):
-            # Drain remainder of oversized line so framing recovers cleanly.
-            while True:
-                extra = stream.readline(65536)
-                if not extra or (extra.endswith(b"\n") if is_bytes else extra.endswith("\n")):
-                    break
+        if raw_byte_len > MAX_FRAME_BYTES:
+            if not ends_nl:
+                # Drain remainder of oversized line so framing recovers cleanly.
+                while True:
+                    extra = stream.readline(65536)
+                    if not extra or (extra.endswith(b"\n") if is_bytes else extra.endswith("\n")):
+                        break
             return None, f"Message line exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
         line = raw_line.decode("utf-8", errors="replace") if is_bytes else raw_line
         stripped = line.strip()
@@ -1030,13 +1036,21 @@ def _read_next_raw_message(stream: Any) -> tuple[str | None, str | None]:
         if stripped.lower().startswith(("content-length:", "content-type:")):
             headers: dict[str, str] = {}
             cur_line = stripped
+            header_count = 0
             while True:
+                header_count += 1
+                if header_count > 64:
+                    return None, "Too many headers in Content-Length frame"
                 if ":" in cur_line:
                     k, v = cur_line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
-                hdr_line = stream.readline()
+                hdr_line = stream.readline(8192)
                 if hdr_line == "" or hdr_line == b"":
                     return None, "Unexpected EOF while reading Content-Length headers"
+                hdr_is_bytes = isinstance(hdr_line, (bytes, bytearray))
+                hdr_len = len(hdr_line) if hdr_is_bytes else len(hdr_line.encode("utf-8"))
+                if hdr_len > 8192 or (hdr_len == 8192 and not (hdr_line.endswith(b"\n") if hdr_is_bytes else hdr_line.endswith("\n"))):
+                    return None, "Content-Length header line exceeds 8192 bytes"
                 hdr_text = (
                     hdr_line.decode("utf-8", errors="replace")
                     if isinstance(hdr_line, (bytes, bytearray))

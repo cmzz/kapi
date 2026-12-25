@@ -4629,24 +4629,33 @@ class KapiStore:
 
     def find_decision_idempotency_event(
         self,
-        goal_id: str,
         idempotency_key: str,
         *,
+        goal_id: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Return durable SQLite event payload recorded for ``idempotency_key``, if any."""
+        """Return durable SQLite event recorded for ``idempotency_key`` across the store."""
         clean = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
         if not clean:
             return None
         with self._ro() as conn:
-            rows = conn.execute(
-                """
-                SELECT seq, kind, payload_json, created_at FROM events
-                WHERE goal_id = ? AND kind IN ('approval.decided', 'goal.phase_changed')
-                ORDER BY seq DESC
-                """,
-                (goal_id,),
-            ).fetchall()
+            if goal_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT seq, goal_id, kind, payload_json, created_at FROM events
+                    WHERE goal_id = ? AND kind IN ('approval.decided', 'goal.phase_changed')
+                    ORDER BY seq DESC
+                    """,
+                    (goal_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT seq, goal_id, kind, payload_json, created_at FROM events
+                    WHERE kind IN ('approval.decided', 'goal.phase_changed')
+                    ORDER BY seq DESC
+                    """
+                ).fetchall()
             for r in rows:
                 try:
                     payload = json.loads(r["payload_json"] or "{}")
@@ -4660,6 +4669,7 @@ class KapiStore:
                     continue
                 return {
                     "seq": int(r["seq"]),
+                    "goal_id": str(r["goal_id"]),
                     "kind": str(r["kind"]),
                     "payload": payload,
                     "created_at": float(r["created_at"] or 0.0),
