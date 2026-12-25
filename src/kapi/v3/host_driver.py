@@ -839,6 +839,10 @@ def abort_attempt(
         fresh_goal = store.get_goal(goal_id)
         fresh_task = store.get_task(fresh["task_id"])
         owned = store.dispatch_owned(attempt_id, lease_token)
+        task_owned = (
+            fresh_task["status"] == "in_progress"
+            and fresh_task.get("owner_attempt_id") == attempt_id
+        )
         expired_matching = (
             force_expired
             and fresh.get("external_kind") == "host_native"
@@ -848,11 +852,12 @@ def abort_attempt(
             and fresh_goal.get("wait_id") is None
             and int(fresh_goal["revision"]) == int(fresh["goal_revision"])
             and not store.list_approvals(goal_id, status="pending")
-            and fresh_task["status"] == "in_progress"
-            and fresh_task.get("owner_attempt_id") == attempt_id
+            and task_owned
         )
-        if not owned and not expired_matching:
+        if not (owned and task_owned) and not expired_matching:
             raise ConflictError(f"attempt lease expired or not owned for {attempt_id}")
+        if store.is_worktree_locked(attempt_id):
+            raise ConflictError(f"worktree is locked for {attempt_id}")
         wt_path = Path(fresh["worktree_path"]) if fresh.get("worktree_path") else None
         archived_patch = _archive_rejected_patch(
             store.db_path,
@@ -871,8 +876,7 @@ def abort_attempt(
             usage_source="reserved",
             consume_retry=False,
         )
-        if not store.is_worktree_locked(attempt_id):
-            _daemon._cleanup_worktree(repo_root, wt_path, fresh.get("attempt_branch"))
+        _daemon._cleanup_worktree(repo_root, wt_path, fresh.get("attempt_branch"))
     return {
         "ok": True,
         "goal_id": goal_id,

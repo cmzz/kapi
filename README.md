@@ -10,7 +10,7 @@ Kapi is an open-source harness for AI coding agents. It reviews the spec before 
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/version-1.5.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/version-1.5.1-2563eb" alt="Version"></a>
   <a href="#first-class-orca-support"><img src="https://img.shields.io/badge/Orca-full%20support-0ea5e9" alt="Orca Support"></a>
   <a href="#dual-mode-execution-host-native-subagents--24x7-always-on"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="Always-On 0 Deps"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -201,6 +201,7 @@ Leave overnight or multi-day goals running across your laptop, Orca, Antigravity
 - **Federated Human Decision Hub (`kapi hub` / `kapi inbox`)**: Aggregates all explicit local stores (`~/.kapi/hub.toml`, auto-filtering ephemeral `/tmp` / `pytest-` paths) plus remote nodes (`~/.kapi/nodes.toml`) into a single `NEEDS YOU` / `DELIVERED` / `RUNNING` view. Enforces **Federated Reads, Owner-Routed CAS Writes** (`expected_revision` + `facts_digest` + SQLite-transactional `command_digest` idempotency, Fail-Closed `remote_node_offline` with zero split-brain).
 - **True Local Async Parallelism & Hot-Path Speed (`v1.5.0`)**: `kapi daemon run` defaults to a bounded async `ThreadPoolExecutor` (`--max-goal-workers 4`, `--sync` fallback) with fair least-loaded cross-goal admission, `Condition` immediate completion wake-ups, async startup reconciliation, and an independent Outbox notification pump with selective interruption (`immediate` / `digest` / `silent`). `from-spec` defaults to `verifier_review="final"` (deterministic Oracle per task, single cross-vendor LLM review at final acceptance), worker prompts keep an immutable prefix-cache-first layout, and optional self-evolution hooks are off the hot path by default (`KAPI_ENABLE_SELF_EVOLUTION=1` to opt in).
 - **Ultra-Thin Stdio MCP Bridge (`kapi mcp`)**: Pure-stdlib JSON-RPC 2.0 MCP server exposing **exactly 5** low-tax read/propose tools (`kapi_inbox_list`, `kapi_decision_inspect`, `kapi_goal_status`, `kapi_task_next`, `kapi_task_submit`) with `<= 12k` char head+tail truncation and **zero** silent approval tools (approvals stay strictly human-executed in `kapi hub` or `kapi inbox decide`).
+- **Field Reliability & Diagnostics (`v1.5.1`)**: Structured cross-vendor review `blocking_findings` (`file:line` + `issue` + `fix`) surfaced across `kapi task submit`, `kapi goal show`, `kapi goal digest`, `kapi mcp`, and retry prompts; zero false `stagnation_limit` stops on multi-task `command_gate` goals; lossless `host_native` lease reclaim + WIP `.patch` archival on abort/expiry; `from-spec` preflight warnings for container/Oracle mismatches (`infra-oracle-gap`), plus `depends_on: none` and `--no-section-barriers` to unlock cross-section parallel waves.
 - **Authenticated Mobile Control Plane (`kapi serve`) & Always-On Service (`kapi service`)**: Zero-CDN mobile-first web UI + JSON API with constant-time Bearer auth, `X-Kapi-Action: 1` CSRF guard, strict loopback/RFC1918/Tailscale bind validation, transactional Outbox notifications (`ntfy` / Lark / generic HMAC webhook), `DaemonLock`, and secret-free macOS `launchd` / `systemd` deployment.
 
 ```bash
@@ -365,7 +366,7 @@ To test whether multi-agent discussion beats solo work without hand-waving, `kap
 | Self-evolution and controlled trials | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
 | Collaboration probes (`solo/relay/swarm`) | [docs/collaboration.md](docs/collaboration.md) |
 | Classic run workflow and CLI contract | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
-| Releases and roadmap | [GitHub Releases (v1.5.0)](https://github.com/cmzz/kapi/releases/tag/v1.5.0) · [docs/roadmap.md](docs/roadmap.md) |
+| Releases and roadmap | [GitHub Releases (v1.5.1)](https://github.com/cmzz/kapi/releases/tag/v1.5.1) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## Development
 

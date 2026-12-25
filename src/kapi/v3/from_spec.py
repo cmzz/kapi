@@ -256,6 +256,18 @@ def compute_parallel_waves(
     }
 
 
+def _kw_covered_by_oracle(kw: str, oracle_haystack: str) -> bool:
+    if kw in oracle_haystack:
+        return True
+    if kw == "postgresql" and "postgres" in oracle_haystack:
+        return True
+    if kw in ("container", "containers") and (
+        "docker" in oracle_haystack or "testcontainers" in oracle_haystack or "container" in oracle_haystack
+    ):
+        return True
+    return False
+
+
 def detect_from_spec_warnings(
     dag_tasks: list[dict[str, Any]],
     *,
@@ -274,7 +286,7 @@ def detect_from_spec_warnings(
     for t in dag_tasks:
         txt = f"{t.get('subject', '')}\n{t.get('description', '')}"
         kws = {m.group(1).lower() for m in _EXTERNAL_RUNTIME_KW_RE.finditer(txt)}
-        missing_in_oracle = {kw for kw in kws if kw not in oracle_haystack}
+        missing_in_oracle = {kw for kw in kws if not _kw_covered_by_oracle(kw, oracle_haystack)}
         if missing_in_oracle:
             flagged_tasks.append(str(t.get("task_key") or ""))
             matched_kws.update(missing_in_oracle)
@@ -677,11 +689,21 @@ def launch_from_spec(
     verify_cmd_list: list[str] = []
     if vplan.get("config") is not None:
         for chk in getattr(vplan["config"], "checks", None) or []:
-            c_cmd = getattr(chk, "command", None)
-            if isinstance(c_cmd, (list, tuple)):
-                verify_cmd_list.append(" ".join(str(x) for x in c_cmd))
-            elif isinstance(c_cmd, str):
-                verify_cmd_list.append(c_cmd)
+            parts: list[str] = []
+            c_argv = getattr(chk, "argv", None)
+            if isinstance(c_argv, (list, tuple)) and c_argv:
+                parts.append(" ".join(str(x) for x in c_argv))
+            c_shell = getattr(chk, "shell_cmd", None)
+            if isinstance(c_shell, str) and c_shell.strip():
+                parts.append(c_shell.strip())
+            c_pre = getattr(chk, "preflight_argv", None)
+            if isinstance(c_pre, (list, tuple)) and c_pre:
+                parts.append(" ".join(str(x) for x in c_pre))
+            c_bins = getattr(chk, "requires_bin", None)
+            if isinstance(c_bins, (list, tuple)) and c_bins:
+                parts.append(" ".join(str(x) for x in c_bins))
+            if parts:
+                verify_cmd_list.append(" ".join(parts))
     warnings = detect_from_spec_warnings(
         dag_tasks,
         oracle_cmd=vplan["oracle_cmd"],

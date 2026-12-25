@@ -10,7 +10,7 @@ Kapi 是面向 AI 编程 Agent 的开源控制面与执行底座：写代码前�
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/version-1.5.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/version-1.5.1-2563eb" alt="Version"></a>
   <a href="#完整原生支持-orca"><img src="https://img.shields.io/badge/Orca-完整支持-0ea5e9" alt="Orca Support"></a>
   <a href="#双模式执行宿主原生-subagent--247-常驻抗合盖"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="Always-On 0 依赖"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -201,6 +201,7 @@ kapi task submit --goal-id "$GOAL_ID" --attempt-id "$ATTEMPT_ID" --lease-token "
 - **联邦人工决策中心（`kapi hub` / `kapi inbox`）**：聚合显式注册的本地库（`~/.kapi/hub.toml`，自动过滤 `/tmp` 与 `pytest-` 临时库）及远端节点（`~/.kapi/nodes.toml`），统一呈现 `NEEDS YOU` / `DELIVERED` / `RUNNING`。坚持**联邦只读、写回真源（Owner-Routed CAS）**：强校验 `expected_revision`、`facts_digest` 与 SQLite 事务级持久化 `command_digest` 幂等键，远端离线一律 Fail-Closed（`remote_node_offline`），彻底杜绝脑裂。
 - **本地真异步并发与热路径提速（`v1.5.0`）**：`kapi daemon run` 默认启用有界异步线程池（`--max-goal-workers 4`，保留 `--sync` 回退），采用最小负载公平轮转、任务完成 `Condition` 毫秒级即时唤醒、启动 `reconcile` 异步准备，以及独立 Outbox 通知泵线程与选择性打扰策略（`immediate` / `digest` / `silent`）。`from-spec` 默认 `verifier_review="final"`（每步仅跑确定性 Oracle，最终终验跑一次跨厂商 LLM 复审）；Worker Prompt 固定不可变前缀以稳定 KV Prefix Cache；可选自进化钩子默认移出热路径（设置 `KAPI_ENABLE_SELF_EVOLUTION=1` 显式开启）。
 - **超薄零依赖 Stdio MCP（`kapi mcp`）**：纯 Python stdlib JSON-RPC 2.0 MCP 服务，严格仅暴露 **5 个** 低税只读/提议工具（`kapi_inbox_list`、`kapi_decision_inspect`、`kapi_goal_status`、`kapi_task_next`、`kapi_task_submit`），返回严格截断 `<= 12k` 字符，**绝不暴露任何静默审批工具**（审批必须由人类在 `kapi hub` 或 `kapi inbox decide` 确认）。
+- **实战稳定性与可诊断性修复（`v1.5.1`）**：彻底消除 `readonly_review_blocking_findings` 黑盒拒审，在 `kapi task submit`、`kapi goal show`、`kapi goal digest`、`kapi mcp` 与重试 Prompt 中完整透出 `file:line` + `issue` + `fix`；修复 `command_gate` 多任务每 8 轮必误报 `stagnation_limit`；支持本地 `host_native` 租约无损续租（`heartbeat`/`submit` 自动重申）与超时/中止自动归档 WIP `.patch` 且不扣重试额度；`from-spec` 新增外部容器/Oracle 失配预检（`infra-oracle-gap`）以及 `depends_on: none` / `--no-section-barriers` 解锁跨节并行波次。
 - **认证移动控制面（`kapi serve`）与常驻服务（`kapi service`）**：零 CDN 移动端 UI + JSON API，恒定时间 Bearer 鉴权、`X-Kapi-Action: 1` CSRF 防护、回环/RFC1918/Tailscale 绑定校验、事务 Outbox（`ntfy`/飞书/通用 HMAC）、`DaemonLock` 与无明文密钥 `launchd` / `systemd` 安装模板。
 
 ```bash
@@ -365,7 +366,7 @@ Kapi 提供**双轨自进化引擎**，分别解决「单项目确定性防线�
 | 自我进化与对照试验 | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
 | 经典运行流与 CLI 契约 | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
-| 发布说明与路线图 | [GitHub Releases (v1.5.0)](https://github.com/cmzz/kapi/releases/tag/v1.5.0) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v1.5.1)](https://github.com/cmzz/kapi/releases/tag/v1.5.1) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 

@@ -550,5 +550,90 @@ def test_p1_reconcile_does_not_clobber_reclaimed_host_native_attempt_and_soft_bu
     # Scratch & worktree MUST remain untouched while goal is paused!
     assert Path(co2["scratch_dir"]).is_dir()
     assert Path(co2["worktree_path"]).is_dir()
+
+    # Resume goal and verify Round-2 P1s: locked worktree & mismatched task owner fail closed BEFORE any destruction!
+    store.update_goal_phase(
+        gid,
+        expected_revision=store.get_goal(gid)["revision"],
+        phase="active",
+        blocked_code="",
+        blocked_message="",
+    )
+    with store._tx() as conn:
+        conn.execute(
+            "UPDATE attempts SET goal_revision = ? WHERE attempt_id = ?",
+            (store.get_goal(gid)["revision"], co2["attempt_id"]),
+        )
+    with store._tx() as conn:
+        store._ensure_orca_tables_in_conn(conn)
+        now_ts = time.time()
+        conn.execute(
+            """
+            INSERT INTO external_dispatches(
+                attempt_id, goal_id, backend, request_id, lifecycle_state, worktree_locked, created_at, updated_at
+            ) VALUES (?, ?, 'host_native', 'req-lock-1', 'fenced_unknown', 1, ?, ?)
+            """,
+            (co2["attempt_id"], gid, now_ts, now_ts),
+        )
+    assert store.is_worktree_locked(co2["attempt_id"]) is True
+    with pytest.raises(ConflictError, match="locked"):
+        _hd.abort_attempt(store, gid, co2["attempt_id"], co2["lease_token"], reason="should_not_destroy")
+    assert store.get_attempt(co2["attempt_id"])["status"] == "running"
+    assert Path(co2["scratch_dir"]).is_dir()
+    assert Path(co2["worktree_path"]).is_dir()
+    with store._tx() as conn:
+        conn.execute("UPDATE external_dispatches SET worktree_locked = 0 WHERE attempt_id = ?", (co2["attempt_id"],))
+
+    # Live lease with mismatched task owner MUST also fail closed BEFORE any destruction!
+    with store._tx() as conn:
+        conn.execute(
+            "UPDATE tasks SET owner_attempt_id = 'att-other' WHERE task_id = ?",
+            (t2["task_id"],),
+        )
+    with pytest.raises(ConflictError):
+        _hd.abort_attempt(store, gid, co2["attempt_id"], co2["lease_token"], reason="wrong_owner")
+    assert store.get_attempt(co2["attempt_id"])["status"] == "running"
+    assert Path(co2["scratch_dir"]).is_dir()
     # Cleanup scratch for tidy test teardown
     _hd._destroy_tracked_scratch(store.db_path, co2["attempt_id"], require_tracked=False)
+
+
+def test_p2_from_spec_verify_toml_docker_argv_suppresses_false_runtime_warning(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, name="verify-docker-repo")
+    change_dir = repo / "openspec" / "changes" / "docker-verified"
+    spec_dir = change_dir / "specs" / "db"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "spec.md").write_text(
+        "# DB\n\n## ADDED Requirements\n\n### Requirement: Container Test\n"
+        "The system SHALL pass container tests.\n\n"
+        "#### Scenario: Basic\n- WHEN run\n- THEN pass\n",
+        encoding="utf-8",
+    )
+    (change_dir / "tasks.md").write_text(
+        "# Tasks\n- [ ] 1.1 Verify against Docker PostgreSQL container\n",
+        encoding="utf-8",
+    )
+    kapi_dir = repo / ".kapi"
+    kapi_dir.mkdir(parents=True, exist_ok=True)
+    (kapi_dir / "verify.toml").write_text(
+        'version = 1\n\n'
+        '[[checks]]\n'
+        'name = "docker_pg"\n'
+        'argv = ["python3", "judge.py", "--docker", "postgres"]\n',
+        encoding="utf-8",
+    )
+    _git(["add", "openspec", ".kapi"], repo)
+    _git(["commit", "-m", "add openspec and verify.toml"], repo)
+
+    prev = _from_spec.launch_from_spec(
+        repo_root=repo,
+        change="docker-verified",
+        generator="claude",
+        verifier="codex",
+        execution_runtime="local",
+        yes=False,
+        skip_preflight=True,
+    )
+    assert prev["ok"] is True
+    warn_codes = {w["code"] for w in prev["warnings"]}
+    assert "oracle_external_runtime_mismatch" not in warn_codes
