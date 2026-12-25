@@ -10,7 +10,7 @@ Kapi 是面向 AI 编程 Agent 的开源控制面与执行底座：写代码前�
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/version-1.4.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/version-1.5.0-2563eb" alt="Version"></a>
   <a href="#完整原生支持-orca"><img src="https://img.shields.io/badge/Orca-完整支持-0ea5e9" alt="Orca Support"></a>
   <a href="#双模式执行宿主原生-subagent--247-常驻抗合盖"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="Always-On 0 依赖"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -195,14 +195,18 @@ kapi task submit --goal-id "$GOAL_ID" --attempt-id "$ATTEMPT_ID" --lease-token "
 # 长任务续租/中断：kapi task heartbeat ... / kapi task abort ...
 ```
 
-### 模式 2 · 零依赖 Mac Mini 常驻与认证手机控制面（过夜无人值守）
-将长程目标部署在 Mac Mini 或 VPS 上 24×7 运行，外出合盖后直接用手机经 Tailscale 查看进度与一键审批：
+### 模式 2 · 零依赖常驻、联邦决策中心与超薄 MCP（`v1.5.0`）
+在笔记本、Orca、Antigravity 与远端 Mac Mini / VPS 多机并行运行长程目标，在一个统一面板处理**全部**人工审批与交付，告别来回切窗口：
 
-- **认证移动控制面（`kapi serve`）**：零 CDN 移动端单页 UI + JSON API；恒定时间 Bearer 鉴权、`X-Kapi-Action: 1` CSRF 防护、Trusted/Untrusted 语境隔离、默认拒绝公网/`0.0.0.0`/`::` 仅放行回环与 RFC1918/Tailscale、支持 `expected_revision` + 幂等键防双扣。
-- **事务 Outbox 推送与失联告警（`kapi notify`）**：SQLite 触发器与业务状态在同一事务内原子写入 `approval.pending` / `goal.*` 事件，支持 `ntfy`、飞书 HMAC-SHA256 Webhook、通用 HMAC Webhook（合并降噪 + 指数退避）与死人开关 `HeartbeatMonitor`。
-- **单实例常驻服务（`kapi service`）**：`DaemonLock`（`fcntl.flock`）防重复 daemon 撞库；`kapi service render|install` 一键生成无明文密钥的 macOS `LaunchAgent`（另附 `systemd` 与 `docker-compose` 模板）；`kapi daemon run` 默认向 stderr 输出实时进度行，告别 `Empty log`。
+- **联邦人工决策中心（`kapi hub` / `kapi inbox`）**：聚合显式注册的本地库（`~/.kapi/hub.toml`，自动过滤 `/tmp` 与 `pytest-` 临时库）及远端节点（`~/.kapi/nodes.toml`），统一呈现 `NEEDS YOU` / `DELIVERED` / `RUNNING`。坚持**联邦只读、写回真源（Owner-Routed CAS）**：强校验 `expected_revision`、`facts_digest` 与 SQLite 事务级持久化 `command_digest` 幂等键，远端离线一律 Fail-Closed（`remote_node_offline`），彻底杜绝脑裂。
+- **本地真异步并发与热路径提速（`v1.5.0`）**：`kapi daemon run` 默认启用有界异步线程池（`--max-goal-workers 4`，保留 `--sync` 回退），采用最小负载公平轮转、任务完成 `Condition` 毫秒级即时唤醒、启动 `reconcile` 异步准备，以及独立 Outbox 通知泵线程与选择性打扰策略（`immediate` / `digest` / `silent`）。`from-spec` 默认 `verifier_review="final"`（每步仅跑确定性 Oracle，最终终验跑一次跨厂商 LLM 复审）；Worker Prompt 固定不可变前缀以稳定 KV Prefix Cache；可选自进化钩子默认移出热路径（设置 `KAPI_ENABLE_SELF_EVOLUTION=1` 显式开启）。
+- **超薄零依赖 Stdio MCP（`kapi mcp`）**：纯 Python stdlib JSON-RPC 2.0 MCP 服务，严格仅暴露 **5 个** 低税只读/提议工具（`kapi_inbox_list`、`kapi_decision_inspect`、`kapi_goal_status`、`kapi_task_next`、`kapi_task_submit`），返回严格截断 `<= 12k` 字符，**绝不暴露任何静默审批工具**（审批必须由人类在 `kapi hub` 或 `kapi inbox decide` 确认）。
+- **认证移动控制面（`kapi serve`）与常驻服务（`kapi service`）**：零 CDN 移动端 UI + JSON API，恒定时间 Bearer 鉴权、`X-Kapi-Action: 1` CSRF 防护、回环/RFC1918/Tailscale 绑定校验、事务 Outbox（`ntfy`/飞书/通用 HMAC）、`DaemonLock` 与无明文密钥 `launchd` / `systemd` 安装模板。
 
 ```bash
+kapi hub --bind 127.0.0.1 --port 8765 --init-token --all-nodes
+kapi inbox --all-nodes
+kapi mcp
 kapi serve --bind <Tailscale_IP> --port 8765 --init-token
 kapi notify test && kapi notify status
 kapi service install --label main --bind <Tailscale_IP> --port 8765
@@ -361,7 +365,7 @@ Kapi 提供**双轨自进化引擎**，分别解决「单项目确定性防线�
 | 自我进化与对照试验 | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
 | 经典运行流与 CLI 契约 | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
-| 发布说明与路线图 | [GitHub Releases (v1.4.0)](https://github.com/cmzz/kapi/releases/tag/v1.4.0) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v1.5.0)](https://github.com/cmzz/kapi/releases/tag/v1.5.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 

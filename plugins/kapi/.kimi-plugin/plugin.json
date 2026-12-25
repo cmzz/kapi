@@ -1,6 +1,6 @@
 {
   "name": "kapi",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Zero-trust agent harness for Kimi Code: dual-loop spec & code verification, 6-stage durable goals, Orca multi-harness parallelism, and evidence-gated self-evolution.",
   "author": {
     "name": "Kapi Contributors"
