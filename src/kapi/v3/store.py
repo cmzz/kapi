@@ -19,6 +19,7 @@ from . import policy
 from .. import _legacy
 
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -877,6 +878,8 @@ class KapiStore:
         add_total_budget_usd: float = 0.0,
         add_daily_budget_usd: float = 0.0,
         budget_policy: str | None = None,
+        idempotency_key: str | None = None,
+        command_digest: str | None = None,
     ) -> dict[str, Any]:
         if phase == "verified":
             raise ConflictError("completion requires independent verification")
@@ -1009,17 +1012,22 @@ class KapiStore:
                     """,
                     (now, goal_id),
                 )
+            phase_ev_payload: dict[str, Any] = {
+                "phase": phase,
+                "blocked_code": blocked_code,
+                "blocked_message": blocked_message,
+                "add_max_rounds": int(add_max_rounds),
+                "retry_failed_tasks": bool(retry_failed_tasks),
+            }
+            if isinstance(idempotency_key, str) and idempotency_key.strip():
+                phase_ev_payload["idempotency_key"] = idempotency_key.strip()
+            if isinstance(command_digest, str) and command_digest.strip():
+                phase_ev_payload["command_digest"] = command_digest.strip()
             self._append_event(
                 conn,
                 goal_id,
                 "goal.phase_changed",
-                {
-                    "phase": phase,
-                    "blocked_code": blocked_code,
-                    "blocked_message": blocked_message,
-                    "add_max_rounds": int(add_max_rounds),
-                    "retry_failed_tasks": bool(retry_failed_tasks),
-                },
+                phase_ev_payload,
             )
         return self.get_goal(goal_id)
 
@@ -2552,6 +2560,9 @@ class KapiStore:
                 # Transactional evidence-review guard: prevent Fault Point 3, direct committed finalization,
                 # or concurrent task finalizations from promoting unreviewed or receipt-mismatched candidates.
                 rev_mode = str(grow["verifier_review_mode"] or "off").strip().lower()
+                policy_rev_mode = str(
+                    ((contract or {}).get("policy") or {}).get("verifier_review") or ""
+                ).strip().lower()
                 cand_for_review = str(arow["candidate_commit"] or "")
                 er_obj_from_row = (
                     json.loads(arow["evidence_review_json"]) if arow["evidence_review_json"] is not None else None
@@ -2568,25 +2579,43 @@ class KapiStore:
                 if passed and rev_mode in ("always", "milestone") and not has_valid_review:
                     if rev_mode == "always":
                         raise ConflictError("milestone_evidence_review_required")
-                    hits_target = (
-                        target_metric is not None
-                        and metric_value is not None
-                        and (
-                            (metric_value >= float(target_metric))
-                            if direction == "higher"
-                            else (metric_value <= float(target_metric))
+                    if policy_rev_mode == "final":
+                        if contract:
+                            # Contract goals run a dedicated kind='final' task via policy.schedule_final;
+                            # require cross-vendor LLM evidence review strictly on that final acceptance task.
+                            if is_final:
+                                raise ConflictError("milestone_evidence_review_required")
+                        else:
+                            remaining_other = conn.execute(
+                                """
+                                SELECT COUNT(*) AS cnt FROM tasks
+                                WHERE goal_id = ? AND status NOT IN ('verified', 'obsolete') AND task_id != ?
+                                """,
+                                (goal_id, task_id),
+                            ).fetchone()
+                            is_last_task = remaining_other is not None and int(remaining_other["cnt"]) == 0
+                            if is_last_task or is_final:
+                                raise ConflictError("milestone_evidence_review_required")
+                    else:
+                        hits_target = (
+                            target_metric is not None
+                            and metric_value is not None
+                            and (
+                                (metric_value >= float(target_metric))
+                                if direction == "higher"
+                                else (metric_value <= float(target_metric))
+                            )
                         )
-                    )
-                    remaining_other = conn.execute(
-                        """
-                        SELECT COUNT(*) AS cnt FROM tasks
-                        WHERE goal_id = ? AND status NOT IN ('verified', 'obsolete') AND task_id != ?
-                        """,
-                        (goal_id, task_id),
-                    ).fetchone()
-                    is_last_task = remaining_other is not None and int(remaining_other["cnt"]) == 0
-                    if hits_target or is_last_task or is_final:
-                        raise ConflictError("milestone_evidence_review_required")
+                        remaining_other = conn.execute(
+                            """
+                            SELECT COUNT(*) AS cnt FROM tasks
+                            WHERE goal_id = ? AND status NOT IN ('verified', 'obsolete') AND task_id != ?
+                            """,
+                            (goal_id, task_id),
+                        ).fetchone()
+                        is_last_task = remaining_other is not None and int(remaining_other["cnt"]) == 0
+                        if hits_target or is_last_task or is_final:
+                            raise ConflictError("milestone_evidence_review_required")
 
                 if passed:
                     if metric_value is None:
@@ -4347,6 +4376,7 @@ class KapiStore:
         retry_failed_tasks: bool = False,
         expected_revision: int | None = None,
         idempotency_key: str | None = None,
+        command_digest: str | None = None,
     ) -> dict[str, Any]:
         if decision not in ("approved", "rejected"):
             raise ValueError("decision must be 'approved' or 'rejected'")
@@ -4359,6 +4389,11 @@ class KapiStore:
         clean_idem = (
             idempotency_key.strip()
             if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else None
+        )
+        clean_digest = (
+            command_digest.strip()
+            if isinstance(command_digest, str) and command_digest.strip()
             else None
         )
         now = _utc_now()
@@ -4374,6 +4409,15 @@ class KapiStore:
                     and row["decision_idempotency_key"] == clean_idem
                     and row["status"] == decision
                 ):
+                    if clean_digest is not None:
+                        recorded_digest = self._find_decision_digest_in_conn(
+                            conn,
+                            row["goal_id"],
+                            clean_idem,
+                            approval_id=approval_id,
+                        )
+                        if not recorded_digest or not hmac.compare_digest(recorded_digest, clean_digest):
+                            raise ConflictError("idempotency_command_conflict")
                     out = dict(row)
                     out["details"] = json.loads(out.pop("details_json"))
                     out["idempotent_replay"] = True
@@ -4530,21 +4574,97 @@ class KapiStore:
                     target_att_rev = int(new_rev_row["revision"]) if resume_goal else (int(new_rev_row["revision"]) - 1)
                     self._resume_candidates(conn, row["goal_id"], orig_rev_dec, target_att_rev,
                                             dec_reset_defer_er, now)
+            dec_ev_payload: dict[str, Any] = {
+                "approval_id": approval_id,
+                "decision": decision,
+                "note": note,
+                "add_total_budget_usd": add_total_budget_usd,
+                "add_daily_budget_usd": add_daily_budget_usd,
+                "add_max_rounds": int(add_max_rounds),
+                "retry_failed_tasks": bool(retry_failed_tasks),
+            }
+            if clean_idem is not None:
+                dec_ev_payload["idempotency_key"] = clean_idem
+            if clean_digest is not None:
+                dec_ev_payload["command_digest"] = clean_digest
             self._append_event(
                 conn,
                 row["goal_id"],
                 "approval.decided",
-                {
-                    "approval_id": approval_id,
-                    "decision": decision,
-                    "note": note,
-                    "add_total_budget_usd": add_total_budget_usd,
-                    "add_daily_budget_usd": add_daily_budget_usd,
-                    "add_max_rounds": int(add_max_rounds),
-                    "retry_failed_tasks": bool(retry_failed_tasks),
-                },
+                dec_ev_payload,
             )
         return self.get_approval(approval_id)
+
+    @staticmethod
+    def _find_decision_digest_in_conn(
+        conn: sqlite3.Connection,
+        goal_id: str,
+        idempotency_key: str,
+        *,
+        approval_id: str | None = None,
+    ) -> str | None:
+        rows = conn.execute(
+            """
+            SELECT kind, payload_json FROM events
+            WHERE goal_id = ? AND kind IN ('approval.decided', 'goal.phase_changed')
+            ORDER BY seq DESC
+            """,
+            (goal_id,),
+        ).fetchall()
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("idempotency_key") != idempotency_key:
+                continue
+            if approval_id is not None and payload.get("approval_id") not in (None, approval_id):
+                continue
+            dig = payload.get("command_digest")
+            if isinstance(dig, str) and dig.strip():
+                return dig.strip()
+        return None
+
+    def find_decision_idempotency_event(
+        self,
+        goal_id: str,
+        idempotency_key: str,
+        *,
+        approval_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return durable SQLite event payload recorded for ``idempotency_key``, if any."""
+        clean = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
+        if not clean:
+            return None
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq, kind, payload_json, created_at FROM events
+                WHERE goal_id = ? AND kind IN ('approval.decided', 'goal.phase_changed')
+                ORDER BY seq DESC
+                """,
+                (goal_id,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    payload = json.loads(r["payload_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("idempotency_key") != clean:
+                    continue
+                if approval_id is not None and payload.get("approval_id") not in (None, approval_id):
+                    continue
+                return {
+                    "seq": int(r["seq"]),
+                    "kind": str(r["kind"]),
+                    "payload": payload,
+                    "created_at": float(r["created_at"] or 0.0),
+                }
+        return None
 
     def count_events(self, goal_id: str, kind: str) -> int:
         with self._ro() as conn:

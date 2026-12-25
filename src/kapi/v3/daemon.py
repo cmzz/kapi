@@ -2744,7 +2744,11 @@ def _try_autonomous_replan(
         return None
     if is_builtin_replan:
         plan_input = learning.planner_task_for_goal(goal)
-        frozen = learning.optional(learning.selection,store,goal,plan_input,profile,"planner")
+        frozen = (
+            learning.optional(learning.selection, store, goal, plan_input, profile, "planner")
+            if self_evolution_hot_path_enabled()
+            else None
+        )
         est = _router.estimate_max_reservation_usd(profile)
         try:
             reservation = store.reserve_auxiliary_budget(
@@ -2912,13 +2916,19 @@ def _should_run_evidence_review(
         return True
     if mode not in ("milestone", "final"):
         return False
-    # Milestone trigger 1: candidate meets or beats target_metric (skipped when final-only mode)
-    if mode != "final" and policy_mode != "final":
-        target = goal.get("target_metric")
-        if target is not None and receipt.metric_value is not None and math.isfinite(receipt.metric_value):
-            direction = goal.get("metric_direction", "higher")
-            if (receipt.metric_value >= float(target)) if direction == "higher" else (receipt.metric_value <= float(target)):
-                return True
+    if mode == "final" or policy_mode == "final":
+        # Contract goals schedule a dedicated kind='final' task (policy.schedule_final), so skip
+        # intermediate/last code-task reviews to guarantee exactly one cross-vendor LLM review.
+        if goal.get("contract"):
+            return False
+        tasks = [t for t in store.list_tasks(goal["goal_id"]) if t["status"] != "obsolete"]
+        return bool(tasks and all(t["status"] == "verified" or t["task_id"] == task_id for t in tasks))
+    # Milestone trigger 1: candidate meets or beats target_metric
+    target = goal.get("target_metric")
+    if target is not None and receipt.metric_value is not None and math.isfinite(receipt.metric_value):
+        direction = goal.get("metric_direction", "higher")
+        if (receipt.metric_value >= float(target)) if direction == "higher" else (receipt.metric_value <= float(target)):
+            return True
     # Milestone trigger 2: this is the final unverified non-obsolete task
     tasks = [t for t in store.list_tasks(goal["goal_id"]) if t["status"] != "obsolete"]
     if tasks and all(t["status"] == "verified" or t["task_id"] == task_id for t in tasks):
@@ -4085,7 +4095,11 @@ def run_tick(
         and _dispatch_accepts_kw(dispatch_fn, "progress_callback")
         and lease_ttl_sec >= 30
     )
-    frozen_skill = learning.optional(learning.selection, store, goal, task, gen_profile, "worker")
+    frozen_skill = (
+        learning.optional(learning.selection, store, goal, task, gen_profile, "worker")
+        if self_evolution_hot_path_enabled()
+        else None
+    )
     window = lease_ttl_sec * 2 / 3 if can_observe else lease_ttl_sec
     try:
         attempt = store.reserve_attempt(
@@ -5216,7 +5230,11 @@ def run_daemon(
             from . import notifications as _notifications
 
             if notify_config.has_channels():
-                _notifications.drain_outbox(store, notify_config)
+                _notifications.drain_outbox(
+                    store,
+                    notify_config,
+                    selective=bool(getattr(notify_config, "selective_interruption", True)),
+                )
             if hb_monitor is not None:
                 hb_monitor.maybe_ping()
         except Exception:

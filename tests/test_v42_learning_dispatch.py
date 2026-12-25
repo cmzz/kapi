@@ -22,6 +22,7 @@ def isolated_home(fake_home, monkeypatch):
     # run_daemon creates its worktrees relative to HOME.
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("KAPI_ENABLE_SELF_EVOLUTION", "1")
 
 
 @pytest.fixture

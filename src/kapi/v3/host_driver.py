@@ -735,7 +735,11 @@ def submit_attempt(
             from . import notifications as _notifications
 
             if notify_config.has_channels():
-                _notifications.drain_outbox(store, notify_config)
+                _notifications.drain_outbox(
+                    store,
+                    notify_config,
+                    selective=bool(getattr(notify_config, "selective_interruption", True)),
+                )
         except Exception:
             pass
 

@@ -1659,7 +1659,12 @@ def cmd_notify_drain(args: argparse.Namespace) -> None:
     try:
         store = _store_from_args(args)
         cfg = _load_notify_cfg_from_args(args)
-        res = _notifications.drain_outbox(store, cfg, limit=int(args.limit))
+        res = _notifications.drain_outbox(
+            store,
+            cfg,
+            limit=int(args.limit),
+            selective=bool(getattr(cfg, "selective_interruption", True)),
+        )
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("notify_drain_failed", str(exc), exit_code=1)

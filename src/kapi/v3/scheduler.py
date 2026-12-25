@@ -16,7 +16,7 @@ import hashlib
 import tempfile
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable
 
@@ -675,6 +675,8 @@ def dispatch_local_parallel_batch(
     worktree_base: Path | None = None,
     on_complete: Callable[[dict[str, Any]], None] | None = None,
     lease_ttl_sec: float = 900.0,
+    max_dispatch: int | None = None,
+    allow_inline_baseline: bool = True,
 ) -> list[dict[str, Any]]:
     """Select and concurrently dispatch eligible local code tasks up to `goal.max_concurrency`.
 
@@ -739,11 +741,18 @@ def dispatch_local_parallel_batch(
     max_conc = max(1, int(goal.get("max_concurrency") or 1))
     selected = _mq.select_parallel_ready_tasks(ready, inflight_code, max_concurrency=max_conc)
     code_selected = [t for t in selected if t.get("kind", "code") == "code"]
+    if max_dispatch is not None:
+        slot_cap = int(max_dispatch)
+        if slot_cap <= 0:
+            return []
+        code_selected = code_selected[:slot_cap]
     if not code_selected:
         return []
 
     # Measure baseline once (if configured) before fanning out workers.
     if not goal.get("baseline") and goal.get("target_metric") is not None and goal.get("base_sha"):
+        if not allow_inline_baseline:
+            return []
         bl = _daemon._measure_baseline(store, goal, eff_oracle_fn)
         if bl is not None:
             return []
@@ -761,6 +770,17 @@ def dispatch_local_parallel_batch(
         task_gen = _resolve_task_generator_profile(goal, task, gen_profile, eff_profiles)
         if task_gen.adapter == "handoff":
             continue
+        if task_gen.name != gen_profile.name:
+            try:
+                _router.assert_cross_vendor(task_gen.name, goal["verifier_profile"], profiles=eff_profiles)
+            except _router.RouterError:
+                continue
+            if not _router.profile_allowed_for_budget_policy(task_gen, goal.get("budget_policy", "hard")):
+                continue
+            if _router.profile_is_paid(task_gen) and not _daemon._dispatch_accepts_kw(
+                eff_dispatch_fn, "max_budget_usd"
+            ):
+                continue
         est_usd = _router.estimate_max_reservation_usd(task_gen)
         exp_hash = (
             _router.profile_fingerprint(task_gen)
@@ -882,6 +902,8 @@ def _goal_eligible_for_local_parallel(store: KapiStore, goal: dict[str, Any]) ->
         return False
     if goal.get("contract") and not goal.get("start_key"):
         return False
+    if not goal.get("baseline") and goal.get("target_metric") is not None and goal.get("base_sha"):
+        return False
     if store.list_approvals(goal["goal_id"], status="pending"):
         return False
     ready = store.list_ready_tasks(goal["goal_id"])
@@ -999,33 +1021,22 @@ def run_async_scheduler_loop(
         )
         outbox_thread.start()
 
-    # On startup, heal any crash state across goals (skip when custom tick_fn overrides execution).
+    # Schedule crash-state reconciliation per-goal asynchronously on worker threads
+    # (never block the orchestration thread or sibling goals with slow reconciliation/baseline).
+    pending_reconcile: set[str] = set()
     if tick_fn is None:
-        startup_ids = [goal_id] if goal_id else [g["goal_id"] for g in store.list_goals()]
-        for gid in startup_ids:
-            try:
-                _daemon.reconcile_goal(
-                    store,
-                    gid,
-                    oracle_runner=eff_oracle_fn,
-                    profiles=profiles,
-                    dispatch_fn=eff_dispatch_fn,
-                )
-            except Exception as exc:
-                _record_result(
-                    {
-                        "ok": False,
-                        "goal_id": gid,
-                        "action": "reconcile_exception",
-                        "error": type(exc).__name__,
-                    }
-                )
-        _signal_outbox()
+        if goal_id is not None:
+            pending_reconcile.add(goal_id)
+        else:
+            for g in store.list_goals():
+                if g.get("phase") not in ("verified", "aborted"):
+                    pending_reconcile.add(str(g["goal_id"]))
 
     inflight_futures: dict[str, Future] = {}
     future_meta: dict[str, dict[str, Any]] = {}
     goal_cooldown_until: dict[str, float] = {}
     ticks = 0
+    rr_cursor = 0
 
     def _attach_wake(fut: Future) -> None:
         def _on_done(_f: Future) -> None:
@@ -1034,7 +1045,8 @@ def run_async_scheduler_loop(
 
         fut.add_done_callback(_on_done)
 
-    def _inflight_goals_by_kind() -> tuple[set[str], dict[str, int]]:
+    def _inflight_goals_by_kind() -> tuple[set[str], set[str], dict[str, int]]:
+        prep_goals: set[str] = set()
         tick_goals: set[str] = set()
         task_counts: dict[str, int] = {}
         for fkey in list(inflight_futures.keys()):
@@ -1042,11 +1054,38 @@ def run_async_scheduler_loop(
             if not meta:
                 continue
             gid_m = str(meta["goal_id"])
-            if meta["kind"] == "tick":
+            mkind = meta["kind"]
+            if mkind == "prep":
+                prep_goals.add(gid_m)
+            elif mkind == "tick":
                 tick_goals.add(gid_m)
             else:
                 task_counts[gid_m] = task_counts.get(gid_m, 0) + 1
-        return tick_goals, task_counts
+        return prep_goals, tick_goals, task_counts
+
+    def _run_goal_prep(gid: str) -> dict[str, Any]:
+        try:
+            rec = _daemon.reconcile_goal(
+                store,
+                gid,
+                oracle_runner=eff_oracle_fn,
+                profiles=profiles,
+                dispatch_fn=eff_dispatch_fn,
+            )
+            return {
+                "ok": True,
+                "goal_id": gid,
+                "action": "reconciled",
+                "reconciled": rec.get("actions", []),
+                "branch_clean": rec.get("branch_clean", True),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "goal_id": gid,
+                "action": "reconcile_exception",
+                "error": type(exc).__name__,
+            }
 
     def _reap_completed() -> tuple[int, bool, bool]:
         """Collect all finished futures. Returns (reaped_count, made_progress, has_retry)."""
@@ -1060,6 +1099,7 @@ def run_async_scheduler_loop(
             inflight_futures.pop(fkey, None)
             meta = future_meta.pop(fkey, {"kind": "task", "goal_id": ""})
             gid_m = str(meta.get("goal_id") or "")
+            mkind = str(meta.get("kind") or "task")
             reaped += 1
             try:
                 res = fut.result()
@@ -1069,9 +1109,21 @@ def run_async_scheduler_loop(
                 res = {
                     "ok": False,
                     "goal_id": gid_m,
-                    "action": "tick_exception" if meta.get("kind") == "tick" else "worker_exception",
+                    "action": (
+                        "reconcile_exception"
+                        if mkind == "prep"
+                        else ("tick_exception" if mkind == "tick" else "worker_exception")
+                    ),
                     "error": type(exc).__name__,
                 }
+            if mkind == "prep":
+                pending_reconcile.discard(gid_m)
+                goal_cooldown_until.pop(gid_m, None)
+                if not res.get("ok", True):
+                    _record_result(res)
+                else:
+                    made_progress = True
+                continue
             _record_result(res)
             act = str(res.get("action") or "")
             if act in _PROGRESS_ACTIONS:
@@ -1123,8 +1175,8 @@ def run_async_scheduler_loop(
                 reaped, made_progress, has_retry = _reap_completed()
                 stopping = stop_event is not None and stop_event.is_set()
 
-                # Check single-goal terminal / exit_on_block conditions once inflight futures drain.
-                if goal_id is not None and not inflight_futures:
+                # Check single-goal terminal / exit_on_block conditions once inflight futures & prep drain.
+                if goal_id is not None and not inflight_futures and goal_id not in pending_reconcile:
                     try:
                         cur_goal = store.get_goal(goal_id)
                     except NotFoundError:
@@ -1180,21 +1232,13 @@ def run_async_scheduler_loop(
                 if stopping:
                     if not inflight_futures:
                         break
-                    with wake_cond:
-                        snap_seq = wake_seq
-                    if any(f.done() for f in inflight_futures.values()):
-                        continue
-                    _wait_for_wake(0.1, snap_seq)
+                    wait(list(inflight_futures.values()), timeout=0.25, return_when=FIRST_COMPLETED)
                     continue
 
                 if max_ticks is not None and ticks >= max_ticks:
                     if not inflight_futures:
                         break
-                    with wake_cond:
-                        snap_seq = wake_seq
-                    if any(f.done() for f in inflight_futures.values()):
-                        continue
-                    _wait_for_wake(eff_poll_sec, snap_seq)
+                    wait(list(inflight_futures.values()), timeout=eff_poll_sec, return_when=FIRST_COMPLETED)
                     continue
 
                 # Determine candidate active goals.
@@ -1208,7 +1252,7 @@ def run_async_scheduler_loop(
                         if g.get("wait_kind") != "daily" or float(g.get("wake_at") or 0.0) <= now_wall
                     ]
 
-                if not target_ids and not inflight_futures:
+                if not target_ids and not inflight_futures and not pending_reconcile:
                     if max_ticks is not None:
                         break
                     with wake_cond:
@@ -1216,72 +1260,158 @@ def run_async_scheduler_loop(
                     _wait_for_wake(eff_poll_sec, snap_seq)
                     continue
 
-                tick_goals, task_counts = _inflight_goals_by_kind()
+                prep_goals, tick_goals, task_counts = _inflight_goals_by_kind()
+                free_slots = max(0, pool_size - len(inflight_futures))
                 now_mono = time.monotonic()
                 admitted_any = False
+                admitted_prep = False
 
-                for gid in target_ids:
-                    if gid in tick_goals:
-                        continue
-                    cd_until = goal_cooldown_until.get(gid, 0.0)
-                    if cd_until > now_mono and task_counts.get(gid, 0) == 0:
-                        continue
+                # 1. Submit per-goal async startup reconciliation futures bounded by free_slots.
+                if pending_reconcile and free_slots > 0:
+                    prep_order = [g for g in target_ids if g in pending_reconcile] + [
+                        g for g in sorted(pending_reconcile) if g not in target_ids
+                    ]
+                    for gid in prep_order:
+                        if free_slots <= 0:
+                            break
+                        if gid in prep_goals or gid in tick_goals or task_counts.get(gid, 0) > 0:
+                            continue
+                        fkey = f"prep:{gid}"
+                        fut = executor.submit(_run_goal_prep, gid)
+                        inflight_futures[fkey] = fut
+                        future_meta[fkey] = {"kind": "prep", "goal_id": gid}
+                        prep_goals.add(gid)
+                        _attach_wake(fut)
+                        free_slots -= 1
+                        admitted_prep = True
 
-                    if tick_fn is not None:
+                # 2. Fair least-loaded + round-robin admission bounded strictly by remaining executor capacity (`free_slots`).
+                if target_ids and free_slots > 0:
+                    rot = rr_cursor % len(target_ids)
+                    rotated_targets = target_ids[rot:] + target_ids[:rot]
+                    rr_cursor = (rot + 1) % len(target_ids)
+                    # Least-loaded goals (0 inflight tasks) always admit before busier siblings.
+                    ordered_targets = sorted(
+                        rotated_targets,
+                        key=lambda g: task_counts.get(g, 0),
+                    )
+                    parallel_candidates: list[str] = []
+
+                    # Pass 1: grant at most 1 slot per eligible goal so no sibling goal starves.
+                    for gid in ordered_targets:
+                        if free_slots <= 0:
+                            break
+                        if gid in pending_reconcile or gid in prep_goals or gid in tick_goals:
+                            continue
+                        cd_until = goal_cooldown_until.get(gid, 0.0)
+                        if cd_until > now_mono and task_counts.get(gid, 0) == 0:
+                            continue
+
+                        if tick_fn is not None:
+                            fkey = f"tick:{gid}"
+                            fut = executor.submit(_run_goal_tick, gid)
+                            inflight_futures[fkey] = fut
+                            future_meta[fkey] = {"kind": "tick", "goal_id": gid}
+                            tick_goals.add(gid)
+                            _attach_wake(fut)
+                            free_slots -= 1
+                            admitted_any = True
+                            continue
+
+                        try:
+                            g_obj = store.get_goal(gid)
+                        except NotFoundError:
+                            continue
+
+                        if _goal_eligible_for_local_parallel(store, g_obj):
+                            before_keys = set(inflight_futures.keys())
+                            dispatched = dispatch_local_parallel_batch(
+                                store,
+                                gid,
+                                executor=executor,
+                                inflight_futures=inflight_futures,
+                                dispatch_fn=eff_dispatch_fn,
+                                oracle_fn=eff_oracle_fn,
+                                profiles=profiles,
+                                worktree_base=worktree_base,
+                                max_dispatch=1,
+                                allow_inline_baseline=False,
+                            )
+                            if dispatched:
+                                for d_item in dispatched:
+                                    fkey = str(d_item["future_key"])
+                                    if fkey not in before_keys and fkey in inflight_futures:
+                                        future_meta[fkey] = {"kind": "task", "goal_id": gid}
+                                        _attach_wake(inflight_futures[fkey])
+                                task_counts[gid] = task_counts.get(gid, 0) + len(dispatched)
+                                free_slots -= len(dispatched)
+                                goal_cooldown_until.pop(gid, None)
+                                parallel_candidates.append(gid)
+                                admitted_any = True
+                                continue
+                            if task_counts.get(gid, 0) > 0:
+                                continue
+
+                        # Non-parallel / baseline / final / verify / orca / escalation path:
+                        # at most 1 tick per goal, only when no parallel code tasks are inflight.
+                        if task_counts.get(gid, 0) > 0:
+                            continue
                         fkey = f"tick:{gid}"
                         fut = executor.submit(_run_goal_tick, gid)
                         inflight_futures[fkey] = fut
                         future_meta[fkey] = {"kind": "tick", "goal_id": gid}
                         tick_goals.add(gid)
                         _attach_wake(fut)
+                        free_slots -= 1
                         admitted_any = True
-                        continue
 
-                    try:
-                        g_obj = store.get_goal(gid)
-                    except NotFoundError:
-                        continue
-
-                    if _goal_eligible_for_local_parallel(store, g_obj):
-                        before_keys = set(inflight_futures.keys())
-                        dispatched = dispatch_local_parallel_batch(
-                            store,
-                            gid,
-                            executor=executor,
-                            inflight_futures=inflight_futures,
-                            dispatch_fn=eff_dispatch_fn,
-                            oracle_fn=eff_oracle_fn,
-                            profiles=profiles,
-                            worktree_base=worktree_base,
-                        )
-                        if dispatched:
-                            for d_item in dispatched:
-                                fkey = str(d_item["future_key"])
-                                if fkey not in before_keys and fkey in inflight_futures:
-                                    future_meta[fkey] = {"kind": "task", "goal_id": gid}
-                                    _attach_wake(inflight_futures[fkey])
-                            task_counts[gid] = task_counts.get(gid, 0) + len(dispatched)
-                            goal_cooldown_until.pop(gid, None)
-                            admitted_any = True
-                            continue
-                        # If parallel tasks are already running for this goal, wait for them instead of running tick.
-                        if task_counts.get(gid, 0) > 0:
-                            continue
-
-                    # Non-parallel / final / verify / orca / escalation path: at most 1 tick per goal,
-                    # only when no parallel code tasks for this goal are currently inflight.
-                    if task_counts.get(gid, 0) > 0:
-                        continue
-                    fkey = f"tick:{gid}"
-                    fut = executor.submit(_run_goal_tick, gid)
-                    inflight_futures[fkey] = fut
-                    future_meta[fkey] = {"kind": "tick", "goal_id": gid}
-                    tick_goals.add(gid)
-                    _attach_wake(fut)
-                    admitted_any = True
+                    # Pass 2: fill any remaining executor capacity with intra-goal parallel code tasks.
+                    if free_slots > 0 and tick_fn is None:
+                        fill_order = parallel_candidates + [
+                            gid for gid in ordered_targets if gid not in parallel_candidates
+                        ]
+                        for gid in fill_order:
+                            if free_slots <= 0:
+                                break
+                            if gid in pending_reconcile or gid in prep_goals or gid in tick_goals:
+                                continue
+                            cd_until = goal_cooldown_until.get(gid, 0.0)
+                            if cd_until > now_mono and task_counts.get(gid, 0) == 0:
+                                continue
+                            try:
+                                g_obj = store.get_goal(gid)
+                            except NotFoundError:
+                                continue
+                            if not _goal_eligible_for_local_parallel(store, g_obj):
+                                continue
+                            before_keys = set(inflight_futures.keys())
+                            dispatched = dispatch_local_parallel_batch(
+                                store,
+                                gid,
+                                executor=executor,
+                                inflight_futures=inflight_futures,
+                                dispatch_fn=eff_dispatch_fn,
+                                oracle_fn=eff_oracle_fn,
+                                profiles=profiles,
+                                worktree_base=worktree_base,
+                                max_dispatch=free_slots,
+                                allow_inline_baseline=False,
+                            )
+                            if dispatched:
+                                for d_item in dispatched:
+                                    fkey = str(d_item["future_key"])
+                                    if fkey not in before_keys and fkey in inflight_futures:
+                                        future_meta[fkey] = {"kind": "task", "goal_id": gid}
+                                        _attach_wake(inflight_futures[fkey])
+                                task_counts[gid] = task_counts.get(gid, 0) + len(dispatched)
+                                free_slots -= len(dispatched)
+                                goal_cooldown_until.pop(gid, None)
+                                admitted_any = True
 
                 if admitted_any:
                     ticks += 1
+                    _signal_outbox()
+                elif admitted_prep:
                     _signal_outbox()
 
                 # If nothing was admitted and nothing is inflight:
@@ -1316,9 +1446,11 @@ def run_async_scheduler_loop(
         outbox_stop.set()
         _signal_outbox()
         if outbox_thread is not None and outbox_thread.is_alive():
-            outbox_thread.join(timeout=2.0)
+            outbox_thread.join(timeout=5.0)
+        outbox_stopped = outbox_thread is None or not outbox_thread.is_alive()
 
     if blocked_result is not None:
+        blocked_result["outbox_stopped"] = outbox_stopped
         return blocked_result
 
     final_phase = None
@@ -1336,4 +1468,5 @@ def run_async_scheduler_loop(
         "exit_code": 0,
         "ticks": ticks,
         "results": list(results),
+        "outbox_stopped": outbox_stopped,
     }

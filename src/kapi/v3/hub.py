@@ -1057,30 +1057,82 @@ def _save_idempotency_journal(journal_path: Path, entries: dict[str, dict[str, A
     _atomic_write_text(journal_path, payload, mode=0o600)
 
 
+def _parse_item_id(item_id: str | None) -> tuple[str | None, str | None]:
+    """Extract ``(node_id, store_id)`` from canonical item_id ``<node>:<store>:<cat>:<id>``."""
+    if not isinstance(item_id, str) or not item_id.strip():
+        return None, None
+    parts = item_id.strip().split(":")
+    if len(parts) < 4:
+        return None, None
+    node_part = parts[0].strip() or None
+    store_part = parts[1].strip() or None
+    return node_part, store_part
+
+
 def _resolve_local_db_for_goal(
     goal_id: str,
     *,
     db_path: str | Path | None = None,
     item_id: str | None = None,
+    node_id: str = "local",
     registry_path: Path | None = None,
+    allowed_dbs: set[Path] | None = None,
 ) -> Path:
+    item_node, item_store_id = _parse_item_id(item_id)
+    if item_node is not None and item_node != node_id:
+        raise ConflictError(f"item_node_mismatch: item_id node {item_node!r} != {node_id!r}")
+
     if db_path is not None and str(db_path).strip():
         resolved = Path(db_path).expanduser().resolve()
+        if allowed_dbs is not None and resolved not in allowed_dbs:
+            raise ValueError("invalid_store_path: db_path is not an authorized Hub local store")
         if not resolved.is_file():
             raise NotFoundError(f"local store not found: {resolved}")
+        if item_store_id is not None and _store_id_for_path(resolved) != item_store_id:
+            raise ConflictError(
+                f"item_store_mismatch: db_path store {_store_id_for_path(resolved)!r} != {item_store_id!r}"
+            )
         return resolved
 
-    for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True):
-        if not entry.get("exists"):
-            continue
-        cand = Path(entry["db_path"]).expanduser().resolve()
+    if allowed_dbs is not None:
+        candidates = sorted(allowed_dbs)
+    else:
+        candidates = [
+            Path(entry["db_path"]).expanduser().resolve()
+            for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True)
+            if entry.get("exists")
+        ]
+
+    if item_store_id is not None:
+        store_matches = [c for c in candidates if _store_id_for_path(c) == item_store_id]
+        owning: list[Path] = []
+        for cand in store_matches:
+            try:
+                KapiStore(cand).get_goal(goal_id)
+                owning.append(cand)
+            except Exception:
+                continue
+        if len(owning) == 1:
+            return owning[0]
+        if len(owning) > 1:
+            raise ConflictError(f"ambiguous_local_goal_owner:{goal_id}")
+        raise NotFoundError(f"local store {item_store_id!r} owning goal {goal_id!r} not found")
+
+    owning_all: list[Path] = []
+    for cand in candidates:
         try:
             KapiStore(cand).get_goal(goal_id)
-            return cand
+            owning_all.append(cand)
         except NotFoundError:
             continue
         except Exception:
             continue
+    if len(owning_all) == 1:
+        return owning_all[0]
+    if len(owning_all) > 1:
+        raise ConflictError(
+            f"ambiguous_local_goal_owner:{goal_id}: found in {len(owning_all)} stores; specify --db or --item-id"
+        )
     raise NotFoundError(f"local store owning goal {goal_id!r} not found")
 
 
@@ -1216,7 +1268,7 @@ def execute_hub_decision(
         except RemoteNodeError as exc:
             if exc.code in ("not_found", "goal_not_found"):
                 raise NotFoundError(str(exc)) from exc
-            if exc.code in ("bad_request",):
+            if exc.code in ("bad_request", "invalid_decision_payload", "invalid_decision"):
                 raise ValueError(str(exc)) from exc
             raise RemoteNodeError(
                 "remote_node_offline",
@@ -1240,6 +1292,7 @@ def execute_hub_decision(
         clean_goal_id,
         db_path=db_path,
         item_id=item_id,
+        node_id="local",
         registry_path=registry_path,
     )
     lock_path, journal_path = _idempotency_paths(resolved_db)
@@ -1260,6 +1313,40 @@ def execute_hub_decision(
 
         ro_store = KapiStore(resolved_db)
         goal = ro_store.get_goal(clean_goal_id)
+
+        # Durable SQLite-transactional idempotency lookup (survives crash before journal write
+        # or journal eviction beyond 500 entries without changing DDL_31).
+        durable_ev = ro_store.find_decision_idempotency_event(
+            clean_goal_id,
+            clean_idem,
+            approval_id=clean_decision_id,
+        )
+        if durable_ev is not None:
+            ev_payload = durable_ev.get("payload") or {}
+            stored_digest = str(ev_payload.get("command_digest") or "")
+            if not stored_digest or not hmac.compare_digest(stored_digest, command_digest):
+                raise ConflictError("idempotency_command_conflict")
+            replay_out: dict[str, Any] = {
+                "ok": True,
+                "node_id": "local",
+                "goal_id": clean_goal_id,
+                "decision_id": clean_decision_id,
+                "decision": clean_decision,
+                "command_digest": command_digest,
+                "idempotent_replay": True,
+                "goal": goal,
+            }
+            if clean_decision_id is not None:
+                apr_re = ro_store.get_approval(clean_decision_id)
+                replay_out["approval"] = {**apr_re, "idempotent_replay": True}
+            entries[clean_idem] = {
+                "command_digest": command_digest,
+                "recorded_at": time.time(),
+                "response": replay_out,
+            }
+            _save_idempotency_journal(journal_path, entries)
+            return replay_out
+
         snap = ro_store.get_budget_snapshot(clean_goal_id)
 
         if clean_decision_id is not None:
@@ -1268,19 +1355,9 @@ def execute_hub_decision(
                 raise ConflictError("approval_goal_mismatch")
             if str(apr.get("status") or "") != "pending":
                 if apr.get("decision_idempotency_key") == clean_idem:
-                    if str(apr.get("status") or "") != clean_decision:
-                        raise ConflictError("idempotency_command_conflict")
-                    return {
-                        "ok": True,
-                        "node_id": "local",
-                        "goal_id": clean_goal_id,
-                        "decision_id": clean_decision_id,
-                        "decision": clean_decision,
-                        "command_digest": command_digest,
-                        "idempotent_replay": True,
-                        "approval": {**apr, "idempotent_replay": True},
-                        "goal": goal,
-                    }
+                    # Without a verifiable durable command_digest in SQLite or the journal,
+                    # fail closed instead of replaying a potentially altered command payload.
+                    raise ConflictError("idempotency_command_conflict")
                 raise ConflictError(f"approval {clean_decision_id} already decided ({apr['status']})")
 
             current_facts_digest = compute_approval_facts_digest(goal, apr, snap)
@@ -1305,6 +1382,7 @@ def execute_hub_decision(
                 retry_failed_tasks=eff_retry_failed,
                 expected_revision=int(expected_revision),
                 idempotency_key=clean_idem,
+                command_digest=command_digest,
             )
 
             gate_info = None
@@ -1344,6 +1422,8 @@ def execute_hub_decision(
                     phase="paused",
                     blocked_code="manual_pause",
                     blocked_message=clean_note or "Paused from Kapi Hub",
+                    idempotency_key=clean_idem,
+                    command_digest=command_digest,
                 )
             else:
                 resume_fn = getattr(hstore, "resume_goal", None)
@@ -1365,6 +1445,8 @@ def execute_hub_decision(
                         add_daily_budget_usd=add_daily,
                         add_max_rounds=add_rounds,
                         retry_failed_tasks=eff_retry_failed,
+                        idempotency_key=clean_idem,
+                        command_digest=command_digest,
                     )
             result = {
                 "ok": True,
@@ -1392,8 +1474,10 @@ def execute_hub_decision(
 # ---------------------------------------------------------------------------
 
 
-def _render_hub_ui_html() -> str:
+def _render_hub_ui_html(*, default_include_remote: bool = False) -> str:
     """Zero-CDN, XSS-safe (DOM textContent only) Federated Human Decision Hub SPA."""
+    remote_js = "true" if default_include_remote else "false"
+    remote_label = "Remote: ON" if default_include_remote else "Remote: OFF"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1441,7 +1525,7 @@ button:disabled{{opacity:.5;cursor:not-allowed}}
   <header>
     <h1>Kapi {__version__} · Federated Decision Hub</h1>
     <div class="row">
-      <button id="remoteToggleBtn" class="muted" style="display:none">Remote: ON</button>
+      <button id="remoteToggleBtn" class="muted" style="display:none">{remote_label}</button>
       <button id="refreshBtn" class="muted" style="display:none">Refresh</button>
       <button id="logoutBtn" class="muted" style="display:none">Lock</button>
     </div>
@@ -1466,7 +1550,8 @@ button:disabled{{opacity:.5;cursor:not-allowed}}
 </div>
 <script>
 const KEY = "kapi_hub_token";
-let includeRemote = true;
+const SERVER_REMOTE_ALLOWED = {remote_js};
+let includeRemote = SERVER_REMOTE_ALLOWED;
 let activeTab = "needs";
 let lastData = null;
 const cardIdemCache = new Map();
@@ -1870,13 +1955,17 @@ def make_hub_server(
                 self._send_json(200, {"ok": True, "version": __version__, "service": "kapi-hub"})
                 return
             if path in ("/", "/index.html"):
-                self._send_bytes(200, _render_hub_ui_html().encode("utf-8"), "text/html; charset=utf-8")
+                self._send_bytes(
+                    200,
+                    _render_hub_ui_html(default_include_remote=bool(include_remote)).encode("utf-8"),
+                    "text/html; charset=utf-8",
+                )
                 return
             if not self._check_auth():
                 return
 
             qs = parse_qs(parsed.query)
-            eff_remote = _parse_bool_query(qs, "include_remote", include_remote)
+            eff_remote = bool(include_remote) and _parse_bool_query(qs, "include_remote", bool(include_remote))
             eff_delivered = _parse_bool_query(qs, "include_delivered", True)
             q_goal_id = (qs.get("goal_id") or [None])[0]
 
@@ -1931,34 +2020,33 @@ def make_hub_server(
 
             if req_node_id == "local":
                 allowed_dbs = _allowed_local_db_paths()
-                raw_db = body.get("db_path")
-                if raw_db is not None and str(raw_db).strip():
-                    cand = Path(str(raw_db)).expanduser().resolve()
-                    if cand not in allowed_dbs:
-                        self._send_json(
-                            400,
-                            {
-                                "ok": False,
-                                "error": "invalid_store_path",
-                                "message": "db_path is not an authorized Hub local store",
-                            },
-                        )
-                        return
-                    resolved_db_arg = cand
-                else:
-                    for cand in allowed_dbs:
-                        try:
-                            KapiStore(cand).get_goal(req_goal_id)
-                            resolved_db_arg = cand
-                            break
-                        except Exception:
-                            continue
-                    if resolved_db_arg is None:
-                        self._send_json(
-                            404,
-                            {"ok": False, "error": "not_found", "message": f"goal not found in hub stores: {req_goal_id}"},
-                        )
-                        return
+                try:
+                    resolved_db_arg = _resolve_local_db_for_goal(
+                        req_goal_id,
+                        db_path=body.get("db_path"),
+                        item_id=body.get("item_id"),
+                        node_id="local",
+                        registry_path=registry_path,
+                        allowed_dbs=allowed_dbs,
+                    )
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_store_path", "message": _oracle._redact(str(exc))[:300]},
+                    )
+                    return
+                except ConflictError as exc:
+                    self._send_json(
+                        409,
+                        {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]},
+                    )
+                    return
+                except NotFoundError as exc:
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": "not_found", "message": _oracle._redact(str(exc))[:300]},
+                    )
+                    return
 
             try:
                 res = execute_hub_decision(

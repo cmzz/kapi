@@ -23,6 +23,7 @@ import hashlib
 import inspect
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -379,7 +380,7 @@ def _fallback_collect_inbox(
                             if needed_usd is not None
                             else None
                         ),
-                        "allowed_actions": ["approve", "reject"],
+                        "allowed_actions": ["approved", "rejected"],
                         "details": details,
                     }
                 )
@@ -593,10 +594,58 @@ def _tool_decision_inspect(
         else f"http://127.0.0.1:8765/#item/{matched_id}"
     )
 
-    cli_approve = f"kapi inbox decide --item-id {matched_id} --decision approve"
-    if isinstance(suggested_add_usd, (int, float)) and not isinstance(suggested_add_usd, bool) and suggested_add_usd > 0:
-        cli_approve += f" --add-total-budget-usd {suggested_add_usd}"
-    cli_reject = f"kapi inbox decide --item-id {matched_id} --decision reject"
+    def _build_cli_cmd(decision_val: str, *, include_budget: bool = False) -> str:
+        parts = [
+            "kapi",
+            "inbox",
+            "decide",
+            "--goal-id",
+            str(item.get("goal_id") or ""),
+            "--revision",
+            str(item.get("goal_revision") if item.get("goal_revision") is not None else 0),
+            "--decision",
+            decision_val,
+            "--idempotency-key",
+            f"human-{decision_val}-{str(item.get('goal_id') or 'goal')[:12]}-r{item.get('goal_revision') or 0}",
+        ]
+        dec_id = item.get("decision_id") or item.get("approval_id")
+        if dec_id and str(item.get("category") or item.get("kind") or "") != "delivered":
+            parts.extend(["--approval-id", str(dec_id)])
+        parts.extend(["--item-id", str(matched_id)])
+        node_val = str(item.get("node_id") or "local").strip() or "local"
+        if node_val != "local":
+            parts.extend(["--node", node_val])
+        if isinstance(facts_digest, str) and facts_digest.strip():
+            parts.extend(["--facts-digest", facts_digest.strip()])
+        if (
+            include_budget
+            and isinstance(suggested_add_usd, (int, float))
+            and not isinstance(suggested_add_usd, bool)
+            and suggested_add_usd > 0
+        ):
+            parts.extend(["--add-total-budget-usd", str(suggested_add_usd)])
+        return " ".join(shlex.quote(p) for p in parts)
+
+    raw_actions = item.get("allowed_actions")
+    norm_actions: list[str] = []
+    if isinstance(raw_actions, list):
+        for act in raw_actions:
+            a = str(act).strip().lower()
+            if a == "approve":
+                a = "approved"
+            elif a == "reject":
+                a = "rejected"
+            if a in ("approved", "rejected", "resume", "retry_failed", "pause") and a not in norm_actions:
+                norm_actions.append(a)
+    if not norm_actions:
+        norm_actions = ["approved", "rejected"] if (item.get("decision_id") or item.get("approval_id")) else ["resume", "retry_failed"]
+
+    cli_commands = {
+        act: _build_cli_cmd(act, include_budget=(act in ("approved", "resume", "retry_failed")))
+        for act in norm_actions
+    }
+    cli_approve = cli_commands.get("approved") or cli_commands.get("resume") or _build_cli_cmd("approved", include_budget=True)
+    cli_reject = cli_commands.get("rejected") or cli_commands.get("pause") or _build_cli_cmd("rejected")
 
     result = {
         "ok": True,
@@ -612,13 +661,14 @@ def _tool_decision_inspect(
         "suggested_add_usd": suggested_add_usd,
         "budget_shortfall": shortfall or None,
         "rounds_shortfall": item.get("rounds_shortfall"),
-        "allowed_actions": item.get("allowed_actions"),
+        "allowed_actions": norm_actions,
         "human_action_required": True,
         "mcp_approval_forbidden": True,
         "instructions": {
             "policy": HUMAN_APPROVAL_POLICY,
             "cli_approve": cli_approve,
             "cli_reject": cli_reject,
+            "cli_commands": cli_commands,
             "hub_command": "kapi hub",
             "hub_url": hub_base,
         },
@@ -808,6 +858,7 @@ def _tool_task_submit(
         "candidate_commit": res.get("candidate_commit"),
         "rejection_reason": res.get("rejection_reason"),
         "archived_patch": res.get("archived_patch"),
+        "report_summary": res.get("report_summary"),
         "next_ready_tasks": next_ready,
         "blocked_ready_tasks": blocked_ready or [],
     }
@@ -828,14 +879,20 @@ def handle_jsonrpc_message(
 
     has_id = "id" in msg
     req_id = msg.get("id")
+    if has_id and (isinstance(req_id, bool) or not isinstance(req_id, (str, int, type(None)))):
+        return _jsonrpc_error(None, _ERR_INVALID_REQUEST, "Invalid Request: id must be string, integer, or null")
+
+    if msg.get("jsonrpc") != "2.0":
+        return _jsonrpc_error(req_id if has_id else None, _ERR_INVALID_REQUEST, "Invalid Request: jsonrpc must be '2.0'")
+
     method = msg.get("method")
     if not isinstance(method, str) or not method.strip():
         return _jsonrpc_error(req_id if has_id else None, _ERR_INVALID_REQUEST, "Invalid Request: missing method")
 
-    # MCP notifications return None (never emit a JSON-RPC reply).
-    if method == "notifications/initialized":
+    # JSON-RPC 2.0 notifications (messages without "id") never receive a response.
+    if not has_id:
         return None
-    if method.startswith("notifications/") and not has_id:
+    if method == "notifications/initialized":
         return None
 
     if method == "initialize":
@@ -951,10 +1008,20 @@ def _read_next_raw_message(stream: Any) -> tuple[str | None, str | None]:
     Returns ``(raw_json_str, frame_error)``. Returns ``(None, None)`` on clean EOF.
     """
     while True:
-        raw_line = stream.readline()
+        raw_line = stream.readline(MAX_FRAME_BYTES + 1)
         if raw_line == "" or raw_line == b"":
             return None, None
         is_bytes = isinstance(raw_line, (bytes, bytearray))
+        raw_byte_len = len(raw_line) if is_bytes else len(raw_line.encode("utf-8"))
+        if raw_byte_len > MAX_FRAME_BYTES and not (
+            (raw_line.endswith(b"\n") if is_bytes else raw_line.endswith("\n"))
+        ):
+            # Drain remainder of oversized line so framing recovers cleanly.
+            while True:
+                extra = stream.readline(65536)
+                if not extra or (extra.endswith(b"\n") if is_bytes else extra.endswith("\n")):
+                    break
+            return None, f"Message line exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
         line = raw_line.decode("utf-8", errors="replace") if is_bytes else raw_line
         stripped = line.strip()
         if not stripped:
