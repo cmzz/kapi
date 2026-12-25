@@ -36,7 +36,7 @@ from .store import ConflictError, KapiStore, NotFoundError
 DEFAULT_TOKEN_PATH = Path.home() / ".kapi" / "control-plane.token"
 MIN_TOKEN_LENGTH = 24
 MAX_POST_BODY_BYTES = 64 * 1024
-MAX_SUBMIT_BODY_BYTES = 512 * 1024
+MAX_SUBMIT_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_REMOTE_BUDGET_BUMP_USD = 200.0
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _SCHEDULER_UNAVAILABLE_CODES = (
@@ -62,7 +62,7 @@ def _is_private_or_tailscale_ip(host: str) -> bool:
         ip = ipaddress.ip_address(h)
     except ValueError:
         return False
-    if ip.is_unspecified or ip.is_multicast:
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
         return False
     if ip.is_loopback or ip.is_private:
         return True
@@ -507,9 +507,12 @@ def make_control_plane_server(
                 return
             local_store = KapiStore(db_path)
             if path == "/api/v1/node/capabilities":
+                from urllib.parse import parse_qs
                 from . import always_on as _always_on
                 from . import router as _router
 
+                qs = parse_qs(urlparse(self.path).query)
+                q_repo_root = (qs.get("repo_root") or [""])[0].strip()
                 try:
                     loaded_profiles = _router.load_profiles()
                 except Exception:
@@ -523,26 +526,71 @@ def make_control_plane_server(
                     }
                     for _, prof in sorted(loaded_profiles.items())
                 ]
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "version": __version__,
-                        "scheduler": _always_on.read_scheduler_heartbeat(db_path),
-                        "goals_count": len(local_store.list_goals()),
-                        "profiles": safe_profiles,
-                    },
-                )
+                sched_hb = _always_on.read_scheduler_heartbeat(db_path)
+                resp_cap: dict[str, Any] = {
+                    "ok": True,
+                    "ready": bool(sched_hb.get("alive")),
+                    "error": None if sched_hb.get("alive") else sched_hb.get("reason"),
+                    "version": __version__,
+                    "scheduler": sched_hb,
+                    "goals_count": len(local_store.list_goals()),
+                    "profiles": safe_profiles,
+                }
+                if q_repo_root:
+                    from . import remote_node as _remote_node
+
+                    try:
+                        probe_data = _remote_node.remote_probe(
+                            store=local_store,
+                            repo_root=Path(q_repo_root),
+                            expected_repo_key=(qs.get("repo_canonical_key") or [None])[0],
+                            expected_base_sha=(qs.get("base_sha") or [None])[0],
+                            generator=(qs.get("generator") or [None])[0],
+                            verifier=(qs.get("verifier") or [None])[0],
+                            remote_runtime=(qs.get("remote_runtime") or ["local"])[0] or "local",
+                        )
+                        resp_cap.update(probe_data)
+                        resp_cap["version"] = __version__
+                        resp_cap["goals_count"] = len(local_store.list_goals())
+                        resp_cap["profiles"] = safe_profiles
+                    except Exception as exc:
+                        resp_cap["ready"] = False
+                        resp_cap["error"] = getattr(exc, "code", None) or "probe_failed"
+                        resp_cap["message"] = _oracle._redact(str(exc))[:300]
+                self._send_json(200, resp_cap)
+                return
+            if len(parts := [unquote(p) for p in path.strip("/").split("/") if p]) == 5 and parts[:3] == ["api", "v1", "goals"] and parts[4] == "bundle":
+                from . import remote_node as _remote_node
+
+                try:
+                    exported = _remote_node.remote_export_bundle(store=local_store, goal_id=parts[3])
+                    self._send_json(200, exported)
+                except NotFoundError as exc:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": str(exc)[:300]})
+                except Exception as exc:
+                    code = getattr(exc, "code", None) or "export_failed"
+                    self._send_json(400, {"ok": False, "error": str(code), "message": _oracle._redact(str(exc))[:300]})
                 return
             if path == "/api/goals":
                 items = []
                 for g in local_store.list_goals():
                     snap = local_store.get_budget_snapshot(g["goal_id"])
+                    cps = local_store.list_checkpoints(g["goal_id"])
+                    latest_cp = cps[-1] if cps else None
                     items.append({
                         "goal_id": g["goal_id"],
                         "title": g["title"],
                         "phase": g["phase"],
                         "revision": g["revision"],
+                        "goal_branch": g.get("goal_branch"),
+                        "latest_checkpoint": (
+                            {
+                                "checkpoint_id": latest_cp["checkpoint_id"],
+                                "commit_sha": latest_cp["commit_sha"],
+                            }
+                            if latest_cp
+                            else None
+                        ),
                         "blocked_code": g.get("blocked_code"),
                         "total_used_usd": snap.total_used_usd,
                         "total_budget_usd": snap.total_budget_usd,
@@ -643,23 +691,32 @@ def make_control_plane_server(
                         409,
                         {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]},
                     )
-                except ValueError as exc:
+                except (ValueError, FileNotFoundError) as exc:
                     self._send_json(
                         400,
                         {"ok": False, "error": "bad_request", "message": _oracle._redact(str(exc))[:300]},
                     )
                 except RuntimeError as exc:
                     msg = _oracle._redact(str(exc))[:300]
-                    if any(code in msg for code in _SCHEDULER_UNAVAILABLE_CODES):
+                    err_code = str(getattr(exc, "code", "") or "")
+                    if err_code in _SCHEDULER_UNAVAILABLE_CODES or any(
+                        code in msg for code in _SCHEDULER_UNAVAILABLE_CODES
+                    ):
                         self._send_json(
                             503,
-                            {"ok": False, "error": "service_unavailable", "message": msg},
+                            {"ok": False, "error": err_code or "service_unavailable", "message": msg},
                         )
+                    elif err_code in ("repo_identity_mismatch", "base_sha_mismatch"):
+                        self._send_json(409, {"ok": False, "error": err_code, "message": msg})
+                    elif err_code:
+                        self._send_json(400, {"ok": False, "error": err_code, "message": msg})
                     else:
-                        self._send_json(
-                            500,
-                            {"ok": False, "error": "internal_error", "message": msg},
-                        )
+                        self._send_json(500, {"ok": False, "error": "internal_error", "message": msg})
+                except Exception as exc:
+                    self._send_json(
+                        500,
+                        {"ok": False, "error": "internal_error", "message": _oracle._redact(str(exc))[:300]},
+                    )
                 return
 
             # POST /api/approvals/<approval_id>/decide

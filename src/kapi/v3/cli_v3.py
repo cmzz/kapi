@@ -1234,7 +1234,10 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
             notify_cfg = None
         use_lock = (not args.once and args.max_ticks is None and not bool(getattr(args, "no_lock", False)))
         if use_lock:
-            with _always_on.DaemonLock(store.db_path):
+            with (
+                _always_on.DaemonLock(store.db_path),
+                _always_on.SchedulerHeartbeat(store, mode="daemon", poll_sec=args.poll_sec),
+            ):
                 results = _daemon.run_daemon(
                     store,
                     goal_id=args.goal_id,

@@ -372,7 +372,11 @@ def launch_from_spec(
     allow_kapi_source_edits: bool = False,
 ) -> dict[str, Any]:
     """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
+    if not isinstance(change, str) or not contracts._NAME.fullmatch(change) or ".." in change:
+        raise ValueError(f"invalid_change_name:{change!r}")
     root = Path(repo_root).resolve()
+    if allow_kapi_source_edits:
+        contracts.assert_external_kapi_install(root)
     eff_branch = (base_ref or "").strip() or base_branch or _detect_current_branch(root)
     explicit_ref = bool((base_ref or "").strip() or (base_branch and base_branch.startswith("refs/")))
 

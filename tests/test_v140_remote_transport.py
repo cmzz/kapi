@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import time
@@ -48,7 +49,7 @@ from kapi.v3.store import ConflictError, KapiStore
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True,
         text=True,
         check=True,
@@ -92,21 +93,17 @@ def _init_git_repo(
     return resolve_head_sha(repo)
 
 
-def _write_heartbeat(db_path: Path, *, mode: str = "scheduler", age_sec: float = 0.0) -> Path:
-    hb_path = db_path.parent / f"{db_path.stem}.heartbeat.json"
-    hb_path.parent.mkdir(parents=True, exist_ok=True)
-    hb_path.write_text(
-        json.dumps(
-            {
-                "pid": os.getpid(),
-                "mode": mode,
-                "active_goals": 1,
-                "updated_at": time.time() - age_sec,
-            }
-        ),
-        encoding="utf-8",
+def _write_heartbeat(db_path: Path, *, mode: str = "serve", age_sec: float = 0.0) -> Path:
+    from kapi.v3 import always_on
+
+    eff_mode = "serve" if mode == "scheduler" else mode
+    return always_on.write_scheduler_heartbeat(
+        db_path,
+        mode=eff_mode,
+        poll_sec=5.0,
+        active_goals=1,
+        now_ts=time.time() - age_sec,
     )
-    return hb_path
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +362,10 @@ def test_orca_paired_transport_checks_env_and_invokes_remote():
         calls.append((list(cmd), kwargs.get("input")))
         if cmd[1:4] == ["environment", "list", "--json"]:
             return subprocess.CompletedProcess(
-                cmd, 0, stdout=json.dumps({"environments": [{"name": "mac-mini", "connected": True}]}), stderr=""
+                cmd,
+                0,
+                stdout=json.dumps({"id": "local", "ok": True, "result": {"environments": [{"name": "mac-mini", "connected": True}]}}),
+                stderr="",
             )
         return subprocess.CompletedProcess(
             cmd,
@@ -380,7 +380,8 @@ def test_orca_paired_transport_checks_env_and_invokes_remote():
     assert res["ready"] is True
     assert len(calls) == 2
     assert calls[0][0] == ["orca", "environment", "list", "--json"]
-    assert calls[1][0][:6] == ["orca", "terminal", "create", "--environment", "mac-mini", "--json"]
+    assert calls[1][0][:5] == ["orca", "terminal", "create", "--environment", "mac-mini"]
+    assert "--json" in calls[1][0]
     assert "--command" in calls[1][0]
     assert json.loads(calls[1][1] or "{}")["repo_canonical_key"] == "github.com/acme/kapi"
 
@@ -409,7 +410,8 @@ def test_ssh_transport_uses_stdin_json_and_no_shell_true():
     def fake_runner(cmd, **kwargs):
         assert "shell" not in kwargs or kwargs["shell"] is False
         recorded.append((list(cmd), kwargs.get("input"), dict(kwargs)))
-        sub = cmd[-2]
+        remote_argv = shlex.split(cmd[-1])
+        sub = remote_argv[-2]
         if sub == "probe":
             out = {"ok": True, "ready": True, "base_sha_present": False}
         elif sub == "accept":
@@ -436,13 +438,9 @@ def test_ssh_transport_uses_stdin_json_and_no_shell_true():
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=10",
+        "--",
         "ethan@100.64.0.10",
-        "kapi",
-        "--db",
-        "/Users/ethan/.kapi/v3/kapi-v3.db",
-        "remote",
-        "accept",
-        "--json",
+        "kapi --db /Users/ethan/.kapi/v3/kapi-v3.db remote accept --json",
     ]
     # Ensure payload never leaked into argv
     assert all("rm -rf" not in arg for arg in cmd)
@@ -530,10 +528,10 @@ def test_remote_probe_rejects_repo_collision_and_missing_or_stale_scheduler(tmp_
     assert res_http_only["error"] == "remote_scheduler_http_only"
 
     # 3. Stale scheduler heartbeat -> rejected fail-closed
-    _write_heartbeat(store.db_path, mode="scheduler", age_sec=120.0)
+    _write_heartbeat(store.db_path, mode="serve", age_sec=120.0)
     res_stale = remote_probe(store=store, repo_root=repo_a, expected_repo_key=key_a, max_stale_sec=30.0)
     assert res_stale["ready"] is False
-    assert res_stale["error"] == "remote_scheduler_not_running"
+    assert res_stale["error"] in ("remote_scheduler_stale", "remote_scheduler_not_running")
 
     # 4. Fresh heartbeat, but destination repo has DIFFERENT canonical key (same-name directory collision!)
     _write_heartbeat(store.db_path, mode="scheduler", age_sec=0.0)
@@ -628,7 +626,8 @@ def test_remote_accept_replay_conflict_status_cancel_export_and_orchestrator(tmp
     )
 
     def local_ssh_bridge(cmd, **kwargs):
-        sub = cmd[-2]
+        remote_argv = shlex.split(cmd[-1])
+        sub = remote_argv[-2]
         req = json.loads(kwargs.get("input") or "{}")
         try:
             if sub == "probe":

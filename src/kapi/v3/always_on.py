@@ -504,6 +504,69 @@ def _safe_active_goals_count(store: KapiStore) -> int:
         return 0
 
 
+def is_daemon_lock_held(db_path: Path) -> bool:
+    """Non-blocking probe returning True when another live scheduler holds DaemonLock for db_path."""
+    lock_path = Path(db_path).resolve().parent / f"{Path(db_path).resolve().stem}.daemon.lock"
+    if not lock_path.exists():
+        return False
+    fd = os.open(str(lock_path), os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+class SchedulerHeartbeat:
+    """Background heartbeat refresher keeping scheduler liveness fresh during long synchronous worker runs."""
+
+    def __init__(
+        self,
+        store: KapiStore,
+        *,
+        mode: str = "serve",
+        poll_sec: float = 5.0,
+    ) -> None:
+        self.store = store
+        self.mode = mode
+        self.poll_sec = float(poll_sec)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def beat_once(self) -> None:
+        try:
+            write_scheduler_heartbeat(
+                self.store.db_path,
+                mode=self.mode,
+                poll_sec=self.poll_sec,
+                active_goals=_safe_active_goals_count(self.store),
+            )
+        except OSError:
+            pass
+
+    def __enter__(self) -> SchedulerHeartbeat:
+        self.beat_once()
+        interval = max(1.0, min(5.0, self.poll_sec))
+
+        def _loop() -> None:
+            while not self._stop.wait(interval):
+                self.beat_once()
+
+        self._thread = threading.Thread(target=_loop, name=f"kapi-hb-{self.mode}", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        clear_scheduler_heartbeat(self.store.db_path)
+
+
 def run_always_on_server(
     store: KapiStore,
     *,
@@ -532,13 +595,16 @@ def run_always_on_server(
             allow_unsafe_bind=allow_unsafe_bind,
             max_remote_budget_bump_usd=max_remote_budget_bump_usd,
         )
+        wrote_http_only_hb = False
         try:
-            write_scheduler_heartbeat(
-                store.db_path,
-                mode="http_only",
-                poll_sec=poll_sec,
-                active_goals=_safe_active_goals_count(store),
-            )
+            if not is_daemon_lock_held(store.db_path):
+                write_scheduler_heartbeat(
+                    store.db_path,
+                    mode="http_only",
+                    poll_sec=poll_sec,
+                    active_goals=_safe_active_goals_count(store),
+                )
+                wrote_http_only_hb = True
             actual_host, actual_port = server.server_address[0], int(server.server_address[1])
             if on_ready is not None:
                 on_ready(str(actual_host), actual_port)
@@ -546,33 +612,22 @@ def run_always_on_server(
         except KeyboardInterrupt:
             pass
         finally:
-            clear_scheduler_heartbeat(store.db_path)
+            if wrote_http_only_hb and not is_daemon_lock_held(store.db_path):
+                clear_scheduler_heartbeat(store.db_path)
             server.server_close()
         return
 
     # Acquire DaemonLock BEFORE binding HTTP socket so duplicate daemons fail fast without leaking ports!
-    with DaemonLock(store.db_path):
-        def _refresh_hb() -> None:
-            try:
-                write_scheduler_heartbeat(
-                    store.db_path,
-                    mode="serve",
-                    poll_sec=poll_sec,
-                    active_goals=_safe_active_goals_count(store),
-                )
-            except OSError:
-                pass
-
+    with DaemonLock(store.db_path), SchedulerHeartbeat(store, mode="serve", poll_sec=poll_sec) as hb:
         def _wrapped_on_progress(event: dict[str, Any]) -> None:
-            _refresh_hb()
+            hb.beat_once()
             if on_progress is not None:
                 on_progress(event)
 
         def _wrapped_sleep(sec: float) -> None:
-            _refresh_hb()
+            hb.beat_once()
             time.sleep(sec)
 
-        _refresh_hb()
         server = None
         http_thread = None
         try:
@@ -602,7 +657,6 @@ def run_always_on_server(
         except KeyboardInterrupt:
             pass
         finally:
-            clear_scheduler_heartbeat(store.db_path)
             if server is not None:
                 if http_thread is not None and http_thread.is_alive():
                     server.shutdown()

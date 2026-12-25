@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import hmac
 import inspect
@@ -56,6 +58,45 @@ VALID_REMOTE_RUNTIMES = frozenset({"local", "orca"})
 _NODE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_ORCA_SENTINEL_BEGIN = "__KAPI_REMOTE_JSON_BEGIN__"
+_ORCA_SENTINEL_END = "__KAPI_REMOTE_JSON_END__"
+
+
+@contextmanager
+def _remote_submit_lock(db_path: Path):
+    """Exclusive OS-level flock serializing remote_accept per SQLite DB to eliminate TOCTOU races."""
+    lock_path = Path(db_path).resolve().parent / f"{Path(db_path).resolve().stem}.submit.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable 3xx redirects so Authorization Bearer headers can never leak cross-host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "HTTP redirects are disabled for Bearer auth security",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler).open
+
+
+def _default_http_open(req: urllib.request.Request, *, timeout: float = 30.0) -> Any:
+    return _NO_REDIRECT_OPENER(req, timeout=timeout)
 _SUBMISSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")
 _SCP_REMOTE_RE = re.compile(r"^(?:[^@/\s]+@)?([a-zA-Z0-9._-]+):(.+)$")
 _SAFE_REF_SEG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -1121,139 +1162,165 @@ def remote_accept(
             "Submitted payload_digest does not match canonical payload digest",
         )
 
-    # Idempotency check BEFORE launching or mutating Git state
-    existing = _check_remote_submission(
-        store,
-        submission_id=submission_id,
-        payload_digest=expected_digest,
-    )
-    if existing is not None:
-        existing_gid = str(existing.get("goal_id") or "")
-        existing_goal = None
-        if existing_gid:
-            try:
-                existing_goal = store.get_goal(existing_gid)
-            except NotFoundError:
-                existing_goal = None
-        return {
-            "ok": True,
-            "replayed": True,
-            "submission_id": submission_id,
-            "payload_digest": expected_digest,
-            "goal_id": existing_gid,
-            "accepted_sha": str(existing.get("base_sha") or base_sha),
-            "goal": existing_goal,
-        }
-
-    if require_scheduler:
-        hb = _read_scheduler_heartbeat(store.db_path)
-        if not hb.get("alive"):
-            code = str(hb.get("reason") or "remote_scheduler_not_running")
-            raise RemoteNodeError(code, f"Remote scheduler is not running ({code})")
-
-    repo_root = Path(_reject_control_chars(str(payload["repo_root"]).strip(), "repo_root")).expanduser().resolve()
-    expected_repo_key = str(payload["repo_canonical_key"]).strip()
-    actual_repo_key = compute_repo_canonical_key(repo_root)
-    if actual_repo_key != expected_repo_key:
-        raise RemoteNodeError(
-            "repo_identity_mismatch",
-            f"Destination repo key {actual_repo_key!r} does not match submitted key {expected_repo_key!r}",
+    # Serialize concurrent remote_accept calls per DB to prevent TOCTOU double-create & orphan goals
+    with _remote_submit_lock(store.db_path):
+        # Idempotency check INSIDE lock BEFORE launching or mutating Git state
+        existing = _check_remote_submission(
+            store,
+            submission_id=submission_id,
+            payload_digest=expected_digest,
         )
+        if existing is not None:
+            existing_gid = str(existing.get("goal_id") or "")
+            existing_goal = None
+            if existing_gid:
+                try:
+                    existing_goal = store.get_goal(existing_gid)
+                except NotFoundError:
+                    existing_goal = None
+            return {
+                "ok": True,
+                "replayed": True,
+                "submission_id": submission_id,
+                "payload_digest": expected_digest,
+                "goal_id": existing_gid,
+                "accepted_sha": str(existing.get("base_sha") or base_sha),
+                "goal": existing_goal,
+            }
 
-    target_ref = f"refs/kapi-remote-base/{_safe_ref_segment(submission_id)}"
-    if not _commit_exists(repo_root, base_sha):
-        transfer_ref = str(payload.get("transfer_ref") or "").strip()
-        if transfer_ref:
-            if not transfer_ref.startswith("refs/kapi-transfer/") or ".." in transfer_ref:
-                raise RemoteNodeError("invalid_transfer_ref", f"Invalid transfer_ref: {transfer_ref!r}")
-            _run_git(repo_root, "fetch", "--no-tags", "origin", f"+{transfer_ref}:{target_ref}")
+        if require_scheduler:
+            hb = _read_scheduler_heartbeat(store.db_path)
+            if not hb.get("alive"):
+                code = str(hb.get("reason") or "remote_scheduler_not_running")
+                raise RemoteNodeError(code, f"Remote scheduler is not running ({code})")
 
-    if not _commit_exists(repo_root, base_sha):
-        bundle_b64 = payload.get("bundle_b64")
-        if bundle_b64:
-            apply_git_bundle_b64(
-                repo_root,
-                str(bundle_b64),
-                expected_sha=base_sha,
-                target_ref=target_ref,
+        repo_root = Path(_reject_control_chars(str(payload["repo_root"]).strip(), "repo_root")).expanduser().resolve()
+        expected_repo_key = str(payload["repo_canonical_key"]).strip()
+        actual_repo_key = compute_repo_canonical_key(repo_root)
+        if actual_repo_key != expected_repo_key:
+            raise RemoteNodeError(
+                "repo_identity_mismatch",
+                f"Destination repo key {actual_repo_key!r} does not match submitted key {expected_repo_key!r}",
             )
 
-    if not _commit_exists(repo_root, base_sha):
-        raise RemoteNodeError(
-            "base_sha_mismatch",
-            f"Commit {base_sha} is not present on destination repository {repo_root}",
-        )
+        target_ref = f"refs/kapi-remote-base/{_safe_ref_segment(submission_id)}"
+        created_target_ref = False
+        created_goal_id: str | None = None
+        try:
+            if not _commit_exists(repo_root, base_sha):
+                transfer_ref = str(payload.get("transfer_ref") or "").strip()
+                if transfer_ref:
+                    if not transfer_ref.startswith("refs/kapi-transfer/") or ".." in transfer_ref:
+                        raise RemoteNodeError("invalid_transfer_ref", f"Invalid transfer_ref: {transfer_ref!r}")
+                    _run_git(repo_root, "fetch", "--no-tags", "origin", f"+{transfer_ref}:{target_ref}")
+                    created_target_ref = True
 
-    upd = _run_git(repo_root, "update-ref", target_ref, base_sha)
-    if upd.returncode != 0:
-        raise RemoteNodeError("base_sha_mismatch", f"Failed to pin {target_ref} to {base_sha}: {upd.stderr.strip()}")
+            if not _commit_exists(repo_root, base_sha):
+                bundle_b64 = payload.get("bundle_b64")
+                if bundle_b64:
+                    apply_git_bundle_b64(
+                        repo_root,
+                        str(bundle_b64),
+                        expected_sha=base_sha,
+                        target_ref=target_ref,
+                    )
+                    created_target_ref = True
 
-    change = _reject_control_chars(str(payload["change"]).strip(), "change")
-    # If the destination mirror is clean and behind base_sha (fast-forward only) while missing the
-    # newly committed OpenSpec change directory, fast-forward cleanly so from_spec sees the exact snapshot.
-    if not (repo_root / "openspec" / "changes" / change).is_dir():
-        st = _run_git(repo_root, "status", "--porcelain")
-        if st.returncode == 0 and not st.stdout.strip():
-            anc = _run_git(repo_root, "merge-base", "--is-ancestor", "HEAD", base_sha)
-            if anc.returncode == 0:
-                _run_git(repo_root, "merge", "--ff-only", base_sha)
+            if not _commit_exists(repo_root, base_sha):
+                raise RemoteNodeError(
+                    "base_sha_mismatch",
+                    f"Commit {base_sha} is not present on destination repository {repo_root}",
+                )
 
-    remote_runtime = str(payload.get("remote_runtime") or "local").strip()
-    if remote_runtime not in VALID_REMOTE_RUNTIMES:
-        raise RemoteNodeError("invalid_remote_runtime", f"Unsupported remote_runtime {remote_runtime!r}")
+            upd = _run_git(repo_root, "update-ref", target_ref, base_sha)
+            if upd.returncode != 0:
+                raise RemoteNodeError("base_sha_mismatch", f"Failed to pin {target_ref} to {base_sha}: {upd.stderr.strip()}")
+            created_target_ref = True
 
-    raw_scopes = payload.get("write_scopes")
-    write_scopes = [str(s) for s in raw_scopes] if (isinstance(raw_scopes, list) and raw_scopes) else None
-    raw_conc = payload.get("max_concurrency")
-    max_concurrency = int(raw_conc) if (raw_conc is not None and not isinstance(raw_conc, bool)) else None
+            change = _reject_control_chars(str(payload["change"]).strip(), "change")
+            # If the destination mirror is clean and behind base_sha (fast-forward only) while missing the
+            # newly committed OpenSpec change directory, fast-forward cleanly so from_spec sees the exact snapshot.
+            if not (repo_root / "openspec" / "changes" / change).is_dir():
+                st = _run_git(repo_root, "status", "--porcelain")
+                if st.returncode == 0 and not st.stdout.strip():
+                    anc = _run_git(repo_root, "merge-base", "--is-ancestor", "HEAD", base_sha)
+                    if anc.returncode == 0:
+                        _run_git(repo_root, "merge", "--ff-only", base_sha)
 
-    launched = _from_spec.launch_from_spec(
-        repo_root=repo_root,
-        change=change,
-        base_branch=target_ref,
-        verify_config_rel=str(payload["verify_config"]).strip() if payload.get("verify_config") else None,
-        test_cmd=str(payload["test_cmd"]).strip() if payload.get("test_cmd") else None,
-        write_scopes=write_scopes,
-        generator=str(payload["generator"]).strip() if payload.get("generator") else None,
-        verifier=str(payload["verifier"]).strip() if payload.get("verifier") else None,
-        verifier_review=str(payload.get("verifier_review") or "milestone").strip(),
-        budget_policy=str(payload.get("budget_policy") or "observe").strip(),
-        execution_runtime=remote_runtime,
-        max_concurrency=max_concurrency,
-        yes=True,
-        db_path=store.db_path,
-        request_id=f"remote-{submission_id}",
-        skip_preflight=skip_preflight,
-    )
-    if not launched.get("ok"):
-        raise RemoteNodeError(
-            str(launched.get("error") or "launch_failed"),
-            str(launched.get("message") or "Destination launch_from_spec failed"),
-            details={"launch": launched},
-        )
+            remote_runtime = str(payload.get("remote_runtime") or "local").strip()
+            if remote_runtime not in VALID_REMOTE_RUNTIMES:
+                raise RemoteNodeError("invalid_remote_runtime", f"Unsupported remote_runtime {remote_runtime!r}")
 
-    goal = launched["goal"]
-    goal_id = str(goal["goal_id"])
-    _record_remote_submission(
-        store,
-        submission_id=submission_id,
-        payload_digest=expected_digest,
-        goal_id=goal_id,
-        repo_canonical_key=actual_repo_key,
-        base_sha=base_sha,
-        change=change,
-        source_node=str(payload.get("source_node") or ""),
-        transport=str(payload.get("transport") or ""),
-    )
-    return {
-        "ok": True,
-        "replayed": False,
-        "submission_id": submission_id,
-        "payload_digest": expected_digest,
-        "goal_id": goal_id,
-        "accepted_sha": base_sha,
-        "goal": goal,
-    }
+            raw_scopes = payload.get("write_scopes")
+            write_scopes = [str(s) for s in raw_scopes] if (isinstance(raw_scopes, list) and raw_scopes) else None
+            raw_conc = payload.get("max_concurrency")
+            max_concurrency = int(raw_conc) if (raw_conc is not None and not isinstance(raw_conc, bool)) else None
+
+            launched = _from_spec.launch_from_spec(
+                repo_root=repo_root,
+                change=change,
+                base_branch=target_ref,
+                verify_config_rel=str(payload["verify_config"]).strip() if payload.get("verify_config") else None,
+                test_cmd=str(payload["test_cmd"]).strip() if payload.get("test_cmd") else None,
+                write_scopes=write_scopes,
+                generator=str(payload["generator"]).strip() if payload.get("generator") else None,
+                verifier=str(payload["verifier"]).strip() if payload.get("verifier") else None,
+                verifier_review=str(payload.get("verifier_review") or "milestone").strip(),
+                budget_policy=str(payload.get("budget_policy") or "observe").strip(),
+                execution_runtime=remote_runtime,
+                max_concurrency=max_concurrency,
+                yes=True,
+                db_path=store.db_path,
+                request_id=f"remote-{submission_id}",
+                skip_preflight=skip_preflight,
+            )
+            if not launched.get("ok"):
+                raise RemoteNodeError(
+                    str(launched.get("error") or "launch_failed"),
+                    str(launched.get("message") or "Destination launch_from_spec failed"),
+                    details={"launch": launched},
+                )
+
+            goal = launched["goal"]
+            goal_id = str(goal["goal_id"])
+            created_goal_id = goal_id
+            rec = _record_remote_submission(
+                store,
+                submission_id=submission_id,
+                payload_digest=expected_digest,
+                goal_id=goal_id,
+                repo_canonical_key=actual_repo_key,
+                base_sha=base_sha,
+                change=change,
+                source_node=str(payload.get("source_node") or payload.get("transport") or "remote-client").strip() or "remote-client",
+                transport=str(payload.get("transport") or ""),
+            )
+            return {
+                "ok": True,
+                "replayed": bool((rec or {}).get("replayed", False)),
+                "submission_id": submission_id,
+                "payload_digest": expected_digest,
+                "goal_id": goal_id,
+                "accepted_sha": base_sha,
+                "goal": goal,
+            }
+        except Exception:
+            if created_goal_id:
+                try:
+                    cur_g = store.get_goal(created_goal_id)
+                    if cur_g["phase"] not in ("verified", "aborted"):
+                        store.update_goal_phase(
+                            created_goal_id,
+                            expected_revision=int(cur_g["revision"]),
+                            phase="aborted",
+                            blocked_code="remote_accept_rollback",
+                            blocked_message="Aborted orphan goal after remote_accept failure",
+                        )
+                except Exception:
+                    pass
+            if created_target_ref:
+                _run_git(repo_root, "update-ref", "-d", target_ref)
+            raise
 
 
 def remote_status(*, store: KapiStore, goal_id: str) -> dict[str, Any]:
@@ -1602,7 +1669,16 @@ class OrcaPairedTransport(RemoteNodeTransport):
         if isinstance(parsed, list):
             envs = parsed
         elif isinstance(parsed, dict):
-            envs = list(parsed.get("environments") or parsed.get("data") or parsed.get("items") or [])
+            container = parsed.get("result") if isinstance(parsed.get("result"), dict) else parsed
+            envs = list(
+                container.get("environments")
+                or container.get("data")
+                or container.get("items")
+                or parsed.get("environments")
+                or parsed.get("data")
+                or parsed.get("items")
+                or []
+            )
         else:
             envs = []
 
@@ -1641,17 +1717,37 @@ class OrcaPairedTransport(RemoteNodeTransport):
             remote_argv.extend(["--db", self.node.db_path])
         remote_argv.extend(["remote", subcommand, "--json"])
 
+        stdin_json = json.dumps(payload, ensure_ascii=True)
+        payload_b64 = base64.b64encode(stdin_json.encode("utf-8")).decode("ascii")
+        # Pass payload self-contained into remote PTY via `exec python3 -c` so the login shell
+        # process is replaced (required for `orca terminal wait --for exit` to terminate promptly),
+        # and build the sentinel strings via concatenation so PTY command echo never matches them.
+        b_mid = len(_ORCA_SENTINEL_BEGIN) // 2
+        e_mid = len(_ORCA_SENTINEL_END) // 2
+        b_expr = f"{_ORCA_SENTINEL_BEGIN[:b_mid]!r}+{_ORCA_SENTINEL_BEGIN[b_mid:]!r}"
+        e_expr = f"{_ORCA_SENTINEL_END[:e_mid]!r}+{_ORCA_SENTINEL_END[e_mid:]!r}"
+        py_wrapper = (
+            "import base64,json,subprocess,sys;"
+            f"argv={json.dumps(remote_argv, ensure_ascii=True)};"
+            f"data=base64.b64decode({payload_b64!r});"
+            "p=subprocess.run(argv,input=data,capture_output=True);"
+            f"sys.stdout.write('\\n'+({b_expr})+p.stdout.decode('utf-8','replace').strip()+({e_expr})+'\\n');"
+            "sys.stdout.flush();"
+            "sys.exit(p.returncode)"
+        )
+        remote_cmd = f"exec {shlex.join(['python3', '-c', py_wrapper])}"
         cmd = [
             self.orca_bin,
             "terminal",
             "create",
             "--environment",
             self.node.orca_environment,
+            "--title",
+            f"Kapi Remote: {subcommand}",
             "--json",
             "--command",
-            shlex.join(remote_argv),
+            remote_cmd,
         ]
-        stdin_json = json.dumps(payload, ensure_ascii=True)
         try:
             proc = self.runner(
                 cmd,
@@ -1666,7 +1762,116 @@ class OrcaPairedTransport(RemoteNodeTransport):
             raise RemoteNodeError("transport_failed", f"Orca remote invocation failed: {exc}") from exc
 
         parsed = _parse_json_stdout(proc.stdout, proc.stderr, context=f"orca remote {subcommand}")
-        # Unwrap terminal wrapper envelope if the CLI nests remote command stdout
+
+        # Real Orca `terminal create --json` is asynchronous and returns `result.terminal.handle`.
+        # Complete the deterministic wait -> read -> sentinel-extract -> close lifecycle.
+        res_obj = parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
+        term_obj = res_obj.get("terminal") if isinstance(res_obj.get("terminal"), dict) else {}
+        term_handle = str(term_obj.get("handle") or "").strip()
+        if term_handle:
+            wait_ms = max(5000, int(self.timeout_sec * 1000))
+            try:
+                wait_cmd = [
+                    self.orca_bin,
+                    "terminal",
+                    "wait",
+                    "--environment",
+                    self.node.orca_environment,
+                    "--terminal",
+                    term_handle,
+                    "--for",
+                    "exit",
+                    "--timeout-ms",
+                    str(wait_ms),
+                    "--json",
+                ]
+                w_proc = self.runner(
+                    wait_cmd,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=self.timeout_sec + 5.0,
+                    check=False,
+                )
+                if w_proc.returncode != 0:
+                    raise RemoteNodeError(
+                        "transport_failed",
+                        f"orca terminal wait failed (rc={w_proc.returncode}): {(w_proc.stderr or w_proc.stdout).strip()[:240]}",
+                    )
+                read_cmd = [
+                    self.orca_bin,
+                    "terminal",
+                    "read",
+                    "--environment",
+                    self.node.orca_environment,
+                    "--terminal",
+                    term_handle,
+                    "--limit",
+                    "500",
+                    "--json",
+                ]
+                r_proc = self.runner(
+                    read_cmd,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=30.0,
+                    check=False,
+                )
+                if r_proc.returncode != 0:
+                    raise RemoteNodeError(
+                        "transport_failed",
+                        f"orca terminal read failed (rc={r_proc.returncode}): {(r_proc.stderr or r_proc.stdout).strip()[:240]}",
+                    )
+                r_parsed = _parse_json_stdout(r_proc.stdout, r_proc.stderr, context=f"orca terminal read {subcommand}")
+                r_res = r_parsed.get("result") if isinstance(r_parsed.get("result"), dict) else r_parsed
+                r_term = r_res.get("terminal") if isinstance(r_res.get("terminal"), dict) else {}
+                tail_lines = r_term.get("tail") if isinstance(r_term.get("tail"), list) else []
+                joined = "".join(str(ln) for ln in tail_lines)
+                s_idx = joined.rfind(_ORCA_SENTINEL_BEGIN)
+                e_idx = joined.rfind(_ORCA_SENTINEL_END)
+                if s_idx == -1 or e_idx == -1 or e_idx <= s_idx:
+                    raise RemoteNodeError(
+                        "transport_failed",
+                        f"orca remote {subcommand} produced no structured sentinel payload in terminal output",
+                    )
+                inner_raw = joined[s_idx + len(_ORCA_SENTINEL_BEGIN) : e_idx].strip()
+                parsed = _parse_json_stdout(inner_raw, "", context=f"orca remote {subcommand} inner")
+                if not parsed.get("ok", True) and not (allow_not_ready and "ready" in parsed):
+                    code = str(parsed.get("error") or parsed.get("code") or "transport_failed")
+                    msg = str(parsed.get("message") or f"orca remote {subcommand} failed")
+                    if code == "conflict":
+                        raise ConflictError(msg)
+                    raise RemoteNodeError(code, msg, details=parsed)
+                return _unwrap_transport_error(parsed, allow_not_ready=allow_not_ready)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RemoteNodeError(
+                    "transport_failed",
+                    f"orca terminal {subcommand} wait/read failed: {exc}",
+                ) from exc
+            finally:
+                try:
+                    self.runner(
+                        [
+                            self.orca_bin,
+                            "terminal",
+                            "close",
+                            "--environment",
+                            self.node.orca_environment,
+                            "--terminal",
+                            term_handle,
+                            "--json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=10.0,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+
+        # Fallback for direct-JSON mock runners in unit tests
         for key in ("output", "stdout"):
             nested = parsed.get(key)
             if isinstance(nested, str) and nested.strip().startswith("{"):
@@ -1755,18 +1960,20 @@ class SshTransport(RemoteNodeTransport):
         *,
         allow_not_ready: bool = False,
     ) -> dict[str, Any]:
+        remote_argv = ["kapi"]
+        if self.node.db_path:
+            remote_argv.extend(["--db", self.node.db_path])
+        remote_argv.extend(["remote", subcommand, "--json"])
         cmd = [
             self.ssh_bin,
             "-o",
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
+            "--",
             self.node.ssh_target,
-            "kapi",
+            shlex.join(remote_argv),
         ]
-        if self.node.db_path:
-            cmd.extend(["--db", self.node.db_path])
-        cmd.extend(["remote", subcommand, "--json"])
 
         stdin_json = json.dumps(payload, ensure_ascii=True)
         try:
@@ -1845,7 +2052,7 @@ class KapiHttpTransport(RemoteNodeTransport):
         self,
         node: NodeConfig,
         *,
-        opener: Callable[..., Any] = urllib.request.urlopen,
+        opener: Callable[..., Any] = _default_http_open,
         env: Mapping[str, str] | None = None,
         timeout_sec: float = 30.0,
     ) -> None:
@@ -1924,7 +2131,9 @@ class KapiHttpTransport(RemoteNodeTransport):
             except json.JSONDecodeError:
                 parsed = {}
 
-        if status_code == 409:
+        if 300 <= status_code < 400:
+            raise RemoteNodeError("redirect_refused", f"HTTP {status_code} redirect refused on {path}")
+        if status_code == 409 and parsed.get("error") in (None, "", "conflict"):
             raise ConflictError(str(parsed.get("message") or parsed.get("error") or "HTTP 409 conflict"))
         if status_code >= 400 and not (allow_not_ready and "ready" in parsed):
             code = str(parsed.get("error") or f"http_{status_code}")
@@ -1970,6 +2179,22 @@ class KapiHttpTransport(RemoteNodeTransport):
         )
 
     def fetch_result(self, remote_goal_id: str, local_repo: Path) -> dict[str, Any]:
+        encoded_gid = urllib.parse.quote(remote_goal_id, safe="")
+        try:
+            exported = self._request_json("GET", f"/api/v1/goals/{encoded_gid}/bundle")
+            return _apply_fetched_result(
+                node=self.node,
+                remote_goal_id=remote_goal_id,
+                local_repo=local_repo,
+                expected_sha=str(exported.get("commit_sha") or ""),
+                goal_branch=str(exported.get("goal_branch") or ""),
+                bundle_b64=exported.get("bundle_b64"),
+                phase=exported.get("phase"),
+                verified=bool(exported.get("verified", False)),
+            )
+        except RemoteNodeError as exc:
+            if exc.code not in ("http_404", "not_found"):
+                raise
         st = self.status(remote_goal_id)
         latest_cp = st.get("latest_checkpoint") if isinstance(st.get("latest_checkpoint"), dict) else {}
         commit_sha = str(st.get("commit_sha") or latest_cp.get("commit_sha") or "").strip()
@@ -2048,6 +2273,7 @@ def submit_goal_to_node(
         "verify_config": str(verify_config or "").strip(),
         "test_cmd": str(test_cmd or "").strip(),
         "write_scopes": eff_scopes,
+        "source_node": os.uname().nodename if hasattr(os, "uname") else "local",
         "transport": node.transport,
     }
     digest = compute_submission_digest(payload_core)

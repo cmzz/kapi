@@ -556,9 +556,11 @@ def run_oracle(
         return reject(96, "git_diff_unreadable", violations=changed)
     allow_kapi_edits = bool((contract or {}).get("allow_kapi_source_edits"))
     if allow_kapi_edits:
-        repo_hint = (contract or {}).get("policy", {}).get("repo_root")
+        repo_hint = ((contract or {}).get("policy") or {}).get("repo_root")
         try:
-            contracts.assert_external_kapi_install(Path(repo_hint) if repo_hint else wt)
+            if repo_hint:
+                contracts.assert_external_kapi_install(Path(repo_hint))
+            contracts.assert_external_kapi_install(wt)
         except ValueError as exc:
             return reject(98, "oracle_tampering", violations=[str(exc)])
     violations = verify_protected_hashes(
