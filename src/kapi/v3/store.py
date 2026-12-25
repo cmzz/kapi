@@ -1768,7 +1768,7 @@ class KapiStore:
                         new_scopes = json.loads(trow["write_scopes_json"] or "[]")
                         for existing in code_inflight:
                             ex_scopes = json.loads(existing["write_scopes_json"] or "[]")
-                            if not merge_queue_v3.scopes_disjoint(new_scopes, ex_scopes):
+                            if not merge_queue_v3.scopes_allow_concurrent(new_scopes, ex_scopes):
                                 raise ConflictError(
                                     f"goal {goal_id} overlapping write_scopes block concurrent attempt"
                                 )

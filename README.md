@@ -10,7 +10,7 @@ Kapi is an open-source harness for AI coding agents. It reviews the spec before 
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v1.3.1"><img src="https://img.shields.io/badge/version-1.3.1-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/version-1.4.0-2563eb" alt="Version"></a>
   <a href="#first-class-orca-support"><img src="https://img.shields.io/badge/Orca-full%20support-0ea5e9" alt="Orca Support"></a>
   <a href="#dual-mode-execution-host-native-subagents--24x7-always-on"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="Always-On 0 Deps"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -337,8 +337,9 @@ To test whether multi-agent discussion beats solo work without hand-waving, `kap
 | --- | --- | --- |
 | **Dual review loops (spec + code) & `from-spec`** | Stable | `/kapi-spec` blind-rubric review + zero-friction `kapi goal from-spec` with `.kapi/verify.toml` & `observe` budget default |
 | **Seven-stage durable goals, crash recovery, oracle, scratchpad** | Stable | SQLite single-writer daemon, 3-fault-point recovery, `$KAPI_SCRATCH_DIR` auto-destruction, auth circuit-breaker, `goal amend-task` |
-| **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live native parallel subagent cards in AGY, Codex, Claude Code & Orca under full Kapi Zero-Trust verification |
-| **Always-On Control Plane (`kapi serve` / `service` / `notify`)** | Stable | Zero external deps; Mac Mini `launchd`/`systemd`, Transactional Outbox (`ntfy`/Lark/HMAC), authenticated Mobile Web UI |
+| **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live native 4-way parallel subagent cards in AGY, Codex, Claude Code & Orca (optimistic wildcard worktree concurrency + auto-archived `.patch` on reject) |
+| **Cross-Node Remote Goals (`kapi node` / `kapi remote`)** | Stable | Submit Goals from laptop to Mac Mini/VPS over `orca_paired`, `ssh`, or `http`, close lid, and `kapi goal fetch` verified commits by exact SHA |
+| **Always-On Control Plane (`kapi serve` / `service` / `notify`)** | Stable | Zero external deps; Mac Mini `launchd`/`systemd`, live background `SchedulerHeartbeat`, Transactional Outbox (`ntfy`/Lark/HMAC), Mobile Web UI |
 | **Multi-repo virtual workspaces (`kapi workspace`)** | Stable | Coordinated per-repo v3 Goals + simultaneous read-only cross-repo contract verification & Composite Checkpoints |
 | **Orca multi-harness parallelism and v3 merge queue** | Stable | Auto-activated in Orca terminals (`observe` + concurrency 2), disjoint-scope parallelism, serial rebase/oracle queue, session attach |
 | **Project Check Ratchet (`kapi checks`)** | Stable | 0-token Red-Before-Green mechanical checks, WAL atomic promotion into `.kapi/verify.toml`, Check-Tampering Gate v2 |
@@ -360,7 +361,7 @@ To test whether multi-agent discussion beats solo work without hand-waving, `kap
 | Self-evolution and controlled trials | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
 | Collaboration probes (`solo/relay/swarm`) | [docs/collaboration.md](docs/collaboration.md) |
 | Classic run workflow and CLI contract | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
-| Releases and roadmap | [GitHub Releases (v1.3.1)](https://github.com/cmzz/kapi/releases/tag/v1.3.1) · [docs/roadmap.md](docs/roadmap.md) |
+| Releases and roadmap | [GitHub Releases (v1.4.0)](https://github.com/cmzz/kapi/releases/tag/v1.4.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## Development
 

@@ -18,10 +18,10 @@ category: Workflow
 - **v1.2.0 Harness 临时沙盒与受控工具自由**：每个 Worker attempt 都会获得仓库外的临时工作区 `$KAPI_SCRATCH_DIR`（支持本机 `localhost` 回环起临时验证服务/代理，验收前自动强制销毁、绝不污染 Git 交付树）；本地 Codex Worker 可按需通过 `KAPI_CODEX_ALLOW_MCP` 放行局部工具 MCP（仅限 Worker，Verifier 保持纯净），Verifier 可通过 `KAPI_VERIFIER_EMPIRICAL=1` 启用 L2 只读实证沙盒；若合理重构既有测试（如 `@pytest.mark.parametrize`），可在提交信息声明 `Kapi-Test-Refactor: <原因>`，由异源 Verifier 进行语义裁决（不自动豁免、零信任不降级）。
 - **v1.3.0 双模式执行契约（前台原生 Subagent/Swarm 可视化 × 后台常驻抗合盖，全宿主统一）**：
   - **模式 1 · 前台交互 Host-Native Subagent / Swarm 模式（Antigravity / Codex / Claude Code 会话内强烈推荐）**：不要把整个 Goal 塞进一条阻塞的 `kapi daemon run` 黑盒命令里让界面只显示 `1 background command`！改为**宿主协调者在顶层驱动原生子 Agent**：
-    1. `kapi task next --goal-id "$GOAL_ID"` 查看当前 DAG 就绪且 `write_scopes` 不相交可并发的任务；
-    2. `kapi task checkout --goal-id "$GOAL_ID" --host "$HOST"` 原子预留租约、创建隔离 worktree 与 `$KAPI_SCRATCH_DIR`、注入只读 `.kapi-spec/` 快照并返回 `subagent_prompt`；
-    3. **用当前宿主的原生并发工具**（Antigravity 的 `invoke_subagent` / `swarm`、Codex 的原生 subagent、Claude Code 的 `Agent` / Agent Teams）把 `subagent_prompt` 派发给子 Agent 去 `worktree_path` 干活——用户 UI 上 100% 出现原生机器人子 Agent 卡片、实时 token 与并发进度！
-    4. 子 Agent 完成后，协调者运行 `kapi task submit --goal-id "$GOAL_ID" --attempt-id "$ATTEMPT_ID" --lease-token "$LEASE_TOKEN"`——Kapi 自动销毁 scratch、校验 `.git`/`.kapi-spec/`/`write_scopes`/`protected_paths`、独立干净检出跑 Oracle + 跨厂商只读复审 + 串行 Merge Queue 晋升（中断用 `kapi task abort`，长任务可调 `kapi task heartbeat`）。
+    1. `kapi task next --goal-id "$GOAL_ID"` 查看当前 DAG 就绪可并发任务（`v1.4.0` 起 `from-spec` 默认 `max_concurrency=4`，且对未显式限定 `write_scope:` 的通配 `["."]` 任务启用**乐观 Worktree 并发** + 串行 Merge Queue 自动 Rebase，仅对显式声明重叠 `write_scope:` 的任务保底串行；若某任务未放行，`blocked_ready_tasks` 会精确返回原因，**无需绕开 Kapi**）；
+    2. 对 `selectable_tasks` 中的**全部可并发任务同时**调用 `kapi task checkout --goal-id "$GOAL_ID" --task-id "$TID" --host "$HOST"` 原子预留租约、创建独立隔离 worktree 与 `$KAPI_SCRATCH_DIR`、注入只读 `.kapi-spec/` 快照并返回 `subagent_prompt`；
+    3. **用当前宿主的原生并发工具**（Antigravity 的 `invoke_subagent` / `swarm`、Codex 的原生 subagent、Claude Code 的 `Agent` / Agent Teams）并行派发所有子 Agent 去各自 `worktree_path` 干活——用户 UI 上 100% 出现原生多路并发子 Agent 卡片、实时 token 与并发进度！
+    4. 子 Agent 完成后，协调者运行 `kapi task submit --goal-id "$GOAL_ID" --attempt-id "$ATTEMPT_ID" --lease-token "$LEASE_TOKEN"`——Kapi 自动销毁 scratch、校验 `.git`/`.kapi-spec/`/`write_scopes`/`protected_paths`、独立干净检出跑 Oracle + 跨厂商只读复审 + 串行 Merge Queue 晋升（若封板或验收拒绝，清理 worktree 前会自动把未晋升 diff 归档为 `archived_patch` 供重试复用；中断用 `kapi task abort`，长任务可调 `kapi task heartbeat`）。
   - **模式 2 · 后台常驻抗合盖模式（Mac Mini / VPS / 过夜无人值守）**：
     - `kapi daemon run` 默认向 stderr 输出实时进度行（不再是 `Empty log` 黑盒），并在全宿主共享认证移动控制面 `kapi serve --bind <127.0.0.1|Tailscale IP> --port 8765 --init-token`；
     - 事务 Outbox 推送与失联告警：在 `~/.kapi/notify.toml` 或环境变量配置 `ntfy` / 飞书（Lark）HMAC Webhook / 通用 Webhook 与 `KAPI_HEARTBEAT_URL`，用 `kapi notify test` / `kapi notify status` / `kapi notify drain` 验证；

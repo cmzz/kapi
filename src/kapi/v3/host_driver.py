@@ -91,6 +91,96 @@ def _destroy_tracked_scratch(
     return ok
 
 
+_MAX_ARCHIVED_PATCH_BYTES = 2 * 1024 * 1024
+
+
+def _archive_rejected_patch(
+    db_path: str | Path,
+    goal_id: str,
+    attempt_id: str,
+    wt_path: Path | None,
+    *,
+    base_commit: str | None = None,
+    candidate_commit: str | None = None,
+    reason: str = "",
+) -> str | None:
+    """Best-effort atomic archival of a rejected/failed worktree diff before cleanup.
+
+    Saves a unified diff (`0o600`) under `<db_dir>/rejected-patches/` so retries can
+    inspect or `git apply` prior work instead of rewriting from scratch. Never raises
+    and never mutates the worktree.
+    """
+    if wt_path is None or not wt_path.is_dir():
+        return None
+    try:
+        chunks: list[str] = []
+        if candidate_commit:
+            p = _daemon._git_hermetic_worktree(["format-patch", "-1", "--stdout", candidate_commit], wt_path)
+            if p.returncode == 0 and p.stdout:
+                chunks.append(p.stdout)
+        elif base_commit:
+            p = _daemon._git_hermetic_worktree(["diff", "--binary", base_commit, "--"], wt_path)
+            if p.returncode == 0 and p.stdout:
+                chunks.append(p.stdout)
+        else:
+            p = _daemon._git_hermetic_worktree(["diff", "--binary", "HEAD", "--"], wt_path)
+            if p.returncode == 0 and p.stdout:
+                chunks.append(p.stdout)
+
+        # Also record untracked files (excluding Kapi's .kapi-spec snapshot) as unified diffs
+        untracked = _daemon._git_hermetic_worktree(
+            ["ls-files", "--others", "--exclude-standard"], wt_path
+        )
+        if untracked.returncode == 0 and untracked.stdout.strip():
+            for rel in sorted(untracked.stdout.splitlines()):
+                rel = rel.strip()
+                if not rel or rel.startswith(".kapi-spec/"):
+                    continue
+                target = wt_path / rel
+                if target.is_file() and not target.is_symlink():
+                    nd = _daemon._git_hermetic_worktree(
+                        ["diff", "--no-index", "--binary", "--", "/dev/null", str(target)],
+                        wt_path,
+                    )
+                    if nd.stdout:
+                        chunks.append(nd.stdout)
+
+        body = "\n".join(c for c in chunks if c)
+        if not body.strip():
+            return None
+        header = (
+            f"# Kapi rejected attempt patch\n"
+            f"# goal_id: {goal_id}\n"
+            f"# attempt_id: {attempt_id}\n"
+            f"# reason: {reason}\n\n"
+        )
+        raw = (header + body).encode("utf-8", errors="replace")
+        if len(raw) > _MAX_ARCHIVED_PATCH_BYTES:
+            raw = raw[:_MAX_ARCHIVED_PATCH_BYTES] + b"\n# [truncated at 2 MiB]\n"
+
+        safe_gid = "".join(c for c in str(goal_id) if c.isalnum() or c in ("-", "_")) or "goal"
+        safe_aid = "".join(c for c in str(attempt_id) if c.isalnum() or c in ("-", "_")) or "attempt"
+        patch_dir = Path(db_path).resolve().parent / "rejected-patches"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        out_path = patch_dir / f"{safe_gid}_{safe_aid}.patch"
+        fd, tmp_name = tempfile.mkstemp(prefix=".patch-", suffix=".tmp", dir=str(patch_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, out_path)
+            os.chmod(out_path, 0o600)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            return None
+        return str(out_path)
+    except Exception:
+        return None
+
+
 def _active_inflight_code_tasks(store: KapiStore, goal_id: str) -> list[dict[str, Any]]:
     tasks_by_id = {t["task_id"]: t for t in store.list_tasks(goal_id)}
     out: list[dict[str, Any]] = []
@@ -122,19 +212,22 @@ def list_ready_tasks(
     ready = store.list_ready_tasks(goal_id)
     inflight_code = _active_inflight_code_tasks(store, goal_id)
     cap = int(max_count) if max_count is not None else max(1, int(goal.get("max_concurrency") or 1))
-    selectable = _mq.select_parallel_ready_tasks(ready, inflight_code, max_concurrency=cap)
+    selectable, blocked_ready = _mq.explain_parallel_selection(
+        ready, inflight_code, max_concurrency=cap
+    )
     return {
         "ok": True,
         "goal_id": goal_id,
         "phase": goal["phase"],
         "revision": goal["revision"],
         "max_concurrency": int(goal.get("max_concurrency") or 1),
+        "optimistic_wildcards": True,
         "inflight_count": len(inflight_code),
         "ready_count": len(ready),
         "selectable_tasks": [
             {
                 "task_id": t["task_id"],
-                "task_key": t.get("task_key"),
+                "task_key": t.get("task_key") or t.get("item_key"),
                 "subject": t["subject"],
                 "kind": t.get("kind", "code"),
                 "write_scopes": t.get("write_scopes") or goal.get("contract", {}).get("write_scopes") or ["."],
@@ -142,6 +235,7 @@ def list_ready_tasks(
             }
             for t in selectable
         ],
+        "blocked_ready_tasks": blocked_ready,
     }
 
 
@@ -434,6 +528,14 @@ def submit_attempt(
         if not store.dispatch_owned(attempt_id, lease_token):
             raise ConflictError(f"attempt lease expired or revoked for {attempt_id}")
         if not _destroy_tracked_scratch(store.db_path, attempt_id, require_tracked=True):
+            archived_patch = _archive_rejected_patch(
+                store.db_path,
+                goal_id,
+                attempt_id,
+                wt_path,
+                base_commit=fresh_att.get("base_commit"),
+                reason="scratch_cleanup_failed",
+            )
             store.fail_attempt(
                 attempt_id=attempt_id,
                 reason="scratch_cleanup_failed",
@@ -447,11 +549,20 @@ def submit_attempt(
                 "attempt_id": attempt_id,
                 "action": "worker_failed",
                 "rejection_reason": "scratch_cleanup_failed",
+                "archived_patch": archived_patch,
             }
         try:
             _external._seal_external(store, store.get_goal(goal_id), fresh_att)
         except ValueError as exc:
             reason = str(exc) or "host_seal_rejected"
+            archived_patch = _archive_rejected_patch(
+                store.db_path,
+                goal_id,
+                attempt_id,
+                wt_path,
+                base_commit=fresh_att.get("base_commit"),
+                reason=reason,
+            )
             store.fail_attempt(
                 attempt_id=attempt_id,
                 reason=reason,
@@ -465,6 +576,7 @@ def submit_attempt(
                 "attempt_id": attempt_id,
                 "action": "worker_failed",
                 "rejection_reason": reason,
+                "archived_patch": archived_patch,
             }
 
     # 3. Verify & promote via battle-tested serial Merge Queue (handles rebase on sibling advance,
@@ -483,6 +595,17 @@ def submit_attempt(
         dispatch_fn=dispatch_fn,
     )
 
+    archived_patch: str | None = None
+    if final_att["status"] in ("rejected", "failed", "timed_out"):
+        archived_patch = _archive_rejected_patch(
+            store.db_path,
+            goal_id,
+            attempt_id,
+            wt_path,
+            base_commit=committed_att.get("base_commit"),
+            candidate_commit=final_att.get("candidate_commit") or committed_att.get("candidate_commit"),
+            reason=str(final_att.get("rejection_reason") or final_att["status"]),
+        )
     if final_att["status"] in ("verified", "rejected", "failed", "timed_out"):
         _daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
 
@@ -513,8 +636,10 @@ def submit_attempt(
         "action": action,
         "candidate_commit": final_att.get("candidate_commit"),
         "rejection_reason": final_att.get("rejection_reason"),
+        "archived_patch": archived_patch,
         "oracle_receipt": final_att.get("oracle_receipt"),
         "next_ready_tasks": ready_info["selectable_tasks"],
+        "blocked_ready_tasks": ready_info["blocked_ready_tasks"],
     }
 
 

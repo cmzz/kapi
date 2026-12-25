@@ -188,6 +188,57 @@ def parse_spec_tasks_dag(tasks_text: str, *, change: str) -> list[dict[str, Any]
     return [by_key[k] for k in topo_order]
 
 
+def compute_parallel_waves(
+    dag_tasks: list[dict[str, Any]],
+    *,
+    max_concurrency: int,
+) -> dict[str, Any]:
+    """Summarize topological parallel waves and diagnose any serialization bottlenecks."""
+    if not dag_tasks:
+        return {
+            "max_concurrency": max(1, int(max_concurrency or 1)),
+            "optimistic_wildcards": True,
+            "waves": [],
+            "max_wave_width": 0,
+            "serial_reasons": [],
+        }
+
+    depth: dict[str, int] = {}
+    for t in dag_tasks:
+        deps = [d for d in (t.get("depends_on") or []) if d in depth]
+        depth[t["task_key"]] = (max(depth[d] for d in deps) + 1) if deps else 1
+
+    grouped: dict[int, list[str]] = {}
+    for t in dag_tasks:
+        w = depth[t["task_key"]]
+        grouped.setdefault(w, []).append(t["task_key"])
+
+    waves = [
+        {"wave": w, "count": len(keys), "task_keys": keys}
+        for w, keys in sorted(grouped.items())
+    ]
+    max_wave_width = max((w["count"] for w in waves), default=0)
+    serial_reasons: list[str] = []
+    cap = max(1, int(max_concurrency or 1))
+    if cap <= 1 and max_wave_width > 1:
+        serial_reasons.append("max_concurrency=1_caps_parallel_waves")
+    if len(dag_tasks) > 1 and max_wave_width == 1:
+        sections = [t.get("section") or "" for t in dag_tasks]
+        if len(set(sections)) == len(dag_tasks):
+            serial_reasons.append(
+                "each_task_in_separate_section_wave_barrier: group independent tasks under the same markdown heading to run them in parallel"
+            )
+        else:
+            serial_reasons.append("linear_depends_on_chain")
+    return {
+        "max_concurrency": cap,
+        "optimistic_wildcards": True,
+        "waves": waves,
+        "max_wave_width": max_wave_width,
+        "serial_reasons": serial_reasons,
+    }
+
+
 def resolve_verification_plan(
     repo_root: Path,
     *,
@@ -477,7 +528,7 @@ def launch_from_spec(
         eff_rt = execution_runtime
         if eff_rt == "auto":
             eff_rt = "orca" if (env_probe["orca_terminal_present"] and env_probe["orca_cli_available"]) else "local"
-        eff_conc = max_concurrency if max_concurrency is not None else (2 if eff_rt == "orca" else 1)
+        eff_conc = max_concurrency if max_concurrency is not None else 4
         eff_gen, eff_ver, profiles = _effective_profiles(
             inspect_root, generator=generator, verifier=verifier, execution_runtime=eff_rt
         )
@@ -543,8 +594,14 @@ def launch_from_spec(
         "daily_budget_usd": daily_budget_usd,
         "scenarios_count": len(contract["scenario_ids"]),
         "tasks_count": len(dag_tasks),
+        "parallelism": compute_parallel_waves(dag_tasks, max_concurrency=eff_conc),
         "tasks": [
-            {"task_key": t["task_key"], "subject": t["subject"], "depends_on": t["depends_on"]}
+            {
+                "task_key": t["task_key"],
+                "subject": t["subject"],
+                "depends_on": t["depends_on"],
+                "write_scopes": t["write_scopes"] if t["write_scopes"] else eff_write_scopes,
+            }
             for t in dag_tasks
         ],
         "contract_digest": contract["contract_digest"],

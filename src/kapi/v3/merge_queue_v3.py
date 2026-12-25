@@ -120,6 +120,35 @@ def scopes_disjoint(scopes_a: list[str] | tuple[str, ...], scopes_b: list[str] |
     return True
 
 
+def is_wildcard_scopes(scopes: list[str] | tuple[str, ...]) -> bool:
+    """Return True when a task has no narrow write_scopes (empty or repo-wide wildcard `.`/`*`)."""
+    if not scopes:
+        return True
+    return any(not normalize_scope(s) for s in scopes)
+
+
+def scopes_allow_concurrent(
+    scopes_a: list[str] | tuple[str, ...],
+    scopes_b: list[str] | tuple[str, ...],
+    *,
+    optimistic_wildcards: bool = True,
+) -> bool:
+    """Return True when two code tasks may safely run concurrently in isolated worktrees.
+
+    - Tasks with explicit narrow scopes are checked strictly via ``scopes_disjoint`` so
+      two tasks explicitly targeting the same file or directory stay serialized.
+    - When ``optimistic_wildcards=True``, tasks with undeclared/wildcard scopes (``[]``
+      or ``["."]``) are allowed to run concurrently in isolated Git worktrees; the
+      serial Merge Queue enforces exact rebase/conflict detection, ``protected_paths``,
+      and independent Oracle verification.
+    """
+    if scopes_disjoint(scopes_a, scopes_b):
+        return True
+    if optimistic_wildcards and (is_wildcard_scopes(scopes_a) or is_wildcard_scopes(scopes_b)):
+        return True
+    return False
+
+
 def check_paths_against_task(
     paths: list[str],
     *,
@@ -188,38 +217,123 @@ def check_commit_write_scopes(
     )
 
 
+def explain_parallel_selection(
+    ready_tasks: list[dict[str, Any]],
+    inflight_code_tasks: list[dict[str, Any]],
+    *,
+    max_concurrency: int,
+    optimistic_wildcards: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Select ready tasks safe to run concurrently and explain why any remaining ready task was held."""
+    cap = max(1, int(max_concurrency or 1))
+    slots = cap - len(inflight_code_tasks)
+    if not ready_tasks:
+        return [], []
+    if slots <= 0:
+        blocked = [
+            {
+                "task_id": t.get("task_id"),
+                "task_key": t.get("task_key") or t.get("item_key"),
+                "reason": "concurrency_cap_reached",
+                "detail": f"inflight={len(inflight_code_tasks)} >= max_concurrency={cap}",
+            }
+            for t in ready_tasks
+        ]
+        return [], blocked
+    if cap == 1:
+        selected = [ready_tasks[0]]
+        blocked = [
+            {
+                "task_id": t.get("task_id"),
+                "task_key": t.get("task_key") or t.get("item_key"),
+                "reason": "concurrency_cap_reached",
+                "detail": "max_concurrency=1",
+            }
+            for t in ready_tasks[1:]
+        ]
+        return selected, blocked
+
+    selected: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    active_scopes: list[tuple[str, list[str]]] = [
+        (str(t.get("task_key") or t.get("item_key") or t.get("task_id") or "inflight"), list(t.get("write_scopes") or []))
+        for t in inflight_code_tasks
+    ]
+
+    for task in ready_tasks:
+        t_label = str(task.get("task_key") or task.get("item_key") or task.get("task_id") or "task")
+        if task.get("kind", "code") != "code":
+            if not active_scopes and not selected:
+                return [task], [
+                    {
+                        "task_id": other.get("task_id"),
+                        "task_key": other.get("task_key") or other.get("item_key"),
+                        "reason": "verification_exclusive",
+                        "detail": f"exclusive verification task {t_label} takes priority",
+                    }
+                    for other in ready_tasks
+                    if other is not task
+                ]
+            blocked.append(
+                {
+                    "task_id": task.get("task_id"),
+                    "task_key": task.get("task_key") or task.get("item_key"),
+                    "reason": "verification_exclusive",
+                    "detail": "verification/final task waits for in-flight code tasks to finish",
+                }
+            )
+            continue
+        if len(selected) >= slots:
+            blocked.append(
+                {
+                    "task_id": task.get("task_id"),
+                    "task_key": task.get("task_key") or task.get("item_key"),
+                    "reason": "concurrency_cap_reached",
+                    "detail": f"max_concurrency={cap}",
+                }
+            )
+            continue
+        t_scopes = list(task.get("write_scopes") or [])
+        if not active_scopes:
+            selected.append(task)
+            active_scopes.append((t_label, t_scopes))
+            continue
+        conflict_with = [
+            ex_label
+            for ex_label, existing in active_scopes
+            if not scopes_allow_concurrent(
+                t_scopes, existing, optimistic_wildcards=optimistic_wildcards
+            )
+        ]
+        if not conflict_with:
+            selected.append(task)
+            active_scopes.append((t_label, t_scopes))
+        else:
+            blocked.append(
+                {
+                    "task_id": task.get("task_id"),
+                    "task_key": task.get("task_key") or task.get("item_key"),
+                    "reason": "explicit_write_scope_overlap",
+                    "detail": f"overlaps declared write_scopes with {', '.join(conflict_with)}",
+                }
+            )
+    return selected, blocked
+
+
 def select_parallel_ready_tasks(
     ready_tasks: list[dict[str, Any]],
     inflight_code_tasks: list[dict[str, Any]],
     *,
     max_concurrency: int,
+    optimistic_wildcards: bool = True,
 ) -> list[dict[str, Any]]:
     """Select up to ``max_concurrency - len(inflight)`` ready tasks safe to run in parallel."""
-    cap = max(1, int(max_concurrency or 1))
-    slots = cap - len(inflight_code_tasks)
-    if slots <= 0 or not ready_tasks:
-        return []
-    if cap == 1:
-        return [ready_tasks[0]]
-
-    selected: list[dict[str, Any]] = []
-    active_scopes: list[list[str]] = [list(t.get("write_scopes") or []) for t in inflight_code_tasks]
-
-    for task in ready_tasks:
-        if len(selected) >= slots:
-            break
-        if task.get("kind", "code") != "code":
-            if not active_scopes and not selected:
-                return [task]
-            continue
-        t_scopes = list(task.get("write_scopes") or [])
-        if not active_scopes:
-            selected.append(task)
-            active_scopes.append(t_scopes)
-            continue
-        if all(scopes_disjoint(t_scopes, existing) for existing in active_scopes):
-            selected.append(task)
-            active_scopes.append(t_scopes)
+    selected, _blocked = explain_parallel_selection(
+        ready_tasks,
+        inflight_code_tasks,
+        max_concurrency=max_concurrency,
+        optimistic_wildcards=optimistic_wildcards,
+    )
     return selected
 
 

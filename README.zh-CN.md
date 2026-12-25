@@ -10,7 +10,7 @@ Kapi 是面向 AI 编程 Agent 的开源控制面与执行底座：写代码前�
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v1.3.1"><img src="https://img.shields.io/badge/version-1.3.1-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/version-1.4.0-2563eb" alt="Version"></a>
   <a href="#完整原生支持-orca"><img src="https://img.shields.io/badge/Orca-完整支持-0ea5e9" alt="Orca Support"></a>
   <a href="#双模式执行宿主原生-subagent--247-常驻抗合盖"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="Always-On 0 依赖"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -337,8 +337,9 @@ Kapi 提供**双轨自进化引擎**，分别解决「单项目确定性防线�
 | --- | --- | --- |
 | **双侧独立评审环（规格 + 代码）与 `from-spec`** | 稳定 | `/kapi-spec` 盲评语义评审 + 零摩擦 `kapi goal from-spec`（`.kapi/verify.toml` 锁定 + 默认 `observe` 预算） |
 | **7 阶段持久目标、崩溃恢复、独立 Oracle、沙盒** | 稳定 | SQLite 单写者守护、三故障点恢复、`$KAPI_SCRATCH_DIR` 自动销毁、鉴权熔断与 `goal amend-task` |
-| **宿主原生 Subagent / Swarm 驱动（`kapi task`）** | 稳定 | AGY / Codex / Claude Code / Orca 原生并发子 Agent 卡片可视化 + Kapi 零信任独立验收 |
-| **零依赖常驻控制面（`kapi serve` / `service` / `notify`）** | 稳定 | Mac Mini `launchd`/`systemd`、事务 Outbox（`ntfy`/飞书/HMAC）、认证 Mobile Web UI 与死人开关 |
+| **宿主原生 Subagent / Swarm 驱动（`kapi task`）** | 稳定 | AGY / Codex / Claude Code / Orca 原生 4 路并发子 Agent 卡片（乐观通配符 Worktree 并发 + 失败 diff `.patch` 自动归档） |
+| **跨节点远端目标执行（`kapi node` / `kapi remote`）** | 稳定 | 笔记本经 `orca_paired` / `ssh` / `http` 提单至 Mac Mini/VPS 24×7 自治执行，合盖离线，`kapi goal fetch` 精确 SHA 验签回拉 |
+| **零依赖常驻控制面（`kapi serve` / `service` / `notify`）** | 稳定 | Mac Mini `launchd`/`systemd`、后台保活 `SchedulerHeartbeat`、事务 Outbox（`ntfy`/飞书/HMAC）、认证 Mobile Web UI |
 | **多仓虚拟工作区（`kapi workspace`）** | 稳定 | 非 Git 目录协同多仓 Goal、跨仓只读契约联审与 Composite Checkpoint |
 | **Orca 异构多 Harness 并行与 v3 Merge Queue** | 稳定 | Orca 终端自动激活（`observe` + 2 并发）、不相交写范围并行、串行 rebase/Oracle 队列、断线 `attach` |
 | **项目检查棘轮（`kapi checks`）** | 稳定 | 0-Token Red-Before-Green 机械证伪、WAL 原子晋升进 `.kapi/verify.toml`、防弱化门禁 v2 |
@@ -360,7 +361,7 @@ Kapi 提供**双轨自进化引擎**，分别解决「单项目确定性防线�
 | 自我进化与对照试验 | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
 | 经典运行流与 CLI 契约 | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
-| 发布说明与路线图 | [GitHub Releases (v1.3.1)](https://github.com/cmzz/kapi/releases/tag/v1.3.1) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v1.4.0)](https://github.com/cmzz/kapi/releases/tag/v1.4.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 
