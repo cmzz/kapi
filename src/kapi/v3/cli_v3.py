@@ -99,8 +99,8 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gc.add_argument("--planner")
     p_gc.add_argument("--holdout-dir", help="Hold-out verification directory outside the repository")
     p_gc.add_argument("--verifier-review", choices=["off", "milestone", "always"])
-    p_gc.add_argument("--budget-policy", choices=["hard", "soft"],
-                      help="hard enforces pre-dispatch cap; soft settles actual CLI spend post-run")
+    p_gc.add_argument("--budget-policy", choices=["observe", "soft", "hard"],
+                      help="observe tracks spend without blocking (best for coding plans); soft settles post-run; hard enforces pre-dispatch cap")
     p_gc.add_argument("--runtime", dest="execution_runtime", choices=["auto", "local", "orca"], default=None,
                       help="Execution runtime: auto (default; auto-activates orca inside active Orca terminals), local, or orca")
     p_gc.add_argument("--max-concurrency", type=int, default=None,
@@ -122,7 +122,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gfs.add_argument("--generator", "--worker", dest="generator", default=None)
     p_gfs.add_argument("--verifier", default=None)
     p_gfs.add_argument("--verifier-review", choices=["off", "milestone", "always"], default="milestone")
-    p_gfs.add_argument("--budget-policy", choices=["soft", "hard"], default="soft")
+    p_gfs.add_argument("--budget-policy", choices=["observe", "soft", "hard"], default="observe")
     p_gfs.add_argument("--total-budget-usd", type=float, default=200.0)
     p_gfs.add_argument("--daily-budget-usd", type=float, default=100.0)
     p_gfs.add_argument("--max-rounds", type=int, default=100)
@@ -218,6 +218,8 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gr.add_argument("--add-rounds", type=int, default=0, help="Add extra rounds when resuming")
     p_gr.add_argument("--add-budget-usd", type=float, default=0.0, help="Increase total USD budget cap when resuming")
     p_gr.add_argument("--add-daily-budget-usd", type=float, default=0.0, help="Increase daily USD budget cap when resuming")
+    p_gr.add_argument("--budget-policy", choices=["observe", "soft", "hard"], default=None,
+                      help="Optionally switch budget policy when resuming (e.g. --budget-policy observe to unblock paused_budget)")
     p_gr.add_argument("--retry-failed", action="store_true", help="Reset failed tasks back to pending on resume")
     p_gr.set_defaults(handler=cmd_goal_resume, _cmd_path="goal resume")
 
@@ -398,7 +400,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_wsg.add_argument("--generator", "--worker", dest="generator", default=None)
     p_wsg.add_argument("--verifier", default=None)
     p_wsg.add_argument("--runtime", dest="execution_runtime", choices=["auto", "local", "orca"], default="auto")
-    p_wsg.add_argument("--budget-policy", choices=["soft", "hard"], default=None)
+    p_wsg.add_argument("--budget-policy", choices=["observe", "soft", "hard"], default=None)
     p_wsg.add_argument("--total-budget-usd", type=float, default=None)
     p_wsg.add_argument("--daily-budget-usd", type=float, default=None)
     p_wsg.add_argument("--skip-preflight", action="store_true")
@@ -854,6 +856,7 @@ def cmd_goal_resume(args: argparse.Namespace) -> None:
             retry_failed_tasks=args.retry_failed,
             add_total_budget_usd=args.add_budget_usd,
             add_daily_budget_usd=args.add_daily_budget_usd,
+            budget_policy=getattr(args, "budget_policy", None),
         )
         _io.emit({"ok": True, "goal": updated})
     except (NotFoundError, ConflictError, ValueError) as exc:

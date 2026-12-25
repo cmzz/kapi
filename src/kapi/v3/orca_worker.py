@@ -104,9 +104,9 @@ def resolve_effective_task_profile(
             f"Verifier profile ({ver.name}) violates cost-tier invariant (cheap/mimo forbidden for verification)"
         )
 
-    if goal.get("budget_policy", "hard") != "soft":
+    if goal.get("budget_policy", "hard") not in ("soft", "observe"):
         raise ValueError(
-            "Orca runtime requires explicit --budget-policy soft authorization"
+            "Orca runtime requires --budget-policy observe or --budget-policy soft authorization"
         )
 
     if goal.get("verifier_review_mode", "off") != "off":

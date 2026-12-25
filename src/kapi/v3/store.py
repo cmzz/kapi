@@ -571,8 +571,8 @@ class KapiStore:
     ) -> dict[str, Any]:
         if execution_runtime not in ("local", "orca"):
             raise ValueError("execution_runtime must be 'local' or 'orca'")
-        if execution_runtime == "orca" and budget_policy != "soft":
-            raise ValueError("execution_runtime='orca' requires budget_policy='soft'")
+        if execution_runtime == "orca" and budget_policy not in ("soft", "observe"):
+            raise ValueError("execution_runtime='orca' requires budget_policy='observe' or budget_policy='soft'")
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be an integer >= 1")
         if target_metric is not None and not math.isfinite(target_metric):
@@ -583,8 +583,8 @@ class KapiStore:
             raise ValueError("metric_direction must be 'higher' or 'lower'")
         if verifier_review_mode not in ("off", "milestone", "always"):
             raise ValueError("verifier_review_mode must be 'off', 'milestone', or 'always'")
-        if budget_policy not in ("hard", "soft"):
-            raise ValueError("budget_policy must be 'hard' or 'soft'")
+        if budget_policy not in ("hard", "soft", "observe"):
+            raise ValueError("budget_policy must be 'observe', 'soft', or 'hard'")
         if not (math.isfinite(total_budget_usd) and math.isfinite(daily_budget_usd)):
             raise ValueError("budget caps must be finite numbers")
         if total_budget_usd <= 0 or daily_budget_usd <= 0:
@@ -872,11 +872,14 @@ class KapiStore:
         retry_failed_tasks: bool = False,
         add_total_budget_usd: float = 0.0,
         add_daily_budget_usd: float = 0.0,
+        budget_policy: str | None = None,
     ) -> dict[str, Any]:
         if phase == "verified":
             raise ConflictError("completion requires independent verification")
         if phase not in VALID_GOAL_PHASES:
             raise ValueError(f"invalid goal phase: {phase}")
+        if budget_policy is not None and budget_policy not in ("hard", "soft", "observe"):
+            raise ValueError("budget_policy must be 'observe', 'soft', or 'hard'")
         if int(add_max_rounds) < 0:
             raise ValueError("add_max_rounds must be >= 0")
         if not (math.isfinite(add_total_budget_usd) and math.isfinite(add_daily_budget_usd)):
@@ -885,12 +888,13 @@ class KapiStore:
             raise ValueError("budget increments must be >= 0")
         with self._tx() as conn:
             now = _utc_now()
-            prior = conn.execute("SELECT phase FROM goals WHERE goal_id=?", (goal_id,)).fetchone()
+            prior = conn.execute("SELECT phase, budget_policy FROM goals WHERE goal_id=?", (goal_id,)).fetchone()
             if prior and prior["phase"] in ("verified","aborted"):
                 raise ConflictError("closed goal cannot be reactivated")
+            eff_bp = budget_policy if budget_policy is not None else (str(prior["budget_policy"]) if prior else "hard")
             if phase == "active":
                 grow = conn.execute(
-                    "SELECT phase, blocked_code, rounds_completed, max_rounds FROM goals WHERE goal_id = ?",
+                    "SELECT phase, blocked_code, rounds_completed, max_rounds, budget_policy FROM goals WHERE goal_id = ?",
                     (goal_id,),
                 ).fetchone()
                 if grow is not None:
@@ -900,10 +904,6 @@ class KapiStore:
                             f"cannot activate goal {goal_id} with rounds_completed={grow['rounds_completed']} "
                             f">= max_rounds={new_max}; pass add_max_rounds > 0"
                         )
-                    pending_bud = conn.execute(
-                        "SELECT 1 FROM human_approvals WHERE goal_id = ? AND kind = 'budget_increase' AND status = 'pending' LIMIT 1",
-                        (goal_id,),
-                    ).fetchone()
                     pending_blocker = self._pending_resume_blocker_in_conn(conn, goal_id)
                     if pending_blocker is not None:
                         baid, bkind = pending_blocker
@@ -915,21 +915,38 @@ class KapiStore:
                         raise ConflictError(
                             f"cannot resume goal {goal_id} with pending {bkind} approval ({baid}); decide it via `kapi goal approve` first"
                         )
-                    snap_act = self._budget_snapshot_in_conn(conn, goal_id, utc_day=_utc_day(now))
-                    if (
-                        pending_bud is not None
-                        or snap_act.total_committed_usd > snap_act.total_budget_usd + float(add_total_budget_usd) + 1e-9
-                        or snap_act.today_committed_usd > snap_act.daily_budget_usd + float(add_daily_budget_usd) + 1e-9
-                    ):
-                        raise ConflictError(
-                            f"cannot resume goal {goal_id} with pending budget_increase approval or over-cap spend"
+                    if eff_bp == "observe":
+                        conn.execute(
+                            """
+                            UPDATE human_approvals
+                            SET status = 'approved',
+                                decision_note = 'auto-resolved: switched goal to budget_policy=observe',
+                                decided_at = ?
+                            WHERE goal_id = ? AND kind = 'budget_increase' AND status = 'pending'
+                            """,
+                            (now, goal_id),
                         )
+                    else:
+                        pending_bud = conn.execute(
+                            "SELECT 1 FROM human_approvals WHERE goal_id = ? AND kind = 'budget_increase' AND status = 'pending' LIMIT 1",
+                            (goal_id,),
+                        ).fetchone()
+                        snap_act = self._budget_snapshot_in_conn(conn, goal_id, utc_day=_utc_day(now))
+                        if (
+                            pending_bud is not None
+                            or snap_act.total_committed_usd > snap_act.total_budget_usd + float(add_total_budget_usd) + 1e-9
+                            or snap_act.today_committed_usd > snap_act.daily_budget_usd + float(add_daily_budget_usd) + 1e-9
+                        ):
+                            raise ConflictError(
+                                f"cannot resume goal {goal_id} with pending budget_increase approval or over-cap spend"
+                            )
             prev_phase = str(grow["phase"]) if (phase == "active" and grow is not None) else ""
             prev_blocked_code = str(grow["blocked_code"] or "") if (phase == "active" and grow is not None) else ""
             cur = conn.execute(
                 """
                 UPDATE goals
                 SET phase = ?, blocked_code = ?, blocked_message = ?,
+                    budget_policy = COALESCE(?, budget_policy),
                     max_rounds = max_rounds + ?,
                     total_budget_usd = total_budget_usd + ?,
                     daily_budget_usd = daily_budget_usd + ?,
@@ -941,6 +958,7 @@ class KapiStore:
                     phase,
                     blocked_code,
                     blocked_message,
+                    budget_policy,
                     int(add_max_rounds),
                     float(add_total_budget_usd),
                     float(add_daily_budget_usd),
@@ -2298,7 +2316,7 @@ class KapiStore:
         """Settle free work first. A new day alone never resolves an actual overrun."""
         goal_id = self._series_ids_in_conn(conn, goal_id)[-1]
         goal = conn.execute("SELECT * FROM goals WHERE goal_id=?", (goal_id,)).fetchone()
-        if goal is None or goal["phase"] == "aborted":
+        if goal is None or goal["phase"] == "aborted" or goal["budget_policy"] == "observe":
             return
         snap = self._budget_snapshot_in_conn(conn, goal_id, _utc_day(now))
         if continuity.classify(snap, 0) == "budget_cap_exceeded":
@@ -2852,11 +2870,17 @@ class KapiStore:
             ).fetchone()
             if arow is None:
                 raise NotFoundError(f"attempt not found: {attempt_id}")
+            gbp_row = conn.execute(
+                "SELECT budget_policy FROM goals WHERE goal_id = ?", (arow["goal_id"],)
+            ).fetchone()
+            is_observe_goal = bool(gbp_row and gbp_row["budget_policy"] == "observe")
             if arow["status"] in ("verified", "rejected", "failed", "timed_out", "committed", "verifying"):
                 # If a late worker reports higher known spend OR a per-attempt budget violation
                 # (even if recovery already settled a larger reservation), record delta & enforce rejection.
                 reason_l = (reason or "").lower()
-                if budget_violation is not None:
+                if is_observe_goal:
+                    is_per_attempt_budget = False
+                elif budget_violation is not None:
                     is_per_attempt_budget = bool(budget_violation)
                 else:
                     is_per_attempt_budget = (
@@ -2955,7 +2979,7 @@ class KapiStore:
                     snap_over.total_committed_usd > snap_over.total_budget_usd + 1e-9
                     or snap_over.today_committed_usd > snap_over.daily_budget_usd + 1e-9
                 )
-                if is_per_attempt_budget or (late_delta_added and over_goal_cap):
+                if not is_observe_goal and (is_per_attempt_budget or (late_delta_added and over_goal_cap)):
                     conn.execute(
                         "UPDATE attempts SET rejection_reason = 'budget_cap_exceeded', updated_at = ? WHERE attempt_id = ?",
                         (now, attempt_id),
@@ -3249,7 +3273,9 @@ class KapiStore:
                         ),
                     )
             reason_l_norm = (reason or "").lower()
-            if budget_violation is not None:
+            if is_observe_goal:
+                is_norm_budget_viol = False
+            elif budget_violation is not None:
                 is_norm_budget_viol = bool(budget_violation)
             else:
                 is_norm_budget_viol = (
@@ -3749,6 +3775,8 @@ class KapiStore:
         release_tag = f"release:{reservation_id}"
         with self._tx() as conn:
             now = _utc_now()
+            aux_gbp = conn.execute("SELECT budget_policy FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            aux_is_observe = bool(aux_gbp and aux_gbp["budget_policy"] == "observe")
             res_row = conn.execute(
                 "SELECT amount_usd, utc_day, note FROM budget_ledger WHERE goal_id = ? AND attempt_id IS NULL AND entry_id = ? AND entry_type = 'reserve' LIMIT 1",
                 (goal_id, reservation_id),
@@ -3831,7 +3859,7 @@ class KapiStore:
                                 now,
                             ),
                         )
-                if budget_violation:
+                if budget_violation and not aux_is_observe:
                     self._record_budget_violation_approval_in_conn(
                         conn,
                         goal_id=goal_id,
@@ -3929,7 +3957,7 @@ class KapiStore:
                 )
                 if evidence_review_record is None:
                     verdict_applied = cur_or.rowcount == 1
-            if budget_violation:
+            if budget_violation and not aux_is_observe:
                 self._record_budget_violation_approval_in_conn(
                     conn,
                     goal_id=goal_id,
@@ -4116,6 +4144,8 @@ class KapiStore:
     ) -> None:
         if goal["wait_kind"] or self._pending_approval(conn, goal["goal_id"]):
             raise ConflictError("goal is waiting for a budget recheck or approval")
+        if goal["budget_policy"] == "observe":
+            return
         reason = continuity.classify(snap, required)
         if reason != "available":
             exc = ConflictError if dispatching else BudgetExceededError
@@ -4185,6 +4215,8 @@ class KapiStore:
                 if not owned:
                     return {**result, "action": "conflict", "reason": "review_lease_lost"}
             snap = self._budget_snapshot_in_conn(conn, goal_id, _utc_day(now))
+            if goal["budget_policy"] == "observe":
+                return {**result, "action": "observe_noop", "reason": "budget_policy_observe"}
             code = continuity.classify(snap, estimated_needed_usd)
             if code == "available":
                 return {**result, "action": "conflict", "reason": "budget_changed"}
@@ -4220,7 +4252,7 @@ class KapiStore:
             if goal is None or self._pending_approval(conn, goal_id):
                 return False
             snap = self._budget_snapshot_in_conn(conn, goal_id, _utc_day(now))
-            code = continuity.classify(snap, goal["wait_required_usd"])
+            code = "available" if goal["budget_policy"] == "observe" else continuity.classify(snap, goal["wait_required_usd"])
             if code == "inflight" or self._has_open_auxiliary_reservation_in_conn(conn, goal_id):
                 return False
             if code not in ("available", "daily"):
@@ -4344,7 +4376,7 @@ class KapiStore:
                     return out
                 raise ConflictError(f"approval {approval_id} already decided ({row['status']})")
             orig_goal_row = conn.execute(
-                "SELECT phase, blocked_code, revision FROM goals WHERE goal_id = ?", (row["goal_id"],)
+                "SELECT phase, blocked_code, revision, budget_policy FROM goals WHERE goal_id = ?", (row["goal_id"],)
             ).fetchone()
             if expected_revision is not None:
                 if orig_goal_row is None or int(orig_goal_row["revision"]) != int(expected_revision):
@@ -4379,8 +4411,12 @@ class KapiStore:
                         )
                     snap_dec = self._budget_snapshot_in_conn(conn, row["goal_id"], utc_day=_utc_day(now))
                     if (
-                        snap_dec.total_committed_usd > snap_dec.total_budget_usd + float(add_total_budget_usd) + 1e-9
-                        or snap_dec.today_committed_usd > snap_dec.daily_budget_usd + float(add_daily_budget_usd) + 1e-9
+                        orig_goal_row is not None
+                        and orig_goal_row["budget_policy"] != "observe"
+                        and (
+                            snap_dec.total_committed_usd > snap_dec.total_budget_usd + float(add_total_budget_usd) + 1e-9
+                            or snap_dec.today_committed_usd > snap_dec.daily_budget_usd + float(add_daily_budget_usd) + 1e-9
+                        )
                     ):
                         raise ConflictError(
                             f"cannot resume goal {row['goal_id']} while committed spend still exceeds budget cap"

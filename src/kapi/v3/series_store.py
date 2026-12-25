@@ -111,8 +111,8 @@ def validate_successor(
     budget_policy_ok = (
         budget_policy == parent["budget_policy"]
         or (
-            budget_policy == "soft"
-            and parent["budget_policy"] == "hard"
+            budget_policy in ("soft", "observe")
+            and parent["budget_policy"] in ("hard", "soft")
             and (contract.get("policy") or {}).get("execution_runtime") == "orca"
         )
     )

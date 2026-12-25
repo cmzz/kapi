@@ -11,9 +11,9 @@ Eliminates the multi-step friction that previously caused agents/users to bypass
    (serializing ALL detected checks via `--checks-json`), compiling an honest
    `coverage_mode = "command_gate"` contract bound to exact `required_recipe_ids`.
 3. Runs Fail-Closed preflight before creating/starting the goal.
-4. Defaults to effectiveness-first soft observability budget (`budget_policy="soft"`,
-   `total=200.0`, `daily=100.0`), canonical strong profiles (`claude` / `codex`),
-   and auto-activates Orca inside active Orca terminals.
+4. Defaults to track-only observability budget (`budget_policy="observe"`,
+   recording token/USD spend without blocking work on coding-plan subscriptions),
+   canonical strong profiles (`claude` / `codex`), and auto-activates Orca inside active Orca terminals.
 """
 
 from __future__ import annotations
@@ -342,7 +342,7 @@ def launch_from_spec(
     generator: str | None = None,
     verifier: str | None = None,
     verifier_review: str = "milestone",
-    budget_policy: str = "soft",
+    budget_policy: str = "observe",
     total_budget_usd: float = DEFAULT_EFFECTIVENESS_TOTAL_USD,
     daily_budget_usd: float = DEFAULT_EFFECTIVENESS_DAILY_USD,
     max_rounds: int = 100,

@@ -10,8 +10,8 @@ category: Workflow
 
 ## 0. 零摩擦快捷入口（推荐：单仓 `from-spec` 与多仓 `workspace`）
 
-- **单仓 OpenSpec 变更**：若仓库已冻结 `openspec/changes/$CHANGE/`，直接运行 `kapi goal from-spec --host "$HOST" --change "$CHANGE"` 查看一屏预览（自动解析 `tasks.md` DAG、按 `.kapi/verify.toml` → `.kapi/config.toml` `[verify]` → 项目测试栈自动采用验收命令并 SHA-256 锁定、以诚实 `command_gate` + 只读沙盒异源审查启动，默认强模型异源 `claude` + `codex` 与效果优先软观测预算 `soft / $200 / $100`）；确认后加 `--yes`（或 `--run`）一键建目标、导任务并启动。
-- **严禁多余盘问与手写 Oracle**：当仓库已有 `.kapi/verify.toml`、`.kapi/config.toml` `[verify]` 或标准测试命令时，**禁止**退回旧版 `kapi goal create --verifier-cmd` 触发 `oracle_describe_failed:1` 或要求用户手写 v2 Oracle 脚本，也**禁止**就 `--budget-policy soft` / 小额预算微调反复追问用户——直接以 `from-spec` 一屏预览交付确认即可。
+- **单仓 OpenSpec 变更**：若仓库已冻结 `openspec/changes/$CHANGE/`，直接运行 `kapi goal from-spec --host "$HOST" --change "$CHANGE"` 查看一屏预览（自动解析 `tasks.md` DAG、按 `.kapi/verify.toml` → `.kapi/config.toml` `[verify]` → 项目测试栈自动采用验收命令并 SHA-256 锁定、以诚实 `command_gate` + 只读沙盒异源审查启动，默认强模型异源 `claude` + `codex` 与**只记录不阻断预算 `observe`**，彻底避免 coding plan 订阅被单次 `$0.36` 或日/总预算上限卡死；若历史旧 Goal 处于 `paused_budget`，可直接 `kapi goal resume --goal-id "$GOAL_ID" --budget-policy observe` 一键放行）；确认后加 `--yes`（或 `--run`）一键建目标、导任务并启动。
+- **严禁多余盘问与手写 Oracle**：当仓库已有 `.kapi/verify.toml`、`.kapi/config.toml` `[verify]` 或标准测试命令时，**禁止**退回旧版 `kapi goal create --verifier-cmd` 触发 `oracle_describe_failed:1` 或要求用户手写 v2 Oracle 脚本，也**禁止**就预算策略/小额预算上限反复追问用户——默认 `observe` 只记账不限流，直接以 `from-spec` 一屏预览交付确认即可（仅当用户明确要求硬/软封顶时传 `--budget-policy soft|hard`）。
 - **非 Git 多仓虚拟项目**：若当前目录包含多个独立或软链 Git 仓库（如前后端分离项目），优先使用 `kapi workspace init` / `kapi workspace status` / `kapi workspace goal --change "$CHANGE" --yes` / `kapi workspace verify` / `kapi workspace digest`。每个子仓跑独立 v3 Goal，终验时同时只读挂载全部子仓的不可变候选提交做跨仓契约审查并写入 Composite Checkpoint。
 - **强制路由原则**：只要已有冻结 OpenSpec 且进入多轮或过夜无人值守实施，一律进入 `kapi goal from-spec` 或 `kapi workspace goal`，禁止退回裸 subagent 手工编排。
 - **启动前 Live 鉴权自检**：创建或启动前确认实际执行端 OAuth/API 可用（例如执行端若为 `claude` / `codex`，不轻信静态二进制存在）；若运行时仍遇鉴权/配额 0-token 秒挂，Kapi 会自动熔断为 `needs_human`（`worker_<auth_code>`，不烧重试次数与预留额）。

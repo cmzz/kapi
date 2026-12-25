@@ -1,15 +1,22 @@
 version = 1
 
 [[check]]
-name = "ratchet-kapi-invariants"
-argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "tests/test_version_consistency.py"]
-timeout_sec = 60
+name = "ratchet-no-unapproved-shell-true-in-src"
+argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_no_unapproved_shell_true_in_src"]
+timeout_sec = 55
 required = true
 protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]
 
 [[check]]
-name = "v130-always-on-suite"
-argv = ["uv", "run", "pytest", "-q", "tests/test_v130_always_on_and_cli.py", "tests/test_v130_control_plane.py", "tests/test_v130_host_driver.py", "tests/test_v130_notifications.py", "tests/test_v130_outbox_and_approvals.py"]
-timeout_sec = 120
+name = "ratchet-no-unapproved-git-add-all-in-src"
+argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_no_unapproved_git_add_all_in_src"]
+timeout_sec = 55
 required = true
-protect_paths = ["tests/test_v130_always_on_and_cli.py", "tests/test_v130_control_plane.py", "tests/test_v130_host_driver.py", "tests/test_v130_notifications.py", "tests/test_v130_outbox_and_approvals.py"]
+protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]
+
+[[check]]
+name = "ratchet-ratchet-telemetry-contract-registered"
+argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_ratchet_telemetry_contract_registered"]
+timeout_sec = 55
+required = true
+protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]

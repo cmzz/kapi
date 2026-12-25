@@ -360,10 +360,10 @@ def routing(
             f"Verifier profile ({ver.name}) violates cost-tier invariant (cheap/mimo forbidden)"
         )
     if execution_runtime == "orca":
-        if budget_policy != "soft":
+        if budget_policy not in ("soft", "observe"):
             raise ValueError(
                 "Orca runtime cannot enforce hard provider limits. "
-                "Explicitly authorize --budget-policy soft."
+                "Explicitly authorize --budget-policy observe or --budget-policy soft."
             )
         from . import orca_client, orca_worker
 
@@ -376,7 +376,7 @@ def routing(
         )
     readonly_reviewer = False
     if review != "off":
-        if coverage_mode == "command_gate" or budget_policy == "soft":
+        if coverage_mode == "command_gate" or budget_policy in ("soft", "observe"):
             from . import readonly_review as _ro_review
 
             if _ro_review.supports_readonly_review(ver):
@@ -410,8 +410,8 @@ def validate_task_profile(goal: dict, generator: str, profiles: dict) -> dict:
     if goal.get("execution_runtime", "local") != "orca":
         raise ValueError("per-task --generator override is currently supported only on --runtime orca goals")
     gen, ver = router.assert_cross_vendor(generator, goal["verifier_profile"], profiles)
-    if goal.get("budget_policy") != "soft":
-        raise ValueError("Orca runtime requires --budget-policy soft")
+    if goal.get("budget_policy") not in ("soft", "observe"):
+        raise ValueError("Orca runtime requires --budget-policy observe or --budget-policy soft")
     if ver.tier == "cheap" or router.infer_underlying_vendor(ver) == "xiaomi":
         raise router.CrossVendorViolationError(
             f"Verifier profile ({ver.name}) violates cost-tier invariant"

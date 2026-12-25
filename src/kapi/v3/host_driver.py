@@ -155,10 +155,10 @@ def _resolve_worker_and_verifier(
     repo_root = Path(goal["repo_root"])
     eff_profiles = profiles if profiles is not None else _router.load_goal_profiles(repo_root)
     bpol = str(goal.get("budget_policy") or "hard")
-    if bpol != "soft":
+    if bpol not in ("soft", "observe"):
         raise ValueError(
             "host_native subagent checkout cannot enforce hard provider limits; "
-            "explicitly authorize --budget-policy soft on the goal"
+            "explicitly authorize --budget-policy observe or --budget-policy soft on the goal"
         )
     gen_name = (worker_profile or task.get("generator_profile") or goal["generator_profile"]).strip()
     gen_p = _router.resolve_profile(gen_name, eff_profiles)

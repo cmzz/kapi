@@ -41,9 +41,9 @@ def _profile(goal, profiles):
     if (
         gen.name != "zcode"
         or gen.adapter != "handoff"
-        or goal["budget_policy"] != "soft"
+        or goal["budget_policy"] not in ("soft", "observe")
         or not router.check_profile_readiness(
-            gen, role="handoff", budget_policy="soft"
+            gen, role="handoff", budget_policy=goal["budget_policy"]
         )["ready"]
         or not rev_ok
     ):
@@ -360,7 +360,7 @@ def recover_thread(store, goal, att, profiles=None) -> bool:
             attempt_id=aid,
             session_path=path,
             timeout_sec=max(0, att["lease_expires_at"] - time.time()),
-            max_budget_usd=att["reserved_usd"],
+            max_budget_usd=None if goal.get("budget_policy") == "observe" else att["reserved_usd"],
         )
     except (ValueError, router.RouterError, OSError, subprocess.SubprocessError):
         store.fail_attempt(

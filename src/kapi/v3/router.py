@@ -791,8 +791,10 @@ def supports_tool_free(profile: ModelProfile) -> bool:
 
 
 def profile_allowed_for_budget_policy(profile: ModelProfile, budget_policy: str = "hard") -> bool:
-    if budget_policy not in ("hard", "soft"):
+    if budget_policy not in ("hard", "soft", "observe"):
         return False
+    if budget_policy == "observe":
+        return profile.adapter in ("openai_compat", "cli", "handoff")
     if profile.adapter == "openai_compat":
         if profile.reservation_usd is not None:
             return False
@@ -923,6 +925,7 @@ def dispatch_profile(
     timeout_sec: int = 600,
     enable_tools: bool = True,
     max_budget_usd: float | None = None,
+    enforce_budget_cap: bool = True,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     http_opener: Callable[..., Any] = urllib.request.urlopen,
     progress_callback: Callable[[], bool] | None = None,
@@ -964,6 +967,7 @@ def dispatch_profile(
             http_opener=http_opener,
             enable_tools=enable_tools,
             max_budget_usd=max_budget_usd,
+            enforce_budget_cap=enforce_budget_cap,
             progress_callback=progress_callback,
             scratch_dir=scratch_dir,
         )
@@ -7764,6 +7768,7 @@ def _dispatch_openai_compat(
     max_tool_turns: int = 48,
     enable_tools: bool = True,
     max_budget_usd: float | None = None,
+    enforce_budget_cap: bool = True,
     progress_callback: Callable[[], bool] | None = None,
     scratch_dir: Path | None = None,
 ) -> ExecutionResult:
@@ -7827,7 +7832,9 @@ def _dispatch_openai_compat(
     tools_bytes = len(json.dumps(_NATIVE_TOOL_SCHEMAS, ensure_ascii=False).encode("utf-8")) if enable_tools else 0
     final_content = ""
     deadline = time.monotonic() + float(timeout_sec)
-    if max_budget_usd is not None:
+    if not enforce_budget_cap:
+        budget_cap = -1.0
+    elif max_budget_usd is not None:
         raw_cap = float(max_budget_usd)
         budget_cap = raw_cap if math.isfinite(raw_cap) else 0.0
     else:
@@ -8346,7 +8353,7 @@ def _dispatch_openai_compat(
         delta_msg_bytes = max(0, msg_bytes - prev_msg_bytes) if turn_idx > 0 else 0
         est_next_in_tok = max(msg_bytes, last_turn_in_tok + delta_msg_bytes)
         prev_msg_bytes = msg_bytes
-        if profile_is_paid(profile):
+        if profile_is_paid(profile) and budget_cap >= 0:
             accrued = max(estimate_cost_usd(profile, conserv_in_tok, conserv_out_tok), _known_cost())
             est_in_cost = (est_next_in_tok / 1_000_000.0) * _max_input_usd_per_1m(profile)
             remaining_usd = budget_cap - accrued - est_in_cost

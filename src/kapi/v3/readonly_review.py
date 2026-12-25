@@ -259,7 +259,7 @@ def is_reviewer_eligible(
     """
     cov_mode = (goal.get("contract") or {}).get("coverage_mode", "strict_v2")
     bpol = goal.get("budget_policy", "hard")
-    soft_budget = bpol == "soft"
+    soft_budget = bpol in ("soft", "observe")
     if (
         (cov_mode == "command_gate" or soft_budget)
         and is_default_dispatch

@@ -289,7 +289,7 @@ def detect_workspace(start_dir: Path | None = None, *, walk_ancestors: bool = Tr
                 config_source="auto-discovered",
                 repos=tuple(discovered),
                 defaults={
-                    "budget_policy": "soft",
+                    "budget_policy": "observe",
                     "total_budget_usd": from_spec.DEFAULT_EFFECTIVENESS_TOTAL_USD,
                     "daily_budget_usd": from_spec.DEFAULT_EFFECTIVENESS_DAILY_USD,
                     "verifier_review": "milestone",
@@ -319,7 +319,7 @@ def init_workspace(
         f'name = {json.dumps(ws_name)}',
         "",
         "[defaults]",
-        'budget_policy = "soft"',
+        'budget_policy = "observe"',
         f"total_budget_usd = {from_spec.DEFAULT_EFFECTIVENESS_TOTAL_USD}",
         f"daily_budget_usd = {from_spec.DEFAULT_EFFECTIVENESS_DAILY_USD}",
         'verifier_review = "milestone"',
@@ -664,7 +664,7 @@ def launch_workspace_goal(
     if cfg is None:
         raise WorkspaceError(f"workspace_not_detected:{workspace_dir}")
 
-    eff_bp = budget_policy or str(cfg.defaults.get("budget_policy", "soft"))
+    eff_bp = budget_policy or str(cfg.defaults.get("budget_policy", "observe"))
     eff_total = float(total_budget_usd if total_budget_usd is not None else cfg.defaults.get("total_budget_usd", from_spec.DEFAULT_EFFECTIVENESS_TOTAL_USD))
     eff_daily = float(daily_budget_usd if daily_budget_usd is not None else cfg.defaults.get("daily_budget_usd", from_spec.DEFAULT_EFFECTIVENESS_DAILY_USD))
     eff_review = str(cfg.defaults.get("verifier_review", "milestone"))

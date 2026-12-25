@@ -95,7 +95,7 @@ def test_from_spec_preview_and_launch_honest_command_gate(tmp_path: Path):
     assert prev["ok"] is True
     assert prev["mode"] == "preview"
     assert prev["preview"]["coverage_mode"] == "command_gate"
-    assert prev["preview"]["budget_policy"] == "soft"
+    assert prev["preview"]["budget_policy"] == "observe"
     assert prev["preview"]["total_budget_usd"] == 200.0
     assert prev["preview"]["daily_budget_usd"] == 100.0
     assert prev["preview"]["tasks_count"] == 3  # 3 pending, 1 [x] skipped

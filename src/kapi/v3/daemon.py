@@ -2434,11 +2434,14 @@ def _autonomous_replan_with_cost(
                 init_proc = _git(["init", "-q"], scratch)
                 if init_proc is not None and getattr(init_proc, "returncode", 0) != 0:
                     return [], 0.0, False, ""
+            is_observe_plan = goal.get("budget_policy") == "observe"
             kwargs: dict[str, Any] = {"prompt": prompt, "cwd": scratch}
             if _dispatch_accepts_kw(dispatch_fn, "enable_tools"):
                 kwargs["enable_tools"] = False
             if _dispatch_accepts_kw(dispatch_fn, "max_budget_usd"):
-                kwargs["max_budget_usd"] = eff_cap
+                kwargs["max_budget_usd"] = None if is_observe_plan else eff_cap
+            if is_observe_plan and _dispatch_accepts_kw(dispatch_fn, "enforce_budget_cap"):
+                kwargs["enforce_budget_cap"] = False
             if reservation_created_at is not None:
                 rem_ttl = int(590 - (time.time() - float(reservation_created_at)))
                 if rem_ttl <= 5:
@@ -2480,11 +2483,13 @@ def _autonomous_replan_with_cost(
     usage_src = _router.resolve_exec_usage_source_for_store(res, actual_usd=actual_usd)
     err_str = (res.error or "") if res is not None else ""
     err_l = err_str.lower()
-    is_budget_viol = res is not None and (
-        "budget cap exceeded" in err_l
-        or "budget cap reached" in err_l
-        or "exceeded max_budget_usd" in err_l
-        or (actual_usd is not None and actual_usd > eff_cap + 1e-9)
+    is_budget_viol = False if goal.get("budget_policy") == "observe" else (
+        res is not None and (
+            "budget cap exceeded" in err_l
+            or "budget cap reached" in err_l
+            or "exceeded max_budget_usd" in err_l
+            or (actual_usd is not None and actual_usd > eff_cap + 1e-9)
+        )
     )
     proposed_tasks = (
         _parse_replan_tasks(res.output)
@@ -3162,13 +3167,16 @@ def _run_independent_evidence_review(
     verdict_applied = True
     aux_usage_src: str | None = ""
     try:
+        is_observe_rev = fresh_goal.get("budget_policy") == "observe"
         caller_cap = _extract_bound_kw(dispatch_fn, "max_budget_usd")
         eff_cap = max(0.0, min(float(caller_cap), est_usd)) if caller_cap is not None else est_usd
         with tempfile.TemporaryDirectory(prefix="kapi-evidence-review-") as review_dir:
             review_path = Path(review_dir)
             kw: dict[str, Any] = {"prompt": review_prompt, "cwd": review_path, "enable_tools": False}
             if _dispatch_accepts_kw(dispatch_fn, "max_budget_usd"):
-                kw["max_budget_usd"] = eff_cap
+                kw["max_budget_usd"] = None if is_observe_rev else eff_cap
+            if is_observe_rev and _dispatch_accepts_kw(dispatch_fn, "enforce_budget_cap"):
+                kw["enforce_budget_cap"] = False
             if _dispatch_accepts_kw(dispatch_fn, "timeout_sec"):
                 caller_to = _extract_bound_kw(dispatch_fn, "timeout_sec")
                 kw["timeout_sec"] = max(1, min(int(caller_to), 120)) if caller_to is not None else 120
@@ -3275,7 +3283,7 @@ def _run_independent_evidence_review(
                         aux_actual_usd = 0.0
                         aux_budget_viol = False
                         aux_usage_src = ""
-                        if any(
+                        if not is_observe_rev and any(
                             tok in err_lower
                             for tok in (
                                 "budget cap",
@@ -3305,7 +3313,7 @@ def _run_independent_evidence_review(
                             {"verifier_profile": ver_profile.name},
                         )
                     else:
-                        aux_budget_viol = (
+                        aux_budget_viol = False if is_observe_rev else (
                             "budget cap exceeded" in err_lower
                             or "budget cap reached" in err_lower
                             or "exceeded max_budget_usd" in err_lower
@@ -4076,6 +4084,7 @@ def run_tick(
                 "action": "worker_failed",
                 "error": "cyclic_dispatch_wrapper",
             }
+        is_observe_goal = goal.get("budget_policy") == "observe"
         dispatch_kwargs: dict[str, Any] = {"prompt": prompt, "cwd": exec_cwd}
         if _dispatch_accepts_kw(dispatch_fn, "scratch_dir"):
             dispatch_kwargs["scratch_dir"] = scratch_dir
@@ -4098,7 +4107,9 @@ def run_tick(
                     "error": "lease_expired_before_dispatch",
                 }
             if _dispatch_accepts_kw(dispatch_fn, "max_budget_usd"):
-                dispatch_kwargs["max_budget_usd"] = eff_attempt_cap
+                dispatch_kwargs["max_budget_usd"] = None if is_observe_goal else eff_attempt_cap
+            if is_observe_goal and _dispatch_accepts_kw(dispatch_fn, "enforce_budget_cap"):
+                dispatch_kwargs["enforce_budget_cap"] = False
             if _dispatch_accepts_kw(dispatch_fn, "timeout_sec"):
                 # The process deadline never changes. A shorter revocable
                 # lease is periodically checked only by capable CLI runners.
@@ -4279,7 +4290,7 @@ def run_tick(
         # Evaluate budget violation & persist measured usage IMMEDIATELY BEFORE any Git inspection
         # so a Git exception can never discard an overrun or measured spend.
         err_lower = (exec_res.error or "").lower()
-        is_budget_violation = (
+        is_budget_violation = False if is_observe_goal else (
             "budget cap exceeded" in err_lower
             or "budget cap reached" in err_lower
             or "exceeded max_budget_usd" in err_lower
