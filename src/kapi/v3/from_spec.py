@@ -23,6 +23,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
+from contextlib import ExitStack
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
@@ -329,11 +331,24 @@ def _effective_profiles(
     return gen, ver, profiles
 
 
+def _resolve_commit_sha(repo_root: Path, ref: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return proc.stdout.strip().lower()
+    return None
+
+
 def launch_from_spec(
     *,
     repo_root: Path,
     change: str,
     base_branch: str | None = None,
+    base_ref: str | None = None,
     verify_config_rel: str | None = None,
     test_cmd: str | None = None,
     protected_paths: list[str] | None = None,
@@ -358,100 +373,152 @@ def launch_from_spec(
 ) -> dict[str, Any]:
     """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
     root = Path(repo_root).resolve()
-    change_dir = root / "openspec" / "changes" / change
-    if not change_dir.is_dir():
-        raise FileNotFoundError(f"openspec_change_not_found:{change_dir}")
+    eff_branch = (base_ref or "").strip() or base_branch or _detect_current_branch(root)
+    explicit_ref = bool((base_ref or "").strip() or (base_branch and base_branch.startswith("refs/")))
 
-    tasks_md = change_dir / "tasks.md"
-    if tasks_md.is_file():
-        dag_tasks = parse_spec_tasks_dag(tasks_md.read_text(encoding="utf-8", errors="replace"), change=change)
-    else:
-        dag_tasks = []
-    if not dag_tasks:
-        dag_tasks = [
-            {
-                "task_key": "t01-implement-change",
-                "subject": f"Implement {change}",
-                "description": f"Implement all OpenSpec requirements for `{change}`.",
-                "section": "",
-                "depends_on": [],
-                "write_scopes": [],
-                "priority": 100,
+    with ExitStack() as stack:
+        inspect_root = root
+        compile_base = eff_branch
+        change_dir = root / "openspec" / "changes" / change
+        if explicit_ref or not change_dir.is_dir():
+            target_sha = _resolve_commit_sha(root, eff_branch)
+            head_sha = _resolve_commit_sha(root, "HEAD")
+            if target_sha and (not change_dir.is_dir() or (explicit_ref and target_sha != head_sha)):
+                tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kapi-from-spec-ref-"))).resolve()
+                clean = tmp_dir / "repo"
+                clone_proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(root),
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "clone",
+                        "--quiet",
+                        "--shared",
+                        "--no-checkout",
+                        "--",
+                        str(root),
+                        str(clean),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if clone_proc.returncode == 0:
+                    co_proc = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(clean),
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "checkout",
+                            "--quiet",
+                            "--detach",
+                            target_sha,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if co_proc.returncode == 0:
+                        inspect_root = clean
+                        compile_base = target_sha
+
+        change_dir = inspect_root / "openspec" / "changes" / change
+        if not change_dir.is_dir():
+            raise FileNotFoundError(f"openspec_change_not_found:{root / 'openspec' / 'changes' / change}")
+
+        tasks_md = change_dir / "tasks.md"
+        if tasks_md.is_file():
+            dag_tasks = parse_spec_tasks_dag(tasks_md.read_text(encoding="utf-8", errors="replace"), change=change)
+        else:
+            dag_tasks = []
+        if not dag_tasks:
+            dag_tasks = [
+                {
+                    "task_key": "t01-implement-change",
+                    "subject": f"Implement {change}",
+                    "description": f"Implement all OpenSpec requirements for `{change}`.",
+                    "section": "",
+                    "depends_on": [],
+                    "write_scopes": [],
+                    "priority": 100,
+                }
+            ]
+
+        vplan = resolve_verification_plan(
+            inspect_root,
+            verify_config_rel=verify_config_rel,
+            test_cmd=test_cmd,
+            protected_paths=protected_paths,
+            requires_bin=requires_bin,
+        )
+        preflight = (
+            {"ok": True, "infra_blocked": False, "missing_bins": [], "failed_preflight": [], "warnings": []}
+            if skip_preflight
+            else verify_recipes.run_preflight(vplan["config"], inspect_root)
+        )
+        if preflight["infra_blocked"]:
+            return {
+                "ok": False,
+                "infra_blocked": True,
+                "error": "infra_blocked",
+                "message": preflight["rejection_reason"],
+                "preflight": preflight,
             }
-        ]
 
-    vplan = resolve_verification_plan(
-        root,
-        verify_config_rel=verify_config_rel,
-        test_cmd=test_cmd,
-        protected_paths=protected_paths,
-        requires_bin=requires_bin,
-    )
-    preflight = (
-        {"ok": True, "infra_blocked": False, "missing_bins": [], "failed_preflight": [], "warnings": []}
-        if skip_preflight
-        else verify_recipes.run_preflight(vplan["config"], root)
-    )
-    if preflight["infra_blocked"]:
-        return {
-            "ok": False,
-            "infra_blocked": True,
-            "error": "infra_blocked",
-            "message": preflight["rejection_reason"],
-            "preflight": preflight,
+        env_probe = host.detect_environment()
+        eff_rt = execution_runtime
+        if eff_rt == "auto":
+            eff_rt = "orca" if (env_probe["orca_terminal_present"] and env_probe["orca_cli_available"]) else "local"
+        eff_conc = max_concurrency if max_concurrency is not None else (2 if eff_rt == "orca" else 1)
+        eff_gen, eff_ver, profiles = _effective_profiles(
+            inspect_root, generator=generator, verifier=verifier, execution_runtime=eff_rt
+        )
+        roles, readiness = host.routing(
+            eff_gen,
+            eff_ver,
+            None,
+            verifier_review,
+            budget_policy,
+            profiles,
+            execution_runtime=eff_rt,
+            coverage_mode="command_gate",
+        )
+        resolved_caller = host.resolve_caller_host(caller_host)
+        policy = {
+            "title": change,
+            "objective": f"Implement and verify OpenSpec change `{change}`",
+            "base_branch": eff_branch,
+            "total_budget_usd": total_budget_usd,
+            "daily_budget_usd": daily_budget_usd,
+            "max_no_progress_rounds": max_no_progress,
+            "max_rounds": max_rounds,
+            "generator_profile": roles["worker"]["name"],
+            "verifier_profile": router.resolve_profile(eff_ver, profiles).name,
+            "planner_profile": None,
+            "budget_policy": budget_policy,
+            "execution_runtime": eff_rt,
+            "max_concurrency": eff_conc,
+            "roles": roles,
+            "repo_root": str(root),
+            "verify_source": vplan["source"],
         }
-
-    env_probe = host.detect_environment()
-    eff_rt = execution_runtime
-    if eff_rt == "auto":
-        eff_rt = "orca" if (env_probe["orca_terminal_present"] and env_probe["orca_cli_available"]) else "local"
-    eff_conc = max_concurrency if max_concurrency is not None else (2 if eff_rt == "orca" else 1)
-    eff_branch = base_branch or _detect_current_branch(root)
-    eff_gen, eff_ver, profiles = _effective_profiles(
-        root, generator=generator, verifier=verifier, execution_runtime=eff_rt
-    )
-    roles, readiness = host.routing(
-        eff_gen,
-        eff_ver,
-        None,
-        verifier_review,
-        budget_policy,
-        profiles,
-        execution_runtime=eff_rt,
-        coverage_mode="command_gate",
-    )
-    resolved_caller = host.resolve_caller_host(caller_host)
-    policy = {
-        "title": change,
-        "objective": f"Implement and verify OpenSpec change `{change}`",
-        "base_branch": eff_branch,
-        "total_budget_usd": total_budget_usd,
-        "daily_budget_usd": daily_budget_usd,
-        "max_no_progress_rounds": max_no_progress,
-        "max_rounds": max_rounds,
-        "generator_profile": roles["worker"]["name"],
-        "verifier_profile": router.resolve_profile(eff_ver, profiles).name,
-        "planner_profile": None,
-        "budget_policy": budget_policy,
-        "execution_runtime": eff_rt,
-        "max_concurrency": eff_conc,
-        "roles": roles,
-        "repo_root": str(root),
-        "verify_source": vplan["source"],
-    }
-    eff_write_scopes = ["."] if write_scopes is None else list(write_scopes)
-    contract = contracts.compile_contract(
-        root,
-        change,
-        base_branch=eff_branch,
-        oracle_cmd=vplan["oracle_cmd"],
-        protected_paths=vplan["protected_paths"],
-        verifier_review_mode=verifier_review,
-        write_scopes=eff_write_scopes,
-        coverage_mode="command_gate",
-        policy=policy,
-        allow_kapi_source_edits=bool(allow_kapi_source_edits),
-    )
+        eff_write_scopes = ["."] if write_scopes is None else list(write_scopes)
+        contract = contracts.compile_contract(
+            inspect_root,
+            change,
+            base_branch=compile_base,
+            oracle_cmd=vplan["oracle_cmd"],
+            protected_paths=vplan["protected_paths"],
+            verifier_review_mode=verifier_review,
+            write_scopes=eff_write_scopes,
+            coverage_mode="command_gate",
+            policy=policy,
+            allow_kapi_source_edits=bool(allow_kapi_source_edits),
+        )
 
     preview = {
         "change": change,

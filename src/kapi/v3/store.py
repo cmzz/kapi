@@ -480,11 +480,13 @@ class KapiStore:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column name" not in str(exc).lower():
                             raise
-                # Only sync Orca & Outbox tables when already installed (zero new tables on legacy DB open).
+                # Only sync Orca, Outbox & Remote tables when already installed (zero new tables on legacy DB open).
                 if self._has_orca_tables_in_conn(conn):
                     self._ensure_orca_tables_in_conn(conn)
                 if self._has_outbox_tables_in_conn(conn):
                     self._ensure_outbox_tables_in_conn(conn)
+                if self._has_remote_tables_in_conn(conn):
+                    self._ensure_remote_tables_in_conn(conn)
                 policy.migrate(conn)
                 from . import remember
                 remember.install(conn)
@@ -505,6 +507,8 @@ class KapiStore:
             conn.execute("BEGIN IMMEDIATE;")
             if not self._has_outbox_tables_in_conn(conn):
                 self._ensure_outbox_tables_in_conn(conn)
+            if not self._has_remote_tables_in_conn(conn):
+                self._ensure_remote_tables_in_conn(conn)
             yield conn
             conn.execute("COMMIT;")
         except Exception:
@@ -5579,3 +5583,170 @@ class KapiStore:
                 "SELECT * FROM orca_gates WHERE approval_id = ?", (approval_id,)
             ).fetchone()
             return dict(row) if row is not None else None
+
+    # ── Cross-Node Remote Submissions (Kapi v1.4.0) ──────────────────────
+
+    @staticmethod
+    def _has_remote_tables_in_conn(conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_submissions'"
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _ensure_remote_tables_in_conn(conn: sqlite3.Connection) -> None:
+        """Lazily install remote_submissions + writer-version triggers (keeps DDL_31 untouched)."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS remote_submissions (
+                submission_id TEXT PRIMARY KEY,
+                payload_digest TEXT NOT NULL,
+                source_node TEXT NOT NULL,
+                repo_canonical_key TEXT NOT NULL,
+                base_sha TEXT NOT NULL,
+                goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_remote_sub_goal ON remote_submissions(goal_id)"
+        )
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version in (policy.WRITER_VERSION, policy.SERIES_VERSION):
+            check = _legacy.SQL_SERIES_FN if version == policy.SERIES_VERSION else _legacy.SQL_WRITER_FN
+            tbl = "remote_submissions"
+            for op in ("INSERT", "UPDATE", "DELETE"):
+                if version == policy.SERIES_VERSION:
+                    conn.execute(f"DROP TRIGGER IF EXISTS writer{policy.WRITER_VERSION}_{tbl}_{op}")
+                trig_name = f"writer{version}_{tbl}_{op}"
+                existing = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                    (trig_name,),
+                ).fetchone()
+                if existing and existing["sql"] and check not in existing["sql"]:
+                    conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
+                conn.execute(
+                    f"""CREATE TRIGGER IF NOT EXISTS {trig_name}
+                        BEFORE {op} ON {tbl} WHEN {check}() != {version}
+                        BEGIN SELECT RAISE(ABORT,'requires Kapi writer {version}'); END"""
+                )
+
+    def get_remote_submission(self, submission_id: str) -> dict[str, Any] | None:
+        with self._ro() as conn:
+            if not self._has_remote_tables_in_conn(conn):
+                return None
+            row = conn.execute(
+                "SELECT * FROM remote_submissions WHERE submission_id = ?",
+                (submission_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_remote_submissions(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._ro() as conn:
+            if not self._has_remote_tables_in_conn(conn):
+                return []
+            rows = conn.execute(
+                "SELECT * FROM remote_submissions ORDER BY created_at DESC, submission_id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def check_remote_submission(
+        self, *, submission_id: str, payload_digest: str
+    ) -> dict[str, Any] | None:
+        sid = submission_id.strip() if isinstance(submission_id, str) else ""
+        dig = payload_digest.strip() if isinstance(payload_digest, str) else ""
+        if not sid:
+            raise ValueError("submission_id must be a non-empty string")
+        if not dig:
+            raise ValueError("payload_digest must be a non-empty string")
+        with self._ro() as conn:
+            if not self._has_remote_tables_in_conn(conn):
+                return None
+            row = conn.execute(
+                "SELECT * FROM remote_submissions WHERE submission_id = ?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["payload_digest"] != dig:
+                raise ConflictError(f"remote_submission_digest_conflict:{sid}")
+            out = dict(row)
+            out["replayed"] = True
+            return out
+
+    def record_remote_submission(
+        self,
+        *,
+        submission_id: str,
+        payload_digest: str,
+        source_node: str,
+        repo_canonical_key: str,
+        base_sha: str,
+        goal_id: str,
+    ) -> dict[str, Any]:
+        fields = {
+            "submission_id": submission_id,
+            "payload_digest": payload_digest,
+            "source_node": source_node,
+            "repo_canonical_key": repo_canonical_key,
+            "base_sha": base_sha,
+            "goal_id": goal_id,
+        }
+        cleaned: dict[str, str] = {}
+        for fname, fval in fields.items():
+            s = fval.strip() if isinstance(fval, str) else ""
+            if not s:
+                raise ValueError(f"{fname} must be a non-empty string")
+            cleaned[fname] = s
+        now = _utc_now()
+        with self._tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM remote_submissions WHERE submission_id = ?",
+                (cleaned["submission_id"],),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_digest"] != cleaned["payload_digest"]:
+                    raise ConflictError(
+                        f"remote_submission_digest_conflict:{cleaned['submission_id']}"
+                    )
+                out = dict(existing)
+                out["replayed"] = True
+                return out
+            conn.execute(
+                """
+                INSERT INTO remote_submissions (
+                    submission_id, payload_digest, source_node,
+                    repo_canonical_key, base_sha, goal_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cleaned["submission_id"],
+                    cleaned["payload_digest"],
+                    cleaned["source_node"],
+                    cleaned["repo_canonical_key"],
+                    cleaned["base_sha"],
+                    cleaned["goal_id"],
+                    now,
+                ),
+            )
+            self._append_event(
+                conn,
+                cleaned["goal_id"],
+                "remote.submission_recorded",
+                {
+                    "submission_id": cleaned["submission_id"],
+                    "source_node": cleaned["source_node"],
+                    "repo_canonical_key": cleaned["repo_canonical_key"],
+                    "base_sha": cleaned["base_sha"],
+                },
+            )
+            row = conn.execute(
+                "SELECT * FROM remote_submissions WHERE submission_id = ?",
+                (cleaned["submission_id"],),
+            ).fetchone()
+            assert row is not None
+            out = dict(row)
+            out["replayed"] = False
+            return out

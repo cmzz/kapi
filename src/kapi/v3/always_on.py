@@ -12,6 +12,8 @@ Zero external dependencies (pure Python stdlib: fcntl, plistlib, os, pathlib, su
 from __future__ import annotations
 
 import fcntl
+import json
+import math
 import os
 import plistlib
 import re
@@ -24,6 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .. import __version__
 from . import control_plane as _control_plane
 from . import daemon as _daemon
 from . import notifications as _notifications
@@ -364,6 +367,143 @@ def format_progress_line(result: dict[str, Any]) -> str:
     return " ".join(p for p in parts if p)
 
 
+def heartbeat_path_for_db(db_path: Path) -> Path:
+    """Return sibling heartbeat JSON path for a SQLite store DB."""
+    resolved = Path(db_path).resolve()
+    return resolved.parent / f"{resolved.stem}.heartbeat.json"
+
+
+def write_scheduler_heartbeat(
+    db_path: Path,
+    *,
+    mode: str = "serve",
+    poll_sec: float = 5.0,
+    active_goals: int = 0,
+    now_ts: float | None = None,
+) -> Path:
+    """Atomically write scheduler liveness heartbeat JSON (0600 temp file + os.replace)."""
+    hb_path = heartbeat_path_for_db(db_path)
+    hb_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = float(now_ts) if now_ts is not None else time.time()
+    payload = {
+        "pid": os.getpid(),
+        "ts": ts,
+        "mode": str(mode),
+        "poll_sec": float(poll_sec),
+        "active_goals": int(active_goals),
+        "version": __version__,
+    }
+    raw = (json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    tmp_path = hb_path.parent / f".{hb_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    else:
+        os.close(fd)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    try:
+        os.replace(tmp_path, hb_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return hb_path
+
+
+def clear_scheduler_heartbeat(db_path: Path) -> None:
+    """Remove scheduler heartbeat file cleanly on shutdown."""
+    try:
+        heartbeat_path_for_db(db_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_scheduler_heartbeat(
+    db_path: Path,
+    *,
+    max_stale_sec: float | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Inspect scheduler liveness heartbeat and classify missing, http_only, stale, or ok."""
+    hb_path = heartbeat_path_for_db(db_path)
+    if not hb_path.is_file():
+        return {
+            "alive": False,
+            "reason": "remote_scheduler_not_running",
+            "age_sec": None,
+            "heartbeat": None,
+        }
+    try:
+        parsed = json.loads(hb_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {
+            "alive": False,
+            "reason": "remote_scheduler_not_running",
+            "age_sec": None,
+            "heartbeat": None,
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "alive": False,
+            "reason": "remote_scheduler_not_running",
+            "age_sec": None,
+            "heartbeat": None,
+        }
+    raw_ts = parsed.get("ts")
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)) or not math.isfinite(float(raw_ts)):
+        return {
+            "alive": False,
+            "reason": "remote_scheduler_not_running",
+            "age_sec": None,
+            "heartbeat": None,
+        }
+    now = float(now_ts) if now_ts is not None else time.time()
+    age_sec = max(0.0, round(now - float(raw_ts), 3))
+    mode = str(parsed.get("mode") or "").strip()
+    if mode not in ("serve", "daemon"):
+        return {
+            "alive": False,
+            "reason": "remote_scheduler_http_only",
+            "age_sec": age_sec,
+            "heartbeat": parsed,
+        }
+    raw_poll = parsed.get("poll_sec")
+    try:
+        poll_val = float(raw_poll) if (raw_poll is not None and not isinstance(raw_poll, bool)) else 5.0
+        if not math.isfinite(poll_val) or poll_val <= 0.0:
+            poll_val = 5.0
+    except (TypeError, ValueError):
+        poll_val = 5.0
+    eff_max = float(max_stale_sec) if max_stale_sec is not None else max(30.0, 3.0 * poll_val)
+    if age_sec > eff_max:
+        return {
+            "alive": False,
+            "reason": "remote_scheduler_stale",
+            "age_sec": age_sec,
+            "heartbeat": parsed,
+        }
+    return {
+        "alive": True,
+        "reason": "ok",
+        "age_sec": age_sec,
+        "heartbeat": parsed,
+    }
+
+
+def _safe_active_goals_count(store: KapiStore) -> int:
+    try:
+        return len(store.list_goals(phase="active"))
+    except Exception:
+        return 0
+
+
 def run_always_on_server(
     store: KapiStore,
     *,
@@ -373,6 +513,7 @@ def run_always_on_server(
     allow_unsafe_bind: bool = False,
     max_remote_budget_bump_usd: float = _control_plane.DEFAULT_MAX_REMOTE_BUDGET_BUMP_USD,
     run_scheduler: bool = True,
+    http_only: bool | None = None,
     goal_id: str | None = None,
     poll_sec: float = 5.0,
     notify_config: _notifications.NotifyConfig | None = None,
@@ -381,7 +522,8 @@ def run_always_on_server(
     on_ready: Callable[[str, int], None] | None = None,
 ) -> None:
     """Run unified single-instance always-on Kapi daemon + authenticated mobile Control Plane."""
-    if not run_scheduler:
+    effective_run_scheduler = run_scheduler if http_only is None else (not bool(http_only))
+    if not effective_run_scheduler:
         server = _control_plane.make_control_plane_server(
             store,
             host=bind,
@@ -391,6 +533,12 @@ def run_always_on_server(
             max_remote_budget_bump_usd=max_remote_budget_bump_usd,
         )
         try:
+            write_scheduler_heartbeat(
+                store.db_path,
+                mode="http_only",
+                poll_sec=poll_sec,
+                active_goals=_safe_active_goals_count(store),
+            )
             actual_host, actual_port = server.server_address[0], int(server.server_address[1])
             if on_ready is not None:
                 on_ready(str(actual_host), actual_port)
@@ -398,21 +546,45 @@ def run_always_on_server(
         except KeyboardInterrupt:
             pass
         finally:
+            clear_scheduler_heartbeat(store.db_path)
             server.server_close()
         return
 
     # Acquire DaemonLock BEFORE binding HTTP socket so duplicate daemons fail fast without leaking ports!
     with DaemonLock(store.db_path):
-        server = _control_plane.make_control_plane_server(
-            store,
-            host=bind,
-            port=port,
-            token=token,
-            allow_unsafe_bind=allow_unsafe_bind,
-            max_remote_budget_bump_usd=max_remote_budget_bump_usd,
-        )
-        http_thread = threading.Thread(target=server.serve_forever, name="kapi-control-plane", daemon=True)
+        def _refresh_hb() -> None:
+            try:
+                write_scheduler_heartbeat(
+                    store.db_path,
+                    mode="serve",
+                    poll_sec=poll_sec,
+                    active_goals=_safe_active_goals_count(store),
+                )
+            except OSError:
+                pass
+
+        def _wrapped_on_progress(event: dict[str, Any]) -> None:
+            _refresh_hb()
+            if on_progress is not None:
+                on_progress(event)
+
+        def _wrapped_sleep(sec: float) -> None:
+            _refresh_hb()
+            time.sleep(sec)
+
+        _refresh_hb()
+        server = None
+        http_thread = None
         try:
+            server = _control_plane.make_control_plane_server(
+                store,
+                host=bind,
+                port=port,
+                token=token,
+                allow_unsafe_bind=allow_unsafe_bind,
+                max_remote_budget_bump_usd=max_remote_budget_bump_usd,
+            )
+            http_thread = threading.Thread(target=server.serve_forever, name="kapi-control-plane", daemon=True)
             actual_host, actual_port = server.server_address[0], int(server.server_address[1])
             if on_ready is not None:
                 on_ready(str(actual_host), actual_port)
@@ -422,15 +594,18 @@ def run_always_on_server(
                 goal_id=goal_id,
                 poll_sec=poll_sec,
                 use_worktree=True,
+                sleep_fn=_wrapped_sleep,
                 on_failure=on_failure,
-                on_progress=on_progress,
+                on_progress=_wrapped_on_progress,
                 notify_config=notify_config,
             )
         except KeyboardInterrupt:
             pass
         finally:
-            if http_thread.is_alive():
-                server.shutdown()
-            server.server_close()
-            if http_thread.is_alive():
-                http_thread.join(timeout=3.0)
+            clear_scheduler_heartbeat(store.db_path)
+            if server is not None:
+                if http_thread is not None and http_thread.is_alive():
+                    server.shutdown()
+                server.server_close()
+                if http_thread is not None and http_thread.is_alive():
+                    http_thread.join(timeout=3.0)

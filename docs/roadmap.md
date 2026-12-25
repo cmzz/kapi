@@ -119,8 +119,14 @@
 - **模式 1 · 前台交互 Host-Native Subagent / Swarm 驱动（`host_driver.py` + `kapi task {next,checkout,heartbeat,submit,abort}`）**：控制反转，让 **Antigravity（`invoke_subagent`/`swarm`）、Codex（原生 subagent）、Claude Code（`Agent`/Teams）** 的宿主协调者站在顶层拉起原生子 Agent（在宿主聊天界面 100% 渲染原生机器人子 Agent 卡片、实时 token 与并发进度），Kapi 退居零信任权威 CLI 负责 DAG 不相交并发选择、隔离 worktree、`$KAPI_SCRATCH_DIR` 清理、`.kapi-spec/` 防篡改、独立 Oracle、跨厂商只读复审与串行 Merge Queue CAS 晋升。
 - **模式 2 · 后台常驻抗合盖（`kapi serve` / `kapi service`）与 Orca 双向投影（`--runtime orca`）**：过夜/合盖走 Mac Mini 常驻 daemon + 实时 stderr 进度流 + `ntfy`/飞书 Outbox 推送 + 手机 Mission Control 审批；Orca 终端内继续保持双向 UI 投影。
 
-### Tier 2（按需扩展 · 勿提前捆绑）：单 SQLite 大脑 + 跨机算力执行
-- 当单台 Mac Mini/VPS 算力不足或特定仓库需要 Linux/GPU 环境时，保留单写者 SQLite 控制面，通过认证 HTTP/SSH 或 Orca 远端环境实现 `Claim → 远端临时 Checkout → 回传 Candidate Commit/Bundle → 控制面独立复验 Oracle & Promote`（远端 Worker 永不直连数据库）。
+### Tier 2 Phase 1（v1.4.0 已交付 · 0 外部依赖）：跨机远端 Goal 提交与回拉（单 SQLite 权威）
+- **单一权威控制面（零分脑）**：笔记本侧仅保存无明文密钥的 `~/.kapi/nodes.toml`（仅存 `token_env`）与只读回执 `~/.kapi/remote-receipts.json`；每个远端 Goal 100% 由目标常驻机（如 Mac Mini）的 SQLite WAL 库与常驻调度器拥有，支持 `remote_submissions` 惰性幂等表（同 `(submission_id, payload_digest)` 断网重放安全返回原 `goal_id`，同 ID 异载荷 `409 Conflict` 熔断）。
+- **三路薄传输层（`remote_node.py`）**：统一 6 动词 `RemoteNodeTransport`，提供 `OrcaPairedTransport`（基于 Orca Paired Server）、`SshTransport`（OpenSSH `BatchMode=yes` + stdin JSON，零 `shell=True`）与 `KapiHttpTransport`（直连 `kapi serve` 的 `GET /api/v1/node/capabilities` 与 `POST /api/v1/goals/submit`，强制 Bearer + `X-Kapi-Action: 1`）。
+- **精确 Git 锚定与 Fail-Closed 护栏**：提交前拒绝脏工作区（`dirty_worktree_refused`）、校验目标仓 `repo_canonical_key` 防同名目录撞车（`repo_identity_mismatch`）、校验远端调度器心跳（缺失或 `http_only` 拒绝接单返回 `503`）、无共享 remote 时自动走 `git bundle` 往返同步，回拉结果强制核对精确提交 SHA（`result_sha_mismatch`）。
+- **完整 CLI 闭环**：新增 `kapi node {add,list,probe,rm}`、`kapi remote {probe,accept,status,cancel,export-bundle}`，以及 `kapi goal from-spec --node <name>`、`kapi goal status --node <name> --goal-id <id>`、`kapi goal fetch --node <name> --goal-id <id>` 与 `kapi goal remote-list`。
+
+### Tier 2 Phase 2（按需扩展 · 勿提前捆绑）：单 SQLite 大脑 + 跨机算力 Worker 池
+- 当单台 Mac Mini/VPS 算力不足或特定仓库需要 Linux/GPU 环境时，在单写者 SQLite 控制面下按需扩展 `Claim → 远端临时 Checkout → 回传 Candidate Commit/Bundle → 控制面独立复验 Oracle & Promote`（远端 Worker 永不直连数据库）。
 
 ### Tier 3（仅硬指标触发才立项）：PostgreSQL 分布式控制面
 - 仅当出现以下硬性前提之一时才启动 PG 迁移：① 多控制面节点主动双活 + RTO ≤ 5 分钟自动故障转移；② 多租户 SaaS 集中权限与 SLA；③ 排除 LLM/Git/Oracle 瓶颈后，实测 SQLite 写排队 P95 > 100ms 或 `SQLITE_BUSY` 失败率 > 0.1%。
