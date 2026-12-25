@@ -72,6 +72,7 @@ class NotifyConfig:
     heartbeat_url: str = ""
     heartbeat_interval_sec: float = 60.0
     timeout_sec: float = 10.0
+    selective_interruption: bool = True
 
     def has_channels(self) -> bool:
         return bool(self.ntfy_url or self.lark_webhook_url or self.webhook_url)
@@ -98,6 +99,7 @@ class NotifyConfig:
             "control_plane_url": self.control_plane_url or None,
             "heartbeat_configured": bool(self.heartbeat_url),
             "heartbeat_interval_sec": self.heartbeat_interval_sec,
+            "selective_interruption": bool(self.selective_interruption),
         }
 
 
@@ -141,6 +143,9 @@ def load_notify_config(
         parsed_cp = urllib.parse.urlparse(cp_url)
         cp_url = urllib.parse.urlunparse((parsed_cp.scheme, parsed_cp.netloc, parsed_cp.path, "", "", ""))
 
+    raw_selective = _pick("KAPI_NOTIFY_SELECTIVE", "selective_interruption", "")
+    selective_flag = raw_selective.lower() not in ("0", "false", "no", "off") if raw_selective else True
+
     return NotifyConfig(
         ntfy_url=_validate_http_url(_pick("KAPI_NTFY_URL", "ntfy_url"), field_name="ntfy"),
         ntfy_token=_pick("KAPI_NTFY_TOKEN", "ntfy_token"),
@@ -152,7 +157,69 @@ def load_notify_config(
         heartbeat_url=_validate_http_url(_pick("KAPI_HEARTBEAT_URL", "heartbeat_url"), field_name="heartbeat"),
         heartbeat_interval_sec=hb_interval,
         timeout_sec=timeout_s,
+        selective_interruption=selective_flag,
     )
+
+
+_IMMEDIATE_EVENT_KINDS: frozenset[str] = frozenset({
+    "approval.requested",
+    "approval.pending",
+    "goal.needs_human",
+    "goal.paused_budget",
+    "goal.failed",
+    "goal.aborted",
+    "goal.blocked",
+    "goal.awaiting_coordinator",
+    "worker.auth_blocked",
+    "human_approval",
+    "coordinator.disconnected",
+})
+
+_DIGEST_EVENT_KINDS: frozenset[str] = frozenset({
+    "goal.verified",
+    "checkpoint.verified",
+    "task.verified",
+    "goal.completed",
+    "milestone.verified",
+})
+
+_SILENT_EVENT_KINDS: frozenset[str] = frozenset({
+    "attempt.started",
+    "attempt.reserved",
+    "attempt.running",
+    "attempt.committed",
+    "attempt.verifying",
+    "attempt.failed",
+    "attempt.rejected",
+    "attempt.renewed",
+    "goal.daily_wait",
+    "task.started",
+    "heartbeat",
+    "progress",
+})
+
+
+def classify_interruption_tier(kind: str, payload: dict[str, Any] | None = None) -> str:
+    """Classify an outbox event kind into ``immediate``, ``digest``, or ``silent``.
+
+    - ``immediate``: Human-blocking approvals, escalations, budget pauses, failures, auth/coordinator blocks.
+    - ``digest``: Completed/verified deliverables suitable for grouped summary notifications.
+    - ``silent``: Routine attempt lifecycle, auto-retries remaining, daily wait, and heartbeat/progress chatter.
+    """
+    k = str(kind or "").strip().lower()
+    if k in _IMMEDIATE_EVENT_KINDS:
+        return "immediate"
+    if k == "attempt.failed" and isinstance(payload, dict) and payload.get("recovery_exhausted") is True:
+        return "immediate"
+    if k in _DIGEST_EVENT_KINDS:
+        return "digest"
+    if k in _SILENT_EVENT_KINDS:
+        return "silent"
+    if k.startswith("approval.") or k.endswith(".needs_human") or k.endswith(".paused_budget") or k.endswith(".auth_blocked"):
+        return "immediate"
+    if k.endswith(".verified"):
+        return "digest"
+    return "silent"
 
 
 def _format_event_message(store: KapiStore | None, event: dict[str, Any]) -> dict[str, Any]:
@@ -180,7 +247,7 @@ def _format_event_message(store: KapiStore | None, event: dict[str, Any]) -> dic
             pass
 
     safe_goal_title = _redact_text(goal_title or gid or "Kapi Goal", max_len=120)
-    if kind == "approval.pending":
+    if kind in ("approval.pending", "approval.requested", "human_approval"):
         apr_kind = _redact_text(str(payload.get("kind") or "approval"), max_len=60)
         apr_title = _redact_text(str(payload.get("title") or "Human approval required"), max_len=160)
         subject = f"[Kapi Approval] {safe_goal_title} ({apr_kind})"
@@ -202,7 +269,7 @@ def _format_event_message(store: KapiStore | None, event: dict[str, Any]) -> dic
         ]
     else:
         subject = f"[Kapi {phase or kind}] {safe_goal_title}"
-        priority = "high" if kind in ("goal.needs_human", "goal.paused_budget", "goal.blocked", "goal.aborted") else "default"
+        priority = "high" if classify_interruption_tier(kind, payload) == "immediate" else "default"
         tags = "warning,kapi"
         lines = [
             f"Goal: {safe_goal_title} ({gid})",
@@ -280,7 +347,7 @@ def send_lark_webhook(
 ) -> dict[str, Any]:
     if not cfg.lark_webhook_url:
         raise ValueError("lark_webhook_url not configured")
-    header_template = "green" if msg.get("event_kind") == "goal.verified" else (
+    header_template = "green" if msg.get("event_kind") in ("goal.verified", "digest.summary") else (
         "red" if msg.get("priority") == "high" else "blue"
     )
     elements: list[dict[str, Any]] = [
@@ -399,39 +466,204 @@ def deliver_message(
     return (len(errors) == 0 and len(results) > 0), results, "; ".join(errors)
 
 
+def _format_digest_message(store: KapiStore | None, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Coalesce multiple digest-tier outbox rows into one grouped delivery summary."""
+    first = rows[0]
+    goal_ids: list[str] = []
+    lines: list[str] = [f"Completed deliveries ({len(rows)}):"]
+    for row in rows:
+        ekind = str(row.get("event_kind") or "goal.verified")
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        gid = str(row.get("goal_id") or payload.get("goal_id") or "")
+        if gid and gid not in goal_ids:
+            goal_ids.append(gid)
+        title = str(payload.get("title") or "")
+        rev = payload.get("revision")
+        if store is not None and gid and not title:
+            try:
+                g = store.get_goal(gid)
+                title = str(g.get("title") or title)
+                if rev is None:
+                    rev = g.get("revision")
+            except NotFoundError:
+                pass
+        safe_title = _redact_text(title or gid or "Kapi Goal", max_len=100)
+        rev_suffix = f" · rev={rev}" if rev is not None else ""
+        lines.append(f"- [{ekind}] {safe_title} ({gid}){rev_suffix}")
+
+    subject = f"[Kapi Digest] {len(rows)} deliveries verified"
+    return {
+        "outbox_id": str(first.get("outbox_id") or ""),
+        "event_kind": "digest.summary",
+        "goal_id": goal_ids[0] if len(goal_ids) == 1 else "multiple",
+        "approval_id": None,
+        "revision": None,
+        "phase": "verified",
+        "subject": _sanitize_header_value(subject, max_len=160),
+        "body": "\n".join(lines),
+        "priority": "default",
+        "tags": "white_check_mark,kapi",
+        "digest_count": len(rows),
+    }
+
+
+def _incident_dedup_key(row: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return a stable (goal_id, kind, revision) incident key when revision is known."""
+    gid = str(row.get("goal_id") or "")
+    ekind = str(row.get("event_kind") or "").strip().lower()
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    rev = payload.get("revision")
+    if gid and ekind and rev is not None:
+        return (gid, ekind, str(rev))
+    return None
+
+
+def _prior_sent_incident_keys(store: KapiStore, goal_ids: set[str]) -> set[tuple[str, str, str]]:
+    """Collect already-delivered (goal_id, kind, revision) incident keys from the store."""
+    seen: set[tuple[str, str, str]] = set()
+    for gid in goal_ids:
+        if not gid:
+            continue
+        try:
+            sent_rows = store.list_notifications(gid, status="sent", limit=50)
+        except Exception:
+            continue
+        for sr in sent_rows:
+            key = _incident_dedup_key(sr)
+            if key is not None:
+                seen.add(key)
+    return seen
+
+
 def drain_outbox(
     store: KapiStore,
     cfg: NotifyConfig,
     *,
-    limit: int = 20,
+    limit: int = 100,
     max_attempts: int = 12,
     now_ts: float | None = None,
     opener: Callable[[urllib.request.Request, float], tuple[int, str]] = _default_opener,
+    selective: bool = False,
 ) -> dict[str, Any]:
-    """Claim and deliver due outbox records with coalescing & exponential backoff."""
+    """Claim and deliver due outbox records with coalescing, optional selective interruption & backoff."""
     if not cfg.has_channels():
-        return {"ok": True, "skipped": "no_channels_configured", "claimed": 0, "sent": 0, "retried": 0}
+        return {
+            "ok": True,
+            "skipped": "no_channels_configured",
+            "claimed": 0,
+            "sent": 0,
+            "coalesced": 0,
+            "silenced": 0,
+            "digest_sent": 0,
+            "digest_items": 0,
+            "retried": 0,
+        }
     claimed = store.claim_due_notifications(limit=limit, now_ts=now_ts)
     if not claimed:
-        return {"ok": True, "claimed": 0, "sent": 0, "retried": 0}
+        return {
+            "ok": True,
+            "claimed": 0,
+            "sent": 0,
+            "coalesced": 0,
+            "silenced": 0,
+            "digest_sent": 0,
+            "digest_items": 0,
+            "retried": 0,
+        }
 
-    # Deliver approval.pending rows BEFORE bare phase-change rows so redundant
+    use_selective = bool(selective)
+
+    # Deliver approval rows BEFORE bare phase-change rows so redundant
     # goal.needs_human/goal.paused_budget notifications coalesce cleanly when the approval succeeds.
-    approvals_first = sorted(
+    _approval_kinds = {"approval.pending", "approval.requested", "human_approval"}
+    ordered = sorted(
         claimed,
-        key=lambda r: (0 if r.get("event_kind") == "approval.pending" else 1, float(r.get("created_at") or 0.0)),
+        key=lambda r: (0 if str(r.get("event_kind") or "") in _approval_kinds else 1, float(r.get("created_at") or 0.0)),
     )
     delivered_approval_goals: set[str] = set()
     sent_count = 0
     retried_count = 0
     coalesced_count = 0
+    silenced_count = 0
+    digest_sent_count = 0
+    digest_items_count = 0
 
-    for row in approvals_first:
+    if not use_selective:
+        for row in ordered:
+            oid = str(row["outbox_id"])
+            ltok = str(row["lease_token"])
+            ekind = str(row["event_kind"])
+            gid = str(row["goal_id"])
+            if ekind in ("goal.needs_human", "goal.paused_budget", "goal.blocked") and gid in delivered_approval_goals:
+                if store.mark_notification_sent(oid, lease_token=ltok, now_ts=now_ts):
+                    coalesced_count += 1
+                continue
+            msg = _format_event_message(store, row)
+            ok, _res, err_summary = deliver_message(cfg, msg, now_ts=now_ts, opener=opener)
+            if ok:
+                if store.mark_notification_sent(oid, lease_token=ltok, now_ts=now_ts):
+                    sent_count += 1
+                    if ekind in _approval_kinds:
+                        delivered_approval_goals.add(gid)
+            else:
+                delay = min(300.0, 5.0 * (2 ** max(0, int(row.get("attempts") or 1) - 1)))
+                store.mark_notification_retry(
+                    oid,
+                    lease_token=ltok,
+                    error=err_summary or "delivery_failed",
+                    retry_delay_sec=delay,
+                    max_attempts=max_attempts,
+                    now_ts=now_ts,
+                )
+                retried_count += 1
+
+        return {
+            "ok": True,
+            "claimed": len(claimed),
+            "sent": sent_count,
+            "coalesced": coalesced_count,
+            "silenced": silenced_count,
+            "digest_sent": digest_sent_count,
+            "digest_items": digest_items_count,
+            "retried": retried_count,
+        }
+
+    # Selective interruption mode: partition into immediate / digest / silent.
+    immediate_rows: list[dict[str, Any]] = []
+    digest_rows: list[dict[str, Any]] = []
+    silent_rows: list[dict[str, Any]] = []
+    for row in ordered:
+        ekind = str(row.get("event_kind") or "")
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        tier = classify_interruption_tier(ekind, payload)
+        if tier == "immediate":
+            immediate_rows.append(row)
+        elif tier == "digest":
+            digest_rows.append(row)
+        else:
+            silent_rows.append(row)
+
+    # 1. Settle silent events locally without external HTTP noise.
+    for row in silent_rows:
+        oid = str(row["outbox_id"])
+        ltok = str(row["lease_token"])
+        if store.mark_notification_sent(oid, lease_token=ltok, now_ts=now_ts):
+            silenced_count += 1
+
+    # 2. Deliver immediate events with persistent + in-batch (goal_id, kind, revision) dedup.
+    imm_goal_ids = {str(r.get("goal_id") or "") for r in immediate_rows}
+    delivered_incidents = _prior_sent_incident_keys(store, imm_goal_ids)
+
+    for row in immediate_rows:
         oid = str(row["outbox_id"])
         ltok = str(row["lease_token"])
         ekind = str(row["event_kind"])
         gid = str(row["goal_id"])
-        if ekind in ("goal.needs_human", "goal.paused_budget", "goal.blocked") and gid in delivered_approval_goals:
+        inc_key = _incident_dedup_key(row)
+        if (
+            (ekind in ("goal.needs_human", "goal.paused_budget", "goal.blocked") and gid in delivered_approval_goals)
+            or (inc_key is not None and inc_key in delivered_incidents)
+        ):
             if store.mark_notification_sent(oid, lease_token=ltok, now_ts=now_ts):
                 coalesced_count += 1
             continue
@@ -440,8 +672,10 @@ def drain_outbox(
         if ok:
             if store.mark_notification_sent(oid, lease_token=ltok, now_ts=now_ts):
                 sent_count += 1
-                if ekind == "approval.pending":
+                if ekind in _approval_kinds:
                     delivered_approval_goals.add(gid)
+                if inc_key is not None:
+                    delivered_incidents.add(inc_key)
         else:
             delay = min(300.0, 5.0 * (2 ** max(0, int(row.get("attempts") or 1) - 1)))
             store.mark_notification_retry(
@@ -454,11 +688,49 @@ def drain_outbox(
             )
             retried_count += 1
 
+    # 3. Coalesce all digest events in the batch into ONE grouped delivery summary.
+    if digest_rows:
+        digest_msg = (
+            _format_event_message(store, digest_rows[0])
+            if len(digest_rows) == 1
+            else _format_digest_message(store, digest_rows)
+        )
+        ok, _res, err_summary = deliver_message(cfg, digest_msg, now_ts=now_ts, opener=opener)
+        if ok:
+            settled = 0
+            for row in digest_rows:
+                oid = str(row["outbox_id"])
+                ltok = str(row["lease_token"])
+                if store.mark_notification_sent(oid, lease_token=ltok, now_ts=now_ts):
+                    settled += 1
+            if settled > 0:
+                sent_count += 1
+                digest_sent_count += 1
+                digest_items_count += settled
+                coalesced_count += max(0, settled - 1)
+        else:
+            for row in digest_rows:
+                oid = str(row["outbox_id"])
+                ltok = str(row["lease_token"])
+                delay = min(300.0, 5.0 * (2 ** max(0, int(row.get("attempts") or 1) - 1)))
+                store.mark_notification_retry(
+                    oid,
+                    lease_token=ltok,
+                    error=err_summary or "delivery_failed",
+                    retry_delay_sec=delay,
+                    max_attempts=max_attempts,
+                    now_ts=now_ts,
+                )
+                retried_count += 1
+
     return {
         "ok": True,
         "claimed": len(claimed),
         "sent": sent_count,
         "coalesced": coalesced_count,
+        "silenced": silenced_count,
+        "digest_sent": digest_sent_count,
+        "digest_items": digest_items_count,
         "retried": retried_count,
     }
 
