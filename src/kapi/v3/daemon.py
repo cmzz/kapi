@@ -1792,7 +1792,12 @@ def reconcile_goal(
                 )
                 terminal_transitioned = True
                 if (
-                    exp_action.get("reconciled") in ("orca_not_dispatched", "orca_stopped", "external_not_dispatched")
+                    exp_action.get("reconciled") in (
+                        "orca_not_dispatched",
+                        "orca_stopped",
+                        "external_not_dispatched",
+                        "host_native_lease_expired",
+                    )
                     and att.get("worktree_path")
                     and not store.is_worktree_locked(aid)
                 ):
@@ -2265,6 +2270,22 @@ def _build_worker_prompt(
             reason = str(att.get("rejection_reason") or att.get("status") or "failed").strip()[:400]
             sha = str(att.get("candidate_commit") or "-")[:12]
             lines.append(f"- Attempt `{att['attempt_id']}` (status={att['status']}, commit={sha}): {reason}")
+            from . import digest as _digest_prompt
+
+            rev_proj = _digest_prompt.format_evidence_review_projection(att.get("evidence_review"))
+            if rev_proj:
+                if rev_proj.get("reason"):
+                    lines.append(f"  - Reviewer Summary ({rev_proj.get('verifier_profile') or 'verifier'}): {rev_proj['reason'][:400]}")
+                for bf in (rev_proj.get("blocking_findings") or [])[:8]:
+                    loc = f"{bf.get('file') or '?'}:{bf.get('line') or '?'}"
+                    fix_txt = f" | Fix: {bf['fix']}" if bf.get("fix") else ""
+                    lines.append(
+                        f"  - Blocking [{bf.get('severity', 'high')}/{bf.get('defect_type', 'bug')}] `{loc}`: "
+                        f"{bf.get('issue', '')}{fix_txt}"
+                    )
+                for ef in (rev_proj.get("escalation_findings") or [])[:4]:
+                    loc = f"{ef.get('file') or '?'}:{ef.get('line') or '?'}"
+                    lines.append(f"  - Escalation `{loc}`: {ef.get('issue', '')}")
 
     if falsified_routes:
         lines.append("")

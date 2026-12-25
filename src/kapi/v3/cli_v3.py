@@ -133,6 +133,11 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gfs.add_argument("--request-id", default=None)
     p_gfs.add_argument("--skip-preflight", action="store_true")
     p_gfs.add_argument(
+        "--no-section-barriers",
+        action="store_true",
+        help="Do not add implicit sequential wave barriers between markdown sections in tasks.md (only honor explicit depends_on)",
+    )
+    p_gfs.add_argument(
         "--allow-kapi-source-edits",
         action="store_true",
         help="Explicitly authorize editing src/kapi/** (requires externally installed kapi binary outside target repo)",
@@ -940,6 +945,7 @@ def cmd_goal_from_spec(args: argparse.Namespace) -> None:
             request_id=args.request_id,
             skip_preflight=bool(args.skip_preflight),
             allow_kapi_source_edits=bool(getattr(args, "allow_kapi_source_edits", False)),
+            section_barriers=not bool(getattr(args, "no_section_barriers", False)),
         )
         if not result.get("ok"):
             _io.emit(result)

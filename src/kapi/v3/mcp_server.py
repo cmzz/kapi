@@ -863,6 +863,7 @@ def _tool_task_submit(
         "attempt_id": res.get("attempt_id", attempt_id),
         "candidate_commit": res.get("candidate_commit"),
         "rejection_reason": res.get("rejection_reason"),
+        "evidence_review": res.get("evidence_review"),
         "archived_patch": res.get("archived_patch"),
         "report_summary": res.get("report_summary"),
         "next_ready_tasks": next_ready,

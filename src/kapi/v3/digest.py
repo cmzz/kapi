@@ -17,6 +17,77 @@ from .store import NotFoundError, KapiStore
 _LEASED = {"reserved", "running", "verifying"}
 
 
+def _compact_review_finding(row: Any) -> dict[str, Any] | None:
+    if not isinstance(row, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key, lim in (
+        ("severity", 24),
+        ("defect_type", 40),
+        ("repo", 80),
+        ("file", 200),
+        ("issue", 500),
+        ("fix", 500),
+        ("remediation", 500),
+        ("escalation_reason", 120),
+    ):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = oracle._redact(val.strip())[:lim]
+    line = row.get("line")
+    if isinstance(line, int) and not isinstance(line, bool):
+        out["line"] = line
+    if "anchored" in row:
+        out["anchored"] = bool(row["anchored"])
+    return out or None
+
+
+def format_evidence_review_projection(ev_rev: dict[str, Any] | None) -> dict[str, Any]:
+    """Project persisted evidence_review into a bounded, redacted, actionable dict.
+
+    Surfaces verifier summary/reason AND structured blocking/escalation findings from
+    `readonly_review` so `kapi task submit`, `kapi goal show`, `kapi goal digest`,
+    `kapi mcp`, and retry worker prompts never turn rejections into an opaque black box.
+    """
+    if not isinstance(ev_rev, dict) or not ev_rev:
+        return {}
+    out: dict[str, Any] = {}
+    for key in (
+        "status",
+        "verifier_profile",
+        "verifier_vendor",
+        "verifier_model",
+        "verdict",
+        "candidate_commit",
+        "rejection_reason",
+    ):
+        if key in ev_rev and ev_rev[key] is not None:
+            out[key] = ev_rev[key]
+
+    ro = ev_rev.get("readonly_review") if isinstance(ev_rev.get("readonly_review"), dict) else None
+    raw_reason = ev_rev.get("reason") or (ro.get("summary") if ro else None) or ev_rev.get("summary")
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        out["reason"] = oracle._redact(raw_reason.strip())[:600]
+
+    missing_ids = ev_rev.get("missing_ids")
+    if isinstance(missing_ids, list) and missing_ids:
+        out["missing_ids"] = [str(m) for m in missing_ids[:20]]
+
+    if ro:
+        raw_blocking = ro.get("blocking") if isinstance(ro.get("blocking"), list) else []
+        blocking = [f for f in (_compact_review_finding(r) for r in raw_blocking[:12]) if f]
+        if blocking:
+            out["blocking_findings"] = blocking
+        raw_esc = ro.get("escalation_findings") if isinstance(ro.get("escalation_findings"), list) else []
+        escalation = [f for f in (_compact_review_finding(r) for r in raw_esc[:8]) if f]
+        if escalation:
+            out["escalation_findings"] = escalation
+        raw_nb = ro.get("non_blocking") if isinstance(ro.get("non_blocking"), list) else []
+        if raw_nb:
+            out["non_blocking_count"] = len(raw_nb)
+    return out
+
+
 def _safe_attempt_projection(att: dict[str, Any], now: float) -> dict[str, Any]:
     """Preserve the recorded status. Only reconciliation can close an expired lease."""
     lease = {}
@@ -37,8 +108,7 @@ def _safe_attempt_projection(att: dict[str, Any], now: float) -> dict[str, Any]:
         "profile_hash": att.get("profile_hash"),
         "settlement": att.get("usage_source"),
         "external_kind": att.get("external_kind"),
-        "review": {key: value for key, value in (att.get("evidence_review") or {}).items()
-                   if key in ("status", "verifier_profile", "verifier_model", "verdict", "candidate_commit")},
+        "review": format_evidence_review_projection(att.get("evidence_review")),
         "model": att["model"],
         "status": att["status"],
         "candidate_commit": att.get("candidate_commit"),
@@ -259,6 +329,38 @@ def render_digest_markdown(store: KapiStore, goal_id: str) -> str:
         lines.append("## Recent Falsified Routes")
         for ev in d["recent_falsified_routes"][:5]:
             lines.append(f"- `{ev.get('commit_sha') or '-'}` — {ev['summary']}")
+
+    rejected_reviews = [
+        a for a in d.get("recent_attempts") or []
+        if isinstance(a.get("review"), dict)
+        and (
+            a["review"].get("blocking_findings")
+            or a["review"].get("escalation_findings")
+            or (a["review"].get("status") == "reject" and a["review"].get("reason"))
+        )
+    ]
+    if rejected_reviews:
+        lines.append("")
+        lines.append("## Latest Review Findings")
+        for att_r in rejected_reviews[:2]:
+            rev = att_r["review"]
+            lines.append(
+                f"- Attempt `{att_r['attempt_id']}` ({rev.get('verifier_profile') or 'verifier'}, "
+                f"status=`{rev.get('status')}`, reason=`{rev.get('rejection_reason') or '-'}`): "
+                f"{rev.get('reason') or ''}"
+            )
+            for f in (rev.get("blocking_findings") or [])[:8]:
+                loc = f"{f.get('file') or '?'}:{f.get('line') or '?'}"
+                fix_txt = f" | fix: {f['fix']}" if f.get("fix") else ""
+                lines.append(
+                    f"  - [{f.get('severity', 'high')}/{f.get('defect_type', 'bug')}] `{loc}`: "
+                    f"{f.get('issue', '')}{fix_txt}"
+                )
+            for f in (rev.get("escalation_findings") or [])[:4]:
+                loc = f"{f.get('file') or '?'}:{f.get('line') or '?'}"
+                lines.append(
+                    f"  - [escalation/{f.get('severity', 'critical')}] `{loc}`: {f.get('issue', '')}"
+                )
 
     return "\n".join(lines) + "\n"
 

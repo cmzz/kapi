@@ -2033,6 +2033,69 @@ class KapiStore:
             })
             return self._row_to_attempt(row)
 
+    def reclaim_host_native_lease(
+        self,
+        attempt_id: str,
+        lease_token: str,
+        *,
+        extend_sec: float = 1800.0,
+    ) -> dict[str, Any]:
+        """Losslessly reclaim/extend a local host_native checkout lease when revision & ownership still match.
+
+        Strictly restricted to `external_kind = 'host_native'` (no opaque external CLI subprocess).
+        Still fenced by matching `lease_token`, `goal.phase = 'active'`, `goal.revision = a.goal_revision`,
+        `wait_id IS NULL`, zero pending approvals, and active task ownership.
+        """
+        if not math.isfinite(extend_sec) or extend_sec <= 0:
+            raise ValueError("invalid lease extension")
+        with self._tx() as conn:
+            now = _utc_now()
+            new_exp = now + float(extend_sec)
+            new_dl = now + max(float(extend_sec) * 2.0, float(extend_sec) + 600.0)
+            cur = conn.execute(
+                """
+                UPDATE attempts
+                SET lease_expires_at = MAX(lease_expires_at, ?),
+                    dispatch_deadline = MAX(dispatch_deadline, ?),
+                    updated_at = ?
+                WHERE attempt_id = ? AND lease_token = ?
+                  AND external_kind = 'host_native'
+                  AND status IN ('reserved', 'running')
+                  AND EXISTS (
+                      SELECT 1 FROM goals
+                      WHERE goal_id = attempts.goal_id
+                        AND revision = attempts.goal_revision
+                        AND phase = 'active'
+                        AND wait_id IS NULL
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM tasks
+                      WHERE task_id = attempts.task_id
+                        AND status = 'in_progress'
+                        AND owner_attempt_id = attempts.attempt_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM human_approvals
+                      WHERE goal_id = attempts.goal_id AND status = 'pending'
+                  )
+                """,
+                (new_exp, new_dl, now, attempt_id, lease_token),
+            )
+            if cur.rowcount == 0:
+                raise ConflictError(f"host_native lease cannot be reclaimed for {attempt_id}")
+            row = conn.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            self._append_event(
+                conn,
+                row["goal_id"],
+                "attempt.reclaimed",
+                {
+                    "attempt_id": attempt_id,
+                    "expires": row["lease_expires_at"],
+                    "dispatch_deadline": row["dispatch_deadline"],
+                },
+            )
+            return self._row_to_attempt(row)
+
     def has_inflight_attempts(self, goal_id: str) -> bool:
         with self._ro() as conn:
             row = conn.execute(
@@ -2676,7 +2739,21 @@ class KapiStore:
                         (now, task_id),
                     )
                     new_rounds = int(grow["rounds_completed"]) + int(not is_final)
-                    new_streak = 0 if promoted or newly_proved else int(grow["no_progress_streak"]) + 1
+                    # In metric-free / command_gate goals (metric_value is None and target_metric is None),
+                    # verifying and advancing a distinct code task IS real forward progress — do NOT let
+                    # 8 consecutive passing code tasks trigger a false stagnation_limit halt.
+                    task_verified_progress = bool(
+                        not read_only
+                        and not is_final
+                        and trow["kind"] == "code"
+                        and metric_value is None
+                        and target_metric is None
+                    )
+                    new_streak = (
+                        0
+                        if (promoted or newly_proved or task_verified_progress)
+                        else int(grow["no_progress_streak"]) + 1
+                    )
                     new_phase = grow["phase"]
                     rev_bump = 0
                     blocked_code = grow["blocked_code"]

@@ -66,6 +66,7 @@ READONLY_REVIEW_SCHEMA: dict[str, Any] = {
                             "security",
                             "missing-requirement",
                             "regression",
+                            "infra-oracle-gap",
                             "style",
                             "noise",
                         ],
@@ -491,11 +492,19 @@ def _build_review_prompt(
             lines.append(f"- Diff Stat (`{cand.base_sha[:12]}..{cand.candidate_sha[:12]}`):\n```\n{stat_txt[:2000]}\n```")
         lines.append("")
 
+    lines.append(
+        "Oracle & External Infrastructure Guidance: If the Oracle command passed (`passed=True`) "
+        "but skipped tests requiring external containers/services (e.g. Docker, PostgreSQL, MySQL, MinIO, Redis) "
+        "that cannot run inside a clean detached checkout, do NOT misclassify missing test containers as a code bug. "
+        "If an unexecuted external verification blocks acceptance, explicitly report it with "
+        'defect_type="infra-oracle-gap" and a concrete fix (e.g. updating `--test-cmd` or running external verification).'
+    )
+    lines.append("")
     lines.append("## Output Contract")
     lines.append(
         "Return ONLY valid JSON matching the schema: "
         '{"verdict":"approve"|"reject","summary":"...","findings":[{"severity":"critical"|"high"|"medium"|"low",'
-        '"defect_type":"contract-break"|"bug"|"security"|"missing-requirement"|"regression"|"style"|"noise",'
+        '"defect_type":"contract-break"|"bug"|"security"|"missing-requirement"|"regression"|"infra-oracle-gap"|"style"|"noise",'
         '"repo":"<repo_key>","file":"<repo-relative path>","line":<positive int>,"issue":"...","fix":"..."}]}. '
         "Every blocking finding MUST cite an exact existing file path and 1-based line number."
     )

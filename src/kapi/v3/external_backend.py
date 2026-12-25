@@ -187,7 +187,29 @@ def handle_expired_external_attempt(
     if kind == "host_native":
         from . import host_driver
 
+        wt_path = Path(attempt["worktree_path"]) if attempt.get("worktree_path") else None
+        archived_patch = host_driver._archive_rejected_patch(
+            store.db_path,
+            goal["goal_id"],
+            aid,
+            wt_path,
+            base_commit=attempt.get("base_commit"),
+            reason="host_native_lease_expired",
+        )
         host_driver._destroy_tracked_scratch(store.db_path, aid, require_tracked=False)
+        store.fail_attempt(
+            attempt_id=aid,
+            reason="host_native_lease_expired",
+            actual_usd=0.0,
+            timed_out=True,
+            outcome_unknown=False,
+            consume_retry=False,
+        )
+        return {
+            "attempt_id": aid,
+            "reconciled": "host_native_lease_expired",
+            "archived_patch": archived_patch,
+        }
     sent = attempt["status"] == "running"
     reason = "external_result_unknown" if sent else "external_not_dispatched"
     store.fail_attempt(

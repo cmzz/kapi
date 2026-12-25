@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from . import contracts
 from . import daemon as _daemon
+from . import digest as _digest
 from . import external as _external
 from . import host as _host
 from . import merge_queue_v3 as _mq
@@ -177,12 +178,25 @@ def format_bounded_report_summary(
         if stderr_t:
             lines.append("stderr_tail:\n" + stderr_t)
 
-    ev_rev = att.get("evidence_review")
-    if isinstance(ev_rev, dict):
+    ev_proj = _digest.format_evidence_review_projection(att.get("evidence_review"))
+    if ev_proj:
         lines.append(
-            f"evidence_review: status={ev_rev.get('status')} "
-            f"reason={str(ev_rev.get('rejection_reason') or ev_rev.get('summary') or '').strip()[:300]}"
+            f"evidence_review: status={ev_proj.get('status')} "
+            f"verifier={ev_proj.get('verifier_profile') or '-'} "
+            f"rejection_reason={ev_proj.get('rejection_reason') or '-'}"
         )
+        if ev_proj.get("reason"):
+            lines.append(f"review_summary: {str(ev_proj['reason'])[:500]}")
+        for f in (ev_proj.get("blocking_findings") or [])[:8]:
+            loc = f"{f.get('file') or '?'}:{f.get('line') or '?'}"
+            fix_txt = f" | fix: {f['fix']}" if f.get("fix") else ""
+            lines.append(
+                f"  - [{f.get('severity', 'high')}/{f.get('defect_type', 'bug')}] {loc}: "
+                f"{f.get('issue', '')}{fix_txt}"
+            )
+        for f in (ev_proj.get("escalation_findings") or [])[:4]:
+            loc = f"{f.get('file') or '?'}:{f.get('line') or '?'}"
+            lines.append(f"  - [escalation] {loc}: {f.get('issue', '')}")
 
     raw = "\n".join(lines)
     if len(raw) <= max_chars:
@@ -416,19 +430,21 @@ def checkout_task(
 
     inflight_code = _active_inflight_code_tasks(store, goal_id)
     max_conc = max(1, int(goal.get("max_concurrency") or 1))
-    selectable = _mq.select_parallel_ready_tasks(ready, inflight_code, max_concurrency=max_conc)
 
     if task_id:
-        matches = [t for t in selectable if t["task_id"] == task_id]
-        if not matches:
-            # Check if task exists in ready but conflicts with inflight write_scopes or concurrency cap
-            if any(t["task_id"] == task_id for t in ready):
-                raise ConflictError(
-                    f"task {task_id} cannot run concurrently with active attempts (overlapping write_scopes or max_concurrency={max_conc})"
-                )
+        ready_matches = [t for t in ready if t["task_id"] == task_id]
+        if not ready_matches:
             raise ConflictError(f"task {task_id} is not ready in goal {goal_id}")
-        task = matches[0]
+        target_task = ready_matches[0]
+        # When a specific task_id is requested, validate concurrency & write_scopes against
+        # ACTUAL inflight tasks (not other idle pending tasks).
+        if not _mq.select_parallel_ready_tasks([target_task], inflight_code, max_concurrency=max_conc):
+            raise ConflictError(
+                f"task {task_id} cannot run concurrently with active attempts (overlapping write_scopes or max_concurrency={max_conc})"
+            )
+        task = target_task
     else:
+        selectable = _mq.select_parallel_ready_tasks(ready, inflight_code, max_concurrency=max_conc)
         if not selectable:
             raise ConflictError(
                 f"concurrency cap ({max_conc}) or overlapping write_scopes blocks checkout for goal {goal_id}"
@@ -579,8 +595,9 @@ def heartbeat_attempt(
     lease_token: str,
     *,
     lease_sec: float = 1800.0,
+    reclaim: bool = True,
 ) -> dict[str, Any]:
-    """Renew an active host-native attempt lease based on observed worktree progress."""
+    """Renew an active host-native attempt lease (losslessly reclaiming expired local leases when fenced)."""
     att = store.get_attempt(attempt_id)
     if att["goal_id"] != goal_id or att.get("external_kind") != "host_native":
         raise ConflictError(f"attempt {attempt_id} is not a host_native attempt for goal {goal_id}")
@@ -597,13 +614,31 @@ def heartbeat_attempt(
     cur_exp = float(att.get("lease_expires_at") or 0.0)
     if now_ts + eff_extend <= cur_exp + 1.0:
         eff_extend = (cur_exp - now_ts) + 60.0
-    renewed = store.renew_lease(
-        attempt_id,
-        lease_token,
-        extend_sec=eff_extend,
-        progress_digest=digest,
-    )
-    return {"ok": True, "attempt_id": attempt_id, "renewed": bool(renewed), "progress_digest": digest}
+    reclaimed = False
+    try:
+        renewed = store.renew_lease(
+            attempt_id,
+            lease_token,
+            extend_sec=eff_extend,
+            progress_digest=digest,
+        )
+    except ConflictError:
+        if not reclaim:
+            raise
+        renewed = store.reclaim_host_native_lease(
+            attempt_id,
+            lease_token,
+            extend_sec=eff_extend,
+        )
+        reclaimed = True
+    return {
+        "ok": True,
+        "attempt_id": attempt_id,
+        "renewed": bool(renewed),
+        "reclaimed": reclaimed,
+        "lease_expires_at": renewed.get("lease_expires_at") if isinstance(renewed, dict) else None,
+        "progress_digest": digest,
+    }
 
 
 def submit_attempt(
@@ -616,6 +651,7 @@ def submit_attempt(
     profiles: dict[str, _router.ModelProfile] | None = None,
     dispatch_fn: Callable[..., _router.ExecutionResult] = _router.dispatch_profile,
     notify_config: Any | None = None,
+    auto_reclaim: bool = True,
 ) -> dict[str, Any]:
     """Seal, independently verify (Oracle + cross-vendor review), and promote a host-native subagent attempt."""
     goal = store.get_goal(goal_id)
@@ -631,11 +667,20 @@ def submit_attempt(
     attempt_branch = att.get("attempt_branch")
 
     # 1. Verify active lease ownership INSIDE goal git lock BEFORE touching scratch or DB,
-    #    then destroy tracked scratch (Fail-Closed if sidecar missing/corrupt) and seal candidate!
+    #    losslessly reclaiming a locally expired host_native checkout when lease_token & goal_revision
+    #    still match and no pending approvals/phase changes intervened!
     with _daemon._goal_git_lock(store, goal_id):
         fresh_att = store.get_attempt(attempt_id)
         if not store.dispatch_owned(attempt_id, lease_token):
-            raise ConflictError(f"attempt lease expired or revoked for {attempt_id}")
+            reclaimed_ok = False
+            if auto_reclaim and wt_path is not None and wt_path.is_dir():
+                try:
+                    store.reclaim_host_native_lease(attempt_id, lease_token, extend_sec=1800.0)
+                    reclaimed_ok = store.dispatch_owned(attempt_id, lease_token)
+                except ConflictError:
+                    reclaimed_ok = False
+            if not reclaimed_ok:
+                raise ConflictError(f"attempt lease expired or revoked for {attempt_id}")
         if not _destroy_tracked_scratch(store.db_path, attempt_id, require_tracked=True):
             archived_patch = _archive_rejected_patch(
                 store.db_path,
@@ -751,6 +796,7 @@ def submit_attempt(
         else ("promoted" if final_att["status"] == "verified" else final_att["status"])
     )
     bounded_receipt = _bound_oracle_receipt_copy(final_att.get("oracle_receipt"))
+    review_projection = _digest.format_evidence_review_projection(final_att.get("evidence_review"))
     report_summary = format_bounded_report_summary(final_att, archived_patch=archived_patch)
     return {
         "ok": final_att["status"] == "verified",
@@ -763,6 +809,7 @@ def submit_attempt(
         "action": action,
         "candidate_commit": final_att.get("candidate_commit"),
         "rejection_reason": final_att.get("rejection_reason"),
+        "evidence_review": review_projection or None,
         "archived_patch": archived_patch,
         "report_summary": report_summary,
         "oracle_receipt": bounded_receipt,
@@ -778,29 +825,49 @@ def abort_attempt(
     lease_token: str,
     *,
     reason: str = "host_subagent_aborted",
+    force_expired: bool = True,
 ) -> dict[str, Any]:
-    """Cleanly abort an in-flight host-native attempt, destroying scratch and worktree."""
+    """Cleanly abort an active or locally expired host-native attempt, archiving WIP & releasing task."""
     goal = store.get_goal(goal_id)
     repo_root = Path(goal["repo_root"])
     att = store.get_attempt(attempt_id)
     if att["goal_id"] != goal_id or att.get("external_kind") != "host_native":
         raise ConflictError(f"attempt {attempt_id} is not a host_native attempt for goal {goal_id}")
+    archived_patch: str | None = None
     with _daemon._goal_git_lock(store, goal_id):
-        if not store.dispatch_owned(attempt_id, lease_token):
+        fresh = store.get_attempt(attempt_id)
+        owned = store.dispatch_owned(attempt_id, lease_token)
+        expired_matching = (
+            force_expired
+            and fresh.get("status") in ("reserved", "running")
+            and fresh.get("lease_token") == lease_token
+        )
+        if not owned and not expired_matching:
             raise ConflictError(f"attempt lease expired or not owned for {attempt_id}")
-        wt_path = Path(att["worktree_path"]) if att.get("worktree_path") else None
+        wt_path = Path(fresh["worktree_path"]) if fresh.get("worktree_path") else None
+        archived_patch = _archive_rejected_patch(
+            store.db_path,
+            goal_id,
+            attempt_id,
+            wt_path,
+            base_commit=fresh.get("base_commit"),
+            reason=(reason or "host_subagent_aborted")[:300],
+        )
         _destroy_tracked_scratch(store.db_path, attempt_id, require_tracked=False)
         store.fail_attempt(
             attempt_id=attempt_id,
             reason=(reason or "host_subagent_aborted")[:300],
-            actual_usd=att["reserved_usd"],
+            actual_usd=0.0,
             usage_source="reserved",
+            consume_retry=False,
         )
-        _daemon._cleanup_worktree(repo_root, wt_path, att.get("attempt_branch"))
+        _daemon._cleanup_worktree(repo_root, wt_path, fresh.get("attempt_branch"))
     return {
         "ok": True,
         "goal_id": goal_id,
         "attempt_id": attempt_id,
         "action": "aborted",
+        "aborted": True,
+        "archived_patch": archived_patch,
         "reason": reason,
     }

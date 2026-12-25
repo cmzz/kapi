@@ -37,12 +37,21 @@ _TASK_LINE_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*(.*)$")
 _DEPENDS_RE = re.compile(r"(?i)\bdepends[_-]on\s*:\s*(.+?)(?=\s*\bwrite[_-]scope\s*:|$)")
 _SCOPE_RE = re.compile(r"(?i)\bwrite[_-]scope\s*:\s*([a-zA-Z0-9_./,-]+)")
 _TASK_ID_PREFIX_RE = re.compile(r"^(T?\d+(?:\.\d+)*)\b[:.)\-\s]*")
+_EXTERNAL_RUNTIME_KW_RE = re.compile(
+    r"(?i)\b(docker|docker-compose|testcontainers|postgres|postgresql|mysql|mariadb|minio|redis|kafka|mongodb|containers?)\b"
+)
+_NO_DEPS_TOKENS = frozenset({"none", "null", "empty", "-"})
 
 DEFAULT_EFFECTIVENESS_TOTAL_USD = 200.0
 DEFAULT_EFFECTIVENESS_DAILY_USD = 100.0
 
 
-def parse_spec_tasks_dag(tasks_text: str, *, change: str) -> list[dict[str, Any]]:
+def parse_spec_tasks_dag(
+    tasks_text: str,
+    *,
+    change: str,
+    section_barriers: bool = True,
+) -> list[dict[str, Any]]:
     """Two-pass deterministic `tasks.md` DAG compiler (pending items only).
 
     Supports explicit `depends_on:` referencing original OpenSpec IDs (`1.1`, `T2`)
@@ -94,15 +103,22 @@ def parse_spec_tasks_dag(tasks_text: str, *, change: str) -> list[dict[str, Any]
             alias_to_key[source_id.lower()] = task_key
 
         explicit_deps: list[str] = []
+        explicit_no_deps = False
         m_dep = _DEPENDS_RE.search(text)
         if m_dep:
             dep_body = m_dep.group(1).strip()
-            for tok in re.split(r"[,;\s]+", dep_body):
-                t = tok.strip().strip("[](){}\"'`.,;")
-                if t:
-                    explicit_deps.append(t)
-            if dep_body and not explicit_deps:
-                raise ValueError(f"from_spec_invalid_dependency_syntax:{task_key}:{dep_body}")
+            if dep_body.lower() in ("[]", "()", "none", "null", "-"):
+                explicit_no_deps = True
+            else:
+                for tok in re.split(r"[,;\s]+", dep_body):
+                    t = tok.strip().strip("[](){}\"'`.,;")
+                    if t:
+                        explicit_deps.append(t)
+                if explicit_deps and all(t.lower() in _NO_DEPS_TOKENS for t in explicit_deps):
+                    explicit_deps = []
+                    explicit_no_deps = True
+                elif dep_body and not explicit_deps:
+                    raise ValueError(f"from_spec_invalid_dependency_syntax:{task_key}:{dep_body}")
 
         write_scopes: list[str] = []
         m_sc = _SCOPE_RE.search(text)
@@ -124,6 +140,7 @@ def parse_spec_tasks_dag(tasks_text: str, *, change: str) -> list[dict[str, Any]
                 "description": "\n".join(desc_parts),
                 "section": current_section,
                 "explicit_deps": explicit_deps,
+                "explicit_no_deps": explicit_no_deps,
                 "write_scopes": write_scopes,
                 "priority": 100 + idx,
             }
@@ -160,7 +177,7 @@ def parse_spec_tasks_dag(tasks_text: str, *, change: str) -> list[dict[str, Any]
                     raise ValueError(f"from_spec_self_dependency:{tk}")
                 if target not in resolved_deps:
                     resolved_deps.append(target)
-        else:
+        elif section_barriers and not item.get("explicit_no_deps"):
             prev_sec = prev_section_for.get(item["section"])
             if prev_sec is not None:
                 # Full wave barrier: tasks in wave N wait for all tasks in wave N-1
@@ -237,6 +254,66 @@ def compute_parallel_waves(
         "max_wave_width": max_wave_width,
         "serial_reasons": serial_reasons,
     }
+
+
+def detect_from_spec_warnings(
+    dag_tasks: list[dict[str, Any]],
+    *,
+    oracle_cmd: str,
+    verify_source: str,
+    parallelism: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Detect high-risk structural mismatches before Goal creation (never blocks launch)."""
+    warnings: list[dict[str, Any]] = []
+    oracle_haystack = f"{oracle_cmd} {verify_source}".lower()
+
+    flagged_tasks: list[str] = []
+    matched_kws: set[str] = set()
+    for t in dag_tasks:
+        txt = f"{t.get('subject', '')}\n{t.get('description', '')}"
+        kws = {m.group(1).lower() for m in _EXTERNAL_RUNTIME_KW_RE.finditer(txt)}
+        missing_in_oracle = {kw for kw in kws if kw not in oracle_haystack}
+        if missing_in_oracle:
+            flagged_tasks.append(str(t.get("task_key") or ""))
+            matched_kws.update(missing_in_oracle)
+
+    if flagged_tasks:
+        warnings.append(
+            {
+                "code": "oracle_external_runtime_mismatch",
+                "severity": "warning",
+                "tasks": flagged_tasks,
+                "detected_keywords": sorted(matched_kws),
+                "message": (
+                    "Some tasks mention external containers/services "
+                    f"({', '.join(sorted(matched_kws))}) not referenced in the Oracle command "
+                    f"({verify_source}). Clean-checkout Oracle runs that skip container tests "
+                    "may cause cross-vendor final review to flag an infra-oracle-gap."
+                ),
+                "hint": (
+                    "Wire the integration check into `--test-cmd` / `.kapi/verify.toml` if available "
+                    "in clean checkouts, or move live container verification outside Kapi code tasks."
+                ),
+            }
+        )
+
+    if parallelism.get("serial_reasons"):
+        warnings.append(
+            {
+                "code": "serialized_task_graph",
+                "severity": "info",
+                "serial_reasons": list(parallelism["serial_reasons"]),
+                "message": (
+                    "Task DAG currently serializes to max_wave_width="
+                    f"{parallelism.get('max_wave_width')} ({', '.join(parallelism['serial_reasons'])})."
+                ),
+                "hint": (
+                    "Pass `--no-section-barriers` or add `depends_on: none` on independent tasks "
+                    "in `tasks.md` to unlock parallel waves."
+                ),
+            }
+        )
+    return warnings
 
 
 def resolve_verification_plan(
@@ -421,6 +498,7 @@ def launch_from_spec(
     request_id: str | None = None,
     skip_preflight: bool = False,
     allow_kapi_source_edits: bool = False,
+    section_barriers: bool = True,
 ) -> dict[str, Any]:
     """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
     if not isinstance(change, str) or not contracts._NAME.fullmatch(change) or ".." in change:
@@ -493,7 +571,11 @@ def launch_from_spec(
 
         tasks_md = change_dir / "tasks.md"
         if tasks_md.is_file():
-            dag_tasks = parse_spec_tasks_dag(tasks_md.read_text(encoding="utf-8", errors="replace"), change=change)
+            dag_tasks = parse_spec_tasks_dag(
+                tasks_md.read_text(encoding="utf-8", errors="replace"),
+                change=change,
+                section_barriers=bool(section_barriers),
+            )
         else:
             dag_tasks = []
         if not dag_tasks:
@@ -582,6 +664,14 @@ def launch_from_spec(
             allow_kapi_source_edits=bool(allow_kapi_source_edits),
         )
 
+    parallelism = compute_parallel_waves(dag_tasks, max_concurrency=eff_conc)
+    warnings = detect_from_spec_warnings(
+        dag_tasks,
+        oracle_cmd=vplan["oracle_cmd"],
+        verify_source=vplan["source"],
+        parallelism=parallelism,
+    )
+
     preview = {
         "change": change,
         "repo_root": str(root),
@@ -601,7 +691,8 @@ def launch_from_spec(
         "daily_budget_usd": daily_budget_usd,
         "scenarios_count": len(contract["scenario_ids"]),
         "tasks_count": len(dag_tasks),
-        "parallelism": compute_parallel_waves(dag_tasks, max_concurrency=eff_conc),
+        "parallelism": parallelism,
+        "warnings": warnings,
         "tasks": [
             {
                 "task_key": t["task_key"],
@@ -620,6 +711,7 @@ def launch_from_spec(
             "ok": True,
             "mode": "preview",
             "preview": preview,
+            "warnings": warnings,
             "readiness": readiness,
             "environment": env_probe,
             "next_command": f"kapi goal from-spec --change {shlex.quote(change)} --yes",
@@ -703,6 +795,7 @@ def launch_from_spec(
         "goal": goal,
         "tasks_created": len(created_tasks),
         "preview": preview,
+        "warnings": warnings,
         "readiness": readiness,
         "next_command": f"kapi daemon run --goal-id {goal_id}",
     }
