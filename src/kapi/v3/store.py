@@ -2046,8 +2046,8 @@ class KapiStore:
         Still fenced by matching `lease_token`, `goal.phase = 'active'`, `goal.revision = a.goal_revision`,
         `wait_id IS NULL`, zero pending approvals, and active task ownership.
         """
-        if not math.isfinite(extend_sec) or extend_sec <= 0:
-            raise ValueError("invalid lease extension")
+        if not math.isfinite(extend_sec) or extend_sec <= 0 or extend_sec > 86400.0:
+            raise ValueError("invalid lease extension (must be in (0, 86400])")
         with self._tx() as conn:
             now = _utc_now()
             new_exp = now + float(extend_sec)
@@ -2060,7 +2060,7 @@ class KapiStore:
                     updated_at = ?
                 WHERE attempt_id = ? AND lease_token = ?
                   AND external_kind = 'host_native'
-                  AND status IN ('reserved', 'running')
+                  AND status = 'running'
                   AND EXISTS (
                       SELECT 1 FROM goals
                       WHERE goal_id = attempts.goal_id
@@ -2748,6 +2748,7 @@ class KapiStore:
                         and trow["kind"] == "code"
                         and metric_value is None
                         and target_metric is None
+                        and (not contract or contract.get("coverage_mode") == "command_gate")
                     )
                     new_streak = (
                         0
@@ -2966,6 +2967,7 @@ class KapiStore:
         usage_source: str | None = None,
         consume_retry: bool = True,
         pause_on_same_revision: dict[str, Any] | None = None,
+        require_expired_before: float | None = None,
     ) -> dict[str, Any]:
         """Mark an in-flight (reserved/running) attempt failed/timed_out, settle cost, update stagnation."""
         now = _utc_now()
@@ -2980,6 +2982,14 @@ class KapiStore:
             ).fetchone()
             if arow is None:
                 raise NotFoundError(f"attempt not found: {attempt_id}")
+            if (
+                require_expired_before is not None
+                and arow["status"] in ("reserved", "running")
+                and float(arow["lease_expires_at"] or 0.0) > float(require_expired_before)
+            ):
+                res_skip = self._row_to_attempt(arow)
+                res_skip["skipped_not_expired"] = True
+                return res_skip
             gbp_row = conn.execute(
                 "SELECT budget_policy FROM goals WHERE goal_id = ?", (arow["goal_id"],)
             ).fetchone()

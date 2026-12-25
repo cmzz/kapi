@@ -1788,9 +1788,10 @@ def reconcile_goal(
                 # An unseen reply could still arrive. A remote edit, even a
                 # commit already present locally, is never proof of completion.
                 exp_action = _ext_backend.handle_expired_external_attempt(
-                    store, goal, att, orca_client=orca_client
+                    store, goal, att, orca_client=orca_client, now_ts=now
                 )
-                terminal_transitioned = True
+                if exp_action.get("reconciled") != "host_native_lease_reclaimed":
+                    terminal_transitioned = True
                 if (
                     exp_action.get("reconciled") in (
                         "orca_not_dispatched",

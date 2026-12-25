@@ -836,11 +836,20 @@ def abort_attempt(
     archived_patch: str | None = None
     with _daemon._goal_git_lock(store, goal_id):
         fresh = store.get_attempt(attempt_id)
+        fresh_goal = store.get_goal(goal_id)
+        fresh_task = store.get_task(fresh["task_id"])
         owned = store.dispatch_owned(attempt_id, lease_token)
         expired_matching = (
             force_expired
+            and fresh.get("external_kind") == "host_native"
             and fresh.get("status") in ("reserved", "running")
             and fresh.get("lease_token") == lease_token
+            and fresh_goal["phase"] == "active"
+            and fresh_goal.get("wait_id") is None
+            and int(fresh_goal["revision"]) == int(fresh["goal_revision"])
+            and not store.list_approvals(goal_id, status="pending")
+            and fresh_task["status"] == "in_progress"
+            and fresh_task.get("owner_attempt_id") == attempt_id
         )
         if not owned and not expired_matching:
             raise ConflictError(f"attempt lease expired or not owned for {attempt_id}")
@@ -854,14 +863,16 @@ def abort_attempt(
             reason=(reason or "host_subagent_aborted")[:300],
         )
         _destroy_tracked_scratch(store.db_path, attempt_id, require_tracked=False)
+        sent_running = fresh.get("status") == "running"
         store.fail_attempt(
             attempt_id=attempt_id,
             reason=(reason or "host_subagent_aborted")[:300],
-            actual_usd=0.0,
+            actual_usd=None if sent_running else 0.0,
             usage_source="reserved",
             consume_retry=False,
         )
-        _daemon._cleanup_worktree(repo_root, wt_path, fresh.get("attempt_branch"))
+        if not store.is_worktree_locked(attempt_id):
+            _daemon._cleanup_worktree(repo_root, wt_path, fresh.get("attempt_branch"))
     return {
         "ok": True,
         "goal_id": goal_id,

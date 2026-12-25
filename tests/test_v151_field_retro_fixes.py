@@ -470,3 +470,85 @@ def test_fix4_and_fix5_from_spec_warnings_infra_gap_and_parallel_sections(tmp_pa
         ],
     }
     jsonschema.validate(sample, _ro_review.READONLY_REVIEW_SCHEMA)
+
+
+# ---------------------------------------------------------------------------
+# Audit Round-1 P1 Regressions (Concurrency, Fencing & Soft Budget Accounting)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_reconcile_does_not_clobber_reclaimed_host_native_attempt_and_soft_budget_settles(
+    tmp_path: Path,
+) -> None:
+    from kapi.v3 import external_backend as _ext_backend
+
+    repo = _init_repo(tmp_path)
+    store = KapiStore(tmp_path / "p1-audit.db")
+    profs = _profiles()
+    g = store.create_goal(
+        title="Soft Budget Fencing",
+        objective="Verify reclaim race, abort fencing, and conservative soft-budget settlement",
+        repo_root=repo,
+        oracle_cmd="python3 judge.py",
+        protected_paths=["judge.py"],
+        protected_hashes=_oracle.snapshot_protected_hashes(repo, ["judge.py"]),
+        generator_profile="claude",
+        verifier_profile="codex",
+        verifier_review_mode="off",
+        budget_policy="soft",
+        total_budget_usd=30.0,
+        daily_budget_usd=30.0,
+        max_concurrency=3,
+    )
+    gid = g["goal_id"]
+    t1 = store.add_task(gid, subject="Race task", description="Edit app.py", write_scopes=["app.py"])
+    t2 = store.add_task(gid, subject="Abort fence task", description="Edit b.py", write_scopes=["b.py"])
+
+    # P1-1: Stale expired snapshot passed to handle_expired_external_attempt AFTER reclaim MUST be skipped!
+    co1 = _hd.checkout_task(store, gid, task_id=t1["task_id"], profiles=profs, worktree_base=tmp_path / "wts")
+    expired_ts = time.time() - 100.0
+    with store._tx() as conn:
+        conn.execute(
+            "UPDATE attempts SET lease_expires_at = ? WHERE attempt_id = ?",
+            (expired_ts, co1["attempt_id"]),
+        )
+    stale_snapshot = store.get_attempt(co1["attempt_id"])
+    # Concurrent reclaim renews the lease!
+    _hd.heartbeat_attempt(store, gid, co1["attempt_id"], co1["lease_token"], lease_sec=1800.0)
+    assert store.dispatch_owned(co1["attempt_id"], co1["lease_token"]) is True
+
+    # Now reconcile runs with the stale snapshot -> MUST detect reclaim and NOT clobber worktree/scratch/DB!
+    res_race = _ext_backend.handle_expired_external_attempt(
+        store, store.get_goal(gid), stale_snapshot, now_ts=time.time()
+    )
+    assert res_race["reconciled"] == "host_native_lease_reclaimed"
+    assert store.get_attempt(co1["attempt_id"])["status"] == "running"
+    assert Path(co1["scratch_dir"]).is_dir()
+    assert Path(co1["worktree_path"]).is_dir()
+
+    # P1-3: Conservative cost accounting on soft-budget abort (unknown running cost MUST NOT be settled as $0.00!)
+    snap_before = store.get_budget_snapshot(gid)
+    ab1 = _hd.abort_attempt(store, gid, co1["attempt_id"], co1["lease_token"], reason="cancel_soft")
+    assert ab1["ok"] is True
+    snap_after = store.get_budget_snapshot(gid)
+    att1_final = store.get_attempt(co1["attempt_id"])
+    assert att1_final["actual_usd"] > 0.0
+    assert snap_after.total_committed_usd >= snap_before.total_committed_usd + att1_final["reserved_usd"] - 1e-6
+    assert store.get_task(t1["task_id"])["retry_count"] == 0
+
+    # P1-2: abort_attempt MUST fail closed when goal is paused (even with matching lease_token & force_expired=True)!
+    co2 = _hd.checkout_task(store, gid, task_id=t2["task_id"], profiles=profs, worktree_base=tmp_path / "wts")
+    store.update_goal_phase(
+        gid,
+        expected_revision=store.get_goal(gid)["revision"],
+        phase="paused",
+        blocked_code="manual_pause",
+        blocked_message="Operator paused goal",
+    )
+    with pytest.raises(ConflictError):
+        _hd.abort_attempt(store, gid, co2["attempt_id"], co2["lease_token"], reason="stale_subagent")
+    # Scratch & worktree MUST remain untouched while goal is paused!
+    assert Path(co2["scratch_dir"]).is_dir()
+    assert Path(co2["worktree_path"]).is_dir()
+    # Cleanup scratch for tidy test teardown
+    _hd._destroy_tracked_scratch(store.db_path, co2["attempt_id"], require_tracked=False)

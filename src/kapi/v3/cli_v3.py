@@ -891,6 +891,8 @@ def cmd_goal_from_spec(args: argparse.Namespace) -> None:
         root = _resolve_repo_root(args.repo)
         do_yes = bool(args.yes or args.run)
         if getattr(args, "node", None):
+            if getattr(args, "no_section_barriers", False):
+                raise ValueError("--no-section-barriers is not yet supported with --node remote submission; use explicit `depends_on: none` in tasks.md")
             nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
             receipts_path = Path(args.receipts_file).expanduser() if getattr(args, "receipts_file", None) else None
             node_cfg = _remote_node.resolve_node_spec(

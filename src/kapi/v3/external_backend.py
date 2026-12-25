@@ -176,6 +176,7 @@ def handle_expired_external_attempt(
     attempt: dict[str, Any],
     *,
     orca_client: Any = None,
+    now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Fail-closed expiration handling shared across all external backends."""
     aid = attempt["attempt_id"]
@@ -185,31 +186,45 @@ def handle_expired_external_attempt(
 
         return orca_worker.expire_orca_attempt(store, goal, attempt, client=orca_client)
     if kind == "host_native":
+        import time as _time
+        from . import daemon as _daemon
         from . import host_driver
 
-        wt_path = Path(attempt["worktree_path"]) if attempt.get("worktree_path") else None
-        archived_patch = host_driver._archive_rejected_patch(
-            store.db_path,
-            goal["goal_id"],
-            aid,
-            wt_path,
-            base_commit=attempt.get("base_commit"),
-            reason="host_native_lease_expired",
-        )
-        host_driver._destroy_tracked_scratch(store.db_path, aid, require_tracked=False)
-        store.fail_attempt(
-            attempt_id=aid,
-            reason="host_native_lease_expired",
-            actual_usd=0.0,
-            timed_out=True,
-            outcome_unknown=False,
-            consume_retry=False,
-        )
-        return {
-            "attempt_id": aid,
-            "reconciled": "host_native_lease_expired",
-            "archived_patch": archived_patch,
-        }
+        eff_now = float(now_ts) if now_ts is not None else _time.time()
+        with _daemon._goal_git_lock(store, goal["goal_id"]):
+            fresh = store.get_attempt(aid)
+            if fresh.get("status") not in ("reserved", "running") or float(
+                fresh.get("lease_expires_at") or 0.0
+            ) > eff_now:
+                return {"attempt_id": aid, "reconciled": "host_native_lease_reclaimed"}
+            wt_path = Path(fresh["worktree_path"]) if fresh.get("worktree_path") else None
+            archived_patch = host_driver._archive_rejected_patch(
+                store.db_path,
+                goal["goal_id"],
+                aid,
+                wt_path,
+                base_commit=fresh.get("base_commit"),
+                reason="host_native_lease_expired",
+            )
+            sent_hn = fresh.get("status") == "running"
+            fail_res = store.fail_attempt(
+                attempt_id=aid,
+                reason="host_native_lease_expired",
+                actual_usd=None if sent_hn else 0.0,
+                usage_source="reserved",
+                timed_out=True,
+                outcome_unknown=False,
+                consume_retry=False,
+                require_expired_before=eff_now,
+            )
+            if fail_res.get("skipped_not_expired"):
+                return {"attempt_id": aid, "reconciled": "host_native_lease_reclaimed"}
+            host_driver._destroy_tracked_scratch(store.db_path, aid, require_tracked=False)
+            return {
+                "attempt_id": aid,
+                "reconciled": "host_native_lease_expired",
+                "archived_patch": archived_patch,
+            }
     sent = attempt["status"] == "running"
     reason = "external_result_unknown" if sent else "external_not_dispatched"
     store.fail_attempt(

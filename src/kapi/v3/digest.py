@@ -59,12 +59,16 @@ def format_evidence_review_projection(ev_rev: dict[str, Any] | None) -> dict[str
         "verifier_model",
         "verdict",
         "candidate_commit",
-        "rejection_reason",
     ):
         if key in ev_rev and ev_rev[key] is not None:
             out[key] = ev_rev[key]
 
     ro = ev_rev.get("readonly_review") if isinstance(ev_rev.get("readonly_review"), dict) else None
+    if "verdict" not in out and ro and ro.get("verdict") is not None:
+        out["verdict"] = ro.get("verdict")
+    raw_rej = ev_rev.get("rejection_reason")
+    if isinstance(raw_rej, str) and raw_rej.strip():
+        out["rejection_reason"] = oracle._redact(raw_rej.strip())[:300]
     raw_reason = ev_rev.get("reason") or (ro.get("summary") if ro else None) or ev_rev.get("summary")
     if isinstance(raw_reason, str) and raw_reason.strip():
         out["reason"] = oracle._redact(raw_reason.strip())[:600]

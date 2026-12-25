@@ -262,10 +262,12 @@ def detect_from_spec_warnings(
     oracle_cmd: str,
     verify_source: str,
     parallelism: dict[str, Any],
+    verify_commands: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect high-risk structural mismatches before Goal creation (never blocks launch)."""
     warnings: list[dict[str, Any]] = []
-    oracle_haystack = f"{oracle_cmd} {verify_source}".lower()
+    extra_cmds = " ".join(verify_commands or [])
+    oracle_haystack = f"{oracle_cmd} {verify_source} {extra_cmds}".lower()
 
     flagged_tasks: list[str] = []
     matched_kws: set[str] = set()
@@ -298,19 +300,26 @@ def detect_from_spec_warnings(
         )
 
     if parallelism.get("serial_reasons"):
+        reasons = list(parallelism["serial_reasons"])
+        if any("section_wave_barrier" in r for r in reasons):
+            hint = (
+                "Pass `--no-section-barriers` or add `depends_on: none` on independent tasks "
+                "in `tasks.md` to unlock parallel waves."
+            )
+        elif any("max_concurrency=1" in r for r in reasons):
+            hint = "Pass `--max-concurrency 4` to allow parallel wave dispatch."
+        else:
+            hint = "Relax unnecessary `depends_on:` chains in `tasks.md` to widen parallel waves."
         warnings.append(
             {
                 "code": "serialized_task_graph",
                 "severity": "info",
-                "serial_reasons": list(parallelism["serial_reasons"]),
+                "serial_reasons": reasons,
                 "message": (
                     "Task DAG currently serializes to max_wave_width="
-                    f"{parallelism.get('max_wave_width')} ({', '.join(parallelism['serial_reasons'])})."
+                    f"{parallelism.get('max_wave_width')} ({', '.join(reasons)})."
                 ),
-                "hint": (
-                    "Pass `--no-section-barriers` or add `depends_on: none` on independent tasks "
-                    "in `tasks.md` to unlock parallel waves."
-                ),
+                "hint": hint,
             }
         )
     return warnings
@@ -665,11 +674,20 @@ def launch_from_spec(
         )
 
     parallelism = compute_parallel_waves(dag_tasks, max_concurrency=eff_conc)
+    verify_cmd_list: list[str] = []
+    if vplan.get("config") is not None:
+        for chk in getattr(vplan["config"], "checks", None) or []:
+            c_cmd = getattr(chk, "command", None)
+            if isinstance(c_cmd, (list, tuple)):
+                verify_cmd_list.append(" ".join(str(x) for x in c_cmd))
+            elif isinstance(c_cmd, str):
+                verify_cmd_list.append(c_cmd)
     warnings = detect_from_spec_warnings(
         dag_tasks,
         oracle_cmd=vplan["oracle_cmd"],
         verify_source=vplan["source"],
         parallelism=parallelism,
+        verify_commands=verify_cmd_list,
     )
 
     preview = {
