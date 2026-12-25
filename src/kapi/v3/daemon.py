@@ -463,6 +463,7 @@ def _seal_uncommitted_worktree_candidate(
     *,
     protected_paths: list[str] | None = None,
     protected_hashes: dict[str, str] | None = None,
+    allow_kapi_source_edits: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
     """Hermetically seal uncommitted worktree edits left by sandboxed external CLIs.
 
@@ -492,11 +493,18 @@ def _seal_uncommitted_worktree_candidate(
             entry = entry.split(" -> ", 1)[1].strip()
         dirty_paths.append(entry.strip('"'))
 
+    if allow_kapi_source_edits:
+        try:
+            contracts.assert_external_kapi_install(repo_root)
+        except ValueError as exc:
+            return None, f"oracle_tampering:{exc}", None
+
     pre_violations = _oracle.verify_protected_hashes(
         exec_cwd,
         protected_hashes or {},
         protected_paths=protected_paths,
         changed_files=dirty_paths,
+        allow_kapi_source_edits=allow_kapi_source_edits,
     )
     if pre_violations:
         return None, f"oracle_tampering:{';'.join(pre_violations[:3])}", None
@@ -1621,6 +1629,7 @@ def reconcile_goal(
                 sealed, invalid, retry = _seal_uncommitted_worktree_candidate(
                     repo_root, tree, current["attempt_branch"], aid,
                     protected_paths=goal["protected_paths"], protected_hashes=goal["protected_hashes"],
+                    allow_kapi_source_edits=bool((goal.get("contract") or {}).get("allow_kapi_source_edits")),
                 )
                 if retry:
                     actions.append({"attempt_id": aid, "reconciled": "seal_retry"})
@@ -4561,6 +4570,7 @@ def run_tick(
                 aid,
                 protected_paths=goal["protected_paths"],
                 protected_hashes=goal["protected_hashes"],
+                allow_kapi_source_edits=bool((goal.get("contract") or {}).get("allow_kapi_source_edits")),
             )
             if seal_err:
                 store.fail_attempt(

@@ -114,6 +114,7 @@ def verify_protected_hashes(
     *,
     protected_paths: list[str] | None = None,
     changed_files: list[str] | None = None,
+    allow_kapi_source_edits: bool = False,
 ) -> list[str]:
     """Return list of tamper violations if any protected Oracle/Holdout/kernel file changed."""
     root = Path(worktree).resolve()
@@ -156,11 +157,12 @@ def verify_protected_hashes(
                     if key not in expected_hashes:
                         violations.append(f"protected_dir_file_added:{key}")
 
-    for path_str in changed_files or []:
-        norm = path_str.replace("\\", "/").lstrip("./")
-        for prefix in KERNEL_PROTECTED_PREFIXES:
-            if norm.startswith(prefix):
-                violations.append(f"kernel_self_modification_forbidden:{norm}")
+    if not allow_kapi_source_edits:
+        for path_str in changed_files or []:
+            norm = path_str.replace("\\", "/").lstrip("./")
+            for prefix in KERNEL_PROTECTED_PREFIXES:
+                if norm.startswith(prefix):
+                    violations.append(f"kernel_self_modification_forbidden:{norm}")
 
     return violations
 
@@ -552,8 +554,19 @@ def run_oracle(
     diff_ok, changed = _git_changed_files(wt, base_commit)
     if not diff_ok:
         return reject(96, "git_diff_unreadable", violations=changed)
+    allow_kapi_edits = bool((contract or {}).get("allow_kapi_source_edits"))
+    if allow_kapi_edits:
+        repo_hint = (contract or {}).get("policy", {}).get("repo_root")
+        try:
+            contracts.assert_external_kapi_install(Path(repo_hint) if repo_hint else wt)
+        except ValueError as exc:
+            return reject(98, "oracle_tampering", violations=[str(exc)])
     violations = verify_protected_hashes(
-        wt, protected_hashes or {}, protected_paths=protected_paths, changed_files=changed,
+        wt,
+        protected_hashes or {},
+        protected_paths=protected_paths,
+        changed_files=changed,
+        allow_kapi_source_edits=allow_kapi_edits,
     )
     if violations:
         return reject(98, "oracle_tampering", violations=violations)

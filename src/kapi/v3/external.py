@@ -237,6 +237,7 @@ def _seal_external(store, goal, att):
         aid,
         protected_paths=goal["protected_paths"],
         protected_hashes=goal["protected_hashes"],
+        allow_kapi_source_edits=bool((goal.get("contract") or {}).get("allow_kapi_source_edits")),
     )
     if retry:
         raise RuntimeError(retry)
