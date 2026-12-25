@@ -31,6 +31,11 @@ category: Workflow
   - 登记并探测远端常驻节点（无明文密钥 `~/.kapi/nodes.toml`，支持 `orca_paired` / `ssh` / `http`）：`kapi node add macmini-1 --transport ssh --ssh user@100.x.y.z --remote-repo /path/to/repo`（或 `--transport orca_paired --orca-env macmini` / `--transport http --control-plane-url http://100.x.y.z:8765 --token-env MACMINI_TOKEN`），再执行 `kapi node probe macmini-1` 校验远端调度心跳、仓库规范身份与跨厂商配置；
   - 一键提交到远端并合盖离线：`kapi goal from-spec --change "$CHANGE" --node macmini-1`（预览）→ 追加 `--yes` 自动校验本地工作区干净、同步精确 `base_sha`（共享 `origin` 传输 ref 或临时 `git bundle`）、幂等落盘到远端单写者 SQLite，并在本地记录只读回执（`kapi goal remote-list` 查看，绝不双写分脑）；
   - 远端状态与交付回拉：`kapi goal status --node macmini-1 --goal-id "$GOAL_ID"` 查询远端权威进度；远端独立验收通过后执行 `kapi goal fetch --node macmini-1 --goal-id "$GOAL_ID"` 按精确 SHA 校验拉回 `refs/kapi-remote/macmini-1/$GOAL_ID`。
+- **v1.5.0 联邦决策中心、真并发本地调度与超薄 MCP**：
+  - **联邦决策中心（`kapi hub` / `kapi inbox`）**：运行 `kapi hub --bind 127.0.0.1 --port 8765 --init-token [--all-nodes]` 启动零外依赖决策中心 Web UI，或用 `kapi inbox [--all-nodes] [--json]` 统一查看所有本地仓与在线远端节点的 `NEEDS YOU`（含预算缺口、`facts_digest`、非审批阻塞与 `awaiting_coordinator`）及 `DELIVERED` 交付物；人类审批通过 Hub UI 或 `kapi inbox decide --goal-id "$GOAL_ID" --decision approved|rejected --revision "$REV" --idempotency-key "$KEY"` 路由回权威单写者 SQLite（离线远端节点 Fail-Closed 拒绝写入）。
+  - **超薄 Stdio MCP（`kapi mcp`）**：纯 stdlib JSON-RPC 2.0 MCP 服务，严格只暴露 5 个只读/提议工具（`kapi_inbox_list`、`kapi_decision_inspect`、`kapi_goal_status`、`kapi_task_next`、`kapi_task_submit`），**零静默审批权限**。
+  - **极速本地真并发与低摩擦验收**：`kapi goal from-spec` 默认 `verifier_review="final"`（中间任务通过确定性 Oracle 后即刻晋升，终验 `final` 阶段执行一次完整跨厂商只读 LLM 复审；仍可用 `--verifier-review milestone|always|off` 覆盖）；`kapi daemon run` 与 `kapi serve` 默认启用本地 4 路异步并发调度器（`--max-goal-workers 4`，可加 `--sync` 回退串行）与独立 Outbox 选择性打扰推送。
+  - **热路径自演化解耦**：调度热路径默认关闭 `remember`/`learning`/`experience` 钩子以消除延迟抖动，需启用自演化实验时显式设置环境变量 `KAPI_ENABLE_SELF_EVOLUTION=1`。
 
 ## 1. 先识别请求
 

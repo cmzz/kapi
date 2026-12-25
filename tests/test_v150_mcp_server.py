@@ -225,7 +225,10 @@ def test_mcp_inbox_list_and_decision_inspect_with_injected_provider_and_fake_hub
         "registry_path": str(registry_path) if registry_path else None,
         "nodes_path": str(nodes_path) if nodes_path else None,
     }
+    import kapi.v3 as _kv3
+
     monkeypatch.setitem(sys.modules, "kapi.v3.hub", fake_hub)
+    monkeypatch.setattr(_kv3, "hub", fake_hub, raising=False)
     resp_hub = _mcp.handle_jsonrpc_message(
         {
             "jsonrpc": "2.0",

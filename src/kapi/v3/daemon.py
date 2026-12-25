@@ -35,6 +35,48 @@ _GOAL_THREAD_LOCKS_GUARD = threading.Lock()
 _MEM_PENDING_VIOLATIONS: dict[tuple[int, str], list[dict[str, Any]]] = {}
 
 
+def self_evolution_hot_path_enabled() -> bool:
+    """Return True ONLY when KAPI_ENABLE_SELF_EVOLUTION is explicitly opted in."""
+    return os.environ.get("KAPI_ENABLE_SELF_EVOLUTION", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _should_drain_learning_hot_path(store: KapiStore, repo_root: str | None = None) -> bool:
+    """Return True when self-evolution hot-path is opted in OR an active skill use awaits settlement."""
+    if self_evolution_hot_path_enabled():
+        return True
+    connect = getattr(store, "_connect", None)
+    if not callable(connect):
+        return False
+    try:
+        conn = connect()
+        try:
+            tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_uses'"
+            ).fetchone()
+            if tbl is None:
+                return False
+            if repo_root:
+                proj = str(Path(repo_root).resolve())
+                row = conn.execute(
+                    "SELECT 1 FROM learn_uses WHERE project = ? AND outcome = 'unknown' LIMIT 1",
+                    (proj,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM learn_uses WHERE outcome = 'unknown' LIMIT 1"
+                ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
 def _finite_nonneg_usd(val: Any, fallback: float) -> float:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         f = float(val)
@@ -1461,6 +1503,8 @@ def reconcile_goal(
     terminal_transitioned = False
 
     def _audit_experiences_if_needed() -> None:
+        if not self_evolution_hot_path_enabled():
+            return
         if actions or terminal_transitioned:
             from . import experience as _exp_rec
 
@@ -2110,28 +2154,21 @@ def _build_worker_prompt(
     adapter: str = "cli",
     scratch_dir: Path | None = None,
 ) -> str:
-    """Build a unified, host-agnostic outer-loop worker assignment prompt."""
+    """Build a unified, host-agnostic outer-loop worker assignment prompt.
+
+    Ordered strictly for KV prefix-cache stability:
+    1. Immutable Zero-Trust delivery boundaries & adapter instructions FIRST
+       (byte-identical across tasks & retries of the same Goal);
+    2. Stable Goal title, objective, protected paths, contract scenario IDs;
+    3. Task-specific instructions, allowed write scopes, stage scenarios, deps;
+    4. Volatile attempt tail LAST: current best metric, $KAPI_SCRATCH_DIR,
+       prior attempt diagnostics, and falsified routes.
+    """
+    # 1. Immutable Zero-Trust delivery boundaries & adapter instructions FIRST
     lines = [
-        f"# Kapi Autonomous Task: {task['subject']}",
-        f"Goal: {goal['title']}",
-        f"Objective: {goal['objective']}",
-        f"Metric Direction: {goal['metric_direction']} (current best: {goal['best_metric']})",
-        "",
-        "## Task Instructions",
-        task["description"],
-        "",
         "## Delivery Boundaries (Zero-Trust Hard Rules)",
         "- Keep all production/delivery edits strictly inside this isolated git worktree and allowed write scopes.",
     ]
-    prot = goal.get("protected_paths") or []
-    if prot:
-        lines.append(f"- Protected Paths (DO NOT MODIFY): {prot}")
-    if goal.get("contract"):
-        lines += [f"Target: {goal['target_metric']}. Allowed paths: {task['write_scopes']}",
-                  f"Required IDs: {goal['contract']['scenario_ids']}. This stage: {task['scenario_ids']}",
-                  f"Dependencies: {task['depends_on']}. Task ID: {task['task_id']}",
-                  "Read .kapi-spec/manifest.json and the public OpenSpec snapshot there. Do not edit them.",
-                  "If already satisfied, leave the tree unchanged for independent verification."]
     if adapter == "openai_compat":
         lines.append(
             "- Use the available tools (`list_files`, `grep_files`, `read_file`, `write_file`, `edit_file`, `run_command`) "
@@ -2148,6 +2185,55 @@ def _build_worker_prompt(
             "- NEVER inject mock/stub fallbacks into business runtime code to fake passing.",
             "- Do NOT delete, skip, or weaken existing tests (if legitimately refactoring tests into parametrized cases or assertion helpers, include a `Kapi-Test-Refactor: <reason>` trailer in your commit message for mandatory cross-vendor Verifier adjudication).",
             "- An independent Verifier/Oracle will evaluate your candidate on a clean checkout; self-reported pass is ignored.",
+        ]
+    )
+
+    # 2. Stable Goal context (identical across tasks & retries of the same Goal)
+    lines.extend(
+        [
+            "",
+            "## Goal Context",
+            f"Goal: {goal['title']}",
+            f"Objective: {goal['objective']}",
+            f"Metric Direction: {goal['metric_direction']}",
+        ]
+    )
+    prot = goal.get("protected_paths") or []
+    if prot:
+        lines.append(f"- Protected Paths (DO NOT MODIFY): {prot}")
+    if goal.get("contract"):
+        lines.extend(
+            [
+                f"Target: {goal['target_metric']}. Required IDs: {goal['contract']['scenario_ids']}",
+                "Read .kapi-spec/manifest.json and the public OpenSpec snapshot there. Do not edit them.",
+                "If already satisfied, leave the tree unchanged for independent verification.",
+            ]
+        )
+
+    # 3. Task instructions (varies per task)
+    lines.extend(
+        [
+            "",
+            f"# Kapi Autonomous Task: {task['subject']}",
+            "## Task Instructions",
+            task["description"],
+        ]
+    )
+    if goal.get("contract"):
+        lines.extend(
+            [
+                f"Allowed paths: {task['write_scopes']}",
+                f"This stage: {task['scenario_ids']}",
+                f"Dependencies: {task['depends_on']}. Task ID: {task['task_id']}",
+            ]
+        )
+
+    # 4. Volatile attempt tail LAST (best metric, scratch_dir, retry diagnostics, falsified routes)
+    lines.extend(
+        [
+            "",
+            "## Attempt Runtime Context",
+            f"- Current Best Metric: {goal['best_metric']}",
         ]
     )
     if scratch_dir is not None:
@@ -2819,18 +2905,20 @@ def _should_run_evidence_review(
 ) -> bool:
     """Decide whether an independent cross-vendor Evidence Reviewer must audit this candidate."""
     mode = str(goal.get("verifier_review_mode") or "off").strip().lower()
+    policy_mode = str(((goal.get("contract") or {}).get("policy") or {}).get("verifier_review") or "").strip().lower()
     if mode != "off" and store.get_task(task_id)["kind"] == "final":
         return True
     if mode == "always":
         return True
-    if mode != "milestone":
+    if mode not in ("milestone", "final"):
         return False
-    # Milestone trigger 1: candidate meets or beats target_metric
-    target = goal.get("target_metric")
-    if target is not None and receipt.metric_value is not None and math.isfinite(receipt.metric_value):
-        direction = goal.get("metric_direction", "higher")
-        if (receipt.metric_value >= float(target)) if direction == "higher" else (receipt.metric_value <= float(target)):
-            return True
+    # Milestone trigger 1: candidate meets or beats target_metric (skipped when final-only mode)
+    if mode != "final" and policy_mode != "final":
+        target = goal.get("target_metric")
+        if target is not None and receipt.metric_value is not None and math.isfinite(receipt.metric_value):
+            direction = goal.get("metric_direction", "higher")
+            if (receipt.metric_value >= float(target)) if direction == "higher" else (receipt.metric_value <= float(target)):
+                return True
     # Milestone trigger 2: this is the final unverified non-obsolete task
     tasks = [t for t in store.list_tasks(goal["goal_id"]) if t["status"] != "obsolete"]
     if tasks and all(t["status"] == "verified" or t["task_id"] == task_id for t in tasks):
@@ -3698,7 +3786,8 @@ def run_tick(
             dispatch_fn=dispatch_fn,
             orca_client=orca_client,
         )
-    learning.optional(learning.drain,store,str(store.get_goal(goal_id)["repo_root"]))
+    if _should_drain_learning_hot_path(store, str(store.get_goal(goal_id)["repo_root"])):
+        learning.optional(learning.drain, store, str(store.get_goal(goal_id)["repo_root"]))
     if profiles is None:
         profiles = _router.load_goal_profiles(store.get_goal(goal_id)["repo_root"])
     reconcile_res = reconcile_goal(
@@ -5042,7 +5131,7 @@ def run_tick(
     finally:
         if scratch_dir is not None:
             _destroy_scratch_dir(scratch_dir)
-        if isinstance(frozen_skill, str) and frozen_skill.startswith("exp:"):
+        if self_evolution_hot_path_enabled() and isinstance(frozen_skill, str) and frozen_skill.startswith("exp:"):
             try:
                 att_now = store.get_attempt(aid)
                 if att_now.get("status") in ("verified", "rejected", "failed", "timed_out"):
@@ -5089,8 +5178,29 @@ def run_daemon(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     notify_config: Any | None = None,
     exit_on_block: bool = False,
+    use_async_scheduler: bool = False,
+    max_goal_workers: int = 4,
 ) -> list[dict[str, Any]]:
     """Schedule independent goals and report failures even in a never-ending run."""
+    if use_async_scheduler:
+        from . import scheduler as _scheduler
+
+        sched_res = _scheduler.run_async_scheduler_loop(
+            store,
+            goal_id=goal_id,
+            max_goal_workers=max(1, int(max_goal_workers)),
+            poll_sec=poll_sec,
+            max_ticks=max_ticks,
+            exit_on_block=exit_on_block,
+            notify_config=notify_config,
+            on_progress=on_progress,
+            on_failure=on_failure,
+            dispatch_fn=dispatch_fn,
+            oracle_fn=oracle_fn,
+            profiles=profiles,
+        )
+        return list(sched_res.get("results") or [])
+
     results: list[dict[str, Any]] = []
     max_results_buffer = 200
     hb_monitor = None
@@ -5158,7 +5268,8 @@ def run_daemon(
             ]
         )
         if not target_ids:
-            learning.optional(learning.drain,store)
+            if _should_drain_learning_hot_path(store):
+                learning.optional(learning.drain, store)
             if max_ticks is not None:
                 break
             sleep_fn(poll_sec)
@@ -5189,8 +5300,8 @@ def run_daemon(
                 has_pending_retry = True
 
         _pump_notifications_and_heartbeat()
-        if max_ticks is None:
-            learning.optional(learning.drain,store)
+        if max_ticks is None and _should_drain_learning_hot_path(store):
+            learning.optional(learning.drain, store)
         if goal_id and (max_ticks is None or exit_on_block):
             try:
                 cur_goal = store.get_goal(goal_id)

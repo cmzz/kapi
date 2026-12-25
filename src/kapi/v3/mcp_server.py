@@ -459,6 +459,7 @@ def _collect_inbox(
         "registry_path": registry_path,
         "nodes_path": nodes_path,
         "db_path": db_path,
+        "local_stores": [db_path] if db_path is not None else None,
     }
 
     if inbox_provider is not None:

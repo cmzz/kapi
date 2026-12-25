@@ -579,6 +579,8 @@ def run_always_on_server(
     http_only: bool | None = None,
     goal_id: str | None = None,
     poll_sec: float = 5.0,
+    max_goal_workers: int = 4,
+    use_async_scheduler: bool = True,
     notify_config: _notifications.NotifyConfig | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     on_failure: Callable[[dict[str, Any]], None] | None = None,
@@ -653,6 +655,8 @@ def run_always_on_server(
                 on_failure=on_failure,
                 on_progress=_wrapped_on_progress,
                 notify_config=notify_config,
+                use_async_scheduler=bool(use_async_scheduler),
+                max_goal_workers=max(1, int(max_goal_workers)),
             )
         except KeyboardInterrupt:
             pass

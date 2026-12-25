@@ -407,7 +407,7 @@ def launch_from_spec(
     write_scopes: list[str] | None = None,
     generator: str | None = None,
     verifier: str | None = None,
-    verifier_review: str = "milestone",
+    verifier_review: str = "final",
     budget_policy: str = "observe",
     total_budget_usd: float = DEFAULT_EFFECTIVENESS_TOTAL_USD,
     daily_budget_usd: float = DEFAULT_EFFECTIVENESS_DAILY_USD,
@@ -425,6 +425,12 @@ def launch_from_spec(
     """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
     if not isinstance(change, str) or not contracts._NAME.fullmatch(change) or ".." in change:
         raise ValueError(f"invalid_change_name:{change!r}")
+    eff_verifier_review = str(verifier_review or "final").strip().lower()
+    if eff_verifier_review not in ("off", "final", "milestone", "always"):
+        raise ValueError(f"invalid verifier_review: {verifier_review!r}")
+    # Store DDL/validation accepts ('off', 'milestone', 'always'); for from-spec (target_metric=None),
+    # 'milestone' triggers deterministic Oracle per task and cross-vendor LLM review once on the final task.
+    store_review_mode = "milestone" if eff_verifier_review == "final" else eff_verifier_review
     root = Path(repo_root).resolve()
     if allow_kapi_source_edits:
         contracts.assert_external_kapi_install(root)
@@ -536,7 +542,7 @@ def launch_from_spec(
             eff_gen,
             eff_ver,
             None,
-            verifier_review,
+            store_review_mode,
             budget_policy,
             profiles,
             execution_runtime=eff_rt,
@@ -554,6 +560,7 @@ def launch_from_spec(
             "generator_profile": roles["worker"]["name"],
             "verifier_profile": router.resolve_profile(eff_ver, profiles).name,
             "planner_profile": None,
+            "verifier_review": eff_verifier_review,
             "budget_policy": budget_policy,
             "execution_runtime": eff_rt,
             "max_concurrency": eff_conc,
@@ -568,7 +575,7 @@ def launch_from_spec(
             base_branch=compile_base,
             oracle_cmd=vplan["oracle_cmd"],
             protected_paths=vplan["protected_paths"],
-            verifier_review_mode=verifier_review,
+            verifier_review_mode=store_review_mode,
             write_scopes=eff_write_scopes,
             coverage_mode="command_gate",
             policy=policy,
@@ -588,7 +595,7 @@ def launch_from_spec(
         "max_concurrency": eff_conc,
         "generator": policy["generator_profile"],
         "verifier": policy["verifier_profile"],
-        "verifier_review": verifier_review,
+        "verifier_review": eff_verifier_review,
         "budget_policy": budget_policy,
         "total_budget_usd": total_budget_usd,
         "daily_budget_usd": daily_budget_usd,
@@ -630,7 +637,7 @@ def launch_from_spec(
         base_branch=eff_branch,
         protected_paths=contract["protected_paths"],
         protected_hashes=contract["protected_hashes"],
-        verifier_review_mode=verifier_review,
+        verifier_review_mode=store_review_mode,
         total_budget_usd=total_budget_usd,
         daily_budget_usd=daily_budget_usd,
         max_no_progress_rounds=max_no_progress,
@@ -681,6 +688,14 @@ def launch_from_spec(
             f"start-{req_id}",
             resolved_caller,
         )
+
+    # Best-effort registration of real non-ephemeral local stores in ~/.kapi/hub.toml (never raises)
+    try:
+        from . import hub as _hub
+
+        _hub.register_local_store(store.db_path, root)
+    except Exception:
+        pass
 
     return {
         "ok": True,

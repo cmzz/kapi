@@ -92,6 +92,110 @@ def _destroy_tracked_scratch(
 
 
 _MAX_ARCHIVED_PATCH_BYTES = 2 * 1024 * 1024
+DEFAULT_REPORT_SUMMARY_MAX_CHARS = 4000
+_MAX_RECEIPT_TAIL_CHARS = 1200
+
+
+def _truncate_head_tail(text: str, max_chars: int) -> str:
+    """Truncate text strictly to <= max_chars preserving head + tail."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    total = len(text)
+    marker_est = f"\n...[truncated {total} chars]...\n"
+    if len(marker_est) >= max_chars:
+        return text[:max_chars]
+    budget = max_chars - len(marker_est)
+    head_len = int(budget * 0.6)
+    tail_len = budget - head_len
+    omitted = total - head_len - tail_len
+    marker = f"\n...[truncated {omitted} chars]...\n"
+    excess = head_len + len(marker) + tail_len - max_chars
+    if excess > 0:
+        trim_t = min(tail_len, excess)
+        tail_len -= trim_t
+        excess -= trim_t
+        head_len = max(0, head_len - excess)
+        omitted = total - head_len - tail_len
+        marker = f"\n...[truncated {omitted} chars]...\n"
+    head = text[:head_len] if head_len > 0 else ""
+    tail = text[-tail_len:] if tail_len > 0 else ""
+    out = f"{head}{marker}{tail}"
+    return out[:max_chars] if len(out) > max_chars else out
+
+
+def _bound_oracle_receipt_copy(
+    receipt: dict[str, Any] | None,
+    *,
+    max_tail_chars: int = _MAX_RECEIPT_TAIL_CHARS,
+) -> dict[str, Any] | None:
+    """Return a shallow copy of oracle_receipt with oversized stdout/stderr tails safely bounded."""
+    if not isinstance(receipt, dict):
+        return receipt
+    out = dict(receipt)
+    for key in ("stdout_tail", "stderr_tail", "stdout", "stderr", "output"):
+        val = out.get(key)
+        if isinstance(val, str) and len(val) > max_tail_chars:
+            out[key] = _truncate_head_tail(val, max_tail_chars)
+    return out
+
+
+def format_bounded_report_summary(
+    att: dict[str, Any],
+    archived_patch: str | None = None,
+    *,
+    max_chars: int = DEFAULT_REPORT_SUMMARY_MAX_CHARS,
+) -> str:
+    """Build a bounded <= max_chars (default 4000) head+tail completion summary with archived_patch pointer."""
+    aid = str(att.get("attempt_id") or "")
+    tid = str(att.get("task_id") or "")
+    status = str(att.get("status") or "")
+    cand = str(att.get("candidate_commit") or "-")[:12]
+    rej = str(att.get("rejection_reason") or "").strip()
+
+    lines = [f"attempt={aid} task={tid} status={status} commit={cand}"]
+    if rej:
+        lines.append(f"rejection_reason: {rej}")
+    if archived_patch:
+        lines.append(f"archived_patch: {archived_patch}")
+
+    receipt = att.get("oracle_receipt")
+    if isinstance(receipt, dict):
+        passed = receipt.get("passed")
+        rc = receipt.get("exit_code")
+        dur = receipt.get("duration_ms")
+        metric = receipt.get("metric_value")
+        lines.append(
+            f"oracle: passed={passed} exit_code={rc} duration_ms={dur}"
+            + (f" metric={metric}" if metric is not None else "")
+        )
+        stdout_t = str(receipt.get("stdout_tail") or receipt.get("stdout") or "").strip()
+        stderr_t = str(receipt.get("stderr_tail") or receipt.get("stderr") or "").strip()
+        if stdout_t:
+            lines.append("stdout_tail:\n" + stdout_t)
+        if stderr_t:
+            lines.append("stderr_tail:\n" + stderr_t)
+
+    ev_rev = att.get("evidence_review")
+    if isinstance(ev_rev, dict):
+        lines.append(
+            f"evidence_review: status={ev_rev.get('status')} "
+            f"reason={str(ev_rev.get('rejection_reason') or ev_rev.get('summary') or '').strip()[:300]}"
+        )
+
+    raw = "\n".join(lines)
+    if len(raw) <= max_chars:
+        return raw
+
+    # Ensure archived_patch pointer always survives truncation by pinning footer if present
+    footer = f"\narchived_patch: {archived_patch}" if archived_patch else ""
+    if footer and len(footer) < max_chars:
+        body = _truncate_head_tail(raw, max_chars - len(footer))
+        if archived_patch not in body:
+            return (body + footer)[:max_chars]
+        return body[:max_chars]
+    return _truncate_head_tail(raw, max_chars)
 
 
 def _archive_rejected_patch(
@@ -346,8 +450,8 @@ def checkout_task(
         if (not task.get("generator_profile_hash") and goal.get("profile_hash"))
         else None
     )
-    eff_deadline_sec = max(120.0, float(lease_sec))
-    eff_initial_sec = min(600.0, eff_deadline_sec / 2.0)
+    eff_initial_sec = max(120.0, float(lease_sec))
+    eff_deadline_sec = max(eff_initial_sec * 2.0, eff_initial_sec + 600.0)
     att = store.reserve_attempt(
         goal_id=goal_id,
         task_id=task["task_id"],
@@ -488,10 +592,15 @@ def heartbeat_attempt(
         sig_parts.append(hd.stdout.strip() if hd.returncode == 0 else "")
         sig_parts.append(st.stdout if st.returncode == 0 else "")
     digest = hashlib.sha256("\n".join(sig_parts).encode("utf-8", errors="replace")).hexdigest()
+    now_ts = time.time()
+    eff_extend = max(60.0, float(lease_sec))
+    cur_exp = float(att.get("lease_expires_at") or 0.0)
+    if now_ts + eff_extend <= cur_exp + 1.0:
+        eff_extend = (cur_exp - now_ts) + 60.0
     renewed = store.renew_lease(
         attempt_id,
         lease_token,
-        extend_sec=max(60.0, float(lease_sec)),
+        extend_sec=eff_extend,
         progress_digest=digest,
     )
     return {"ok": True, "attempt_id": attempt_id, "renewed": bool(renewed), "progress_digest": digest}
@@ -543,6 +652,11 @@ def submit_attempt(
                 usage_source="reserved",
             )
             _daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
+            failed_att = {
+                **fresh_att,
+                "status": "failed",
+                "rejection_reason": "scratch_cleanup_failed",
+            }
             return {
                 "ok": False,
                 "goal_id": goal_id,
@@ -550,6 +664,7 @@ def submit_attempt(
                 "action": "worker_failed",
                 "rejection_reason": "scratch_cleanup_failed",
                 "archived_patch": archived_patch,
+                "report_summary": format_bounded_report_summary(failed_att, archived_patch=archived_patch),
             }
         try:
             _external._seal_external(store, store.get_goal(goal_id), fresh_att)
@@ -570,6 +685,11 @@ def submit_attempt(
                 usage_source="reserved",
             )
             _daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
+            failed_att = {
+                **fresh_att,
+                "status": "failed",
+                "rejection_reason": reason,
+            }
             return {
                 "ok": False,
                 "goal_id": goal_id,
@@ -577,6 +697,7 @@ def submit_attempt(
                 "action": "worker_failed",
                 "rejection_reason": reason,
                 "archived_patch": archived_patch,
+                "report_summary": format_bounded_report_summary(failed_att, archived_patch=archived_patch),
             }
 
     # 3. Verify & promote via battle-tested serial Merge Queue (handles rebase on sibling advance,
@@ -625,6 +746,8 @@ def submit_attempt(
         if updated_goal["phase"] == "verified"
         else ("promoted" if final_att["status"] == "verified" else final_att["status"])
     )
+    bounded_receipt = _bound_oracle_receipt_copy(final_att.get("oracle_receipt"))
+    report_summary = format_bounded_report_summary(final_att, archived_patch=archived_patch)
     return {
         "ok": final_att["status"] == "verified",
         "goal_id": goal_id,
@@ -637,7 +760,8 @@ def submit_attempt(
         "candidate_commit": final_att.get("candidate_commit"),
         "rejection_reason": final_att.get("rejection_reason"),
         "archived_patch": archived_patch,
-        "oracle_receipt": final_att.get("oracle_receipt"),
+        "report_summary": report_summary,
+        "oracle_receipt": bounded_receipt,
         "next_ready_tasks": ready_info["selectable_tasks"],
         "blocked_ready_tasks": ready_info["blocked_ready_tasks"],
     }

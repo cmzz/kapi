@@ -122,7 +122,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gfs.add_argument("--write-scope", action="append", default=[])
     p_gfs.add_argument("--generator", "--worker", dest="generator", default=None)
     p_gfs.add_argument("--verifier", default=None)
-    p_gfs.add_argument("--verifier-review", choices=["off", "milestone", "always"], default="milestone")
+    p_gfs.add_argument("--verifier-review", choices=["off", "final", "milestone", "always"], default="final")
     p_gfs.add_argument("--budget-policy", choices=["observe", "soft", "hard"], default="observe")
     p_gfs.add_argument("--total-budget-usd", type=float, default=200.0)
     p_gfs.add_argument("--daily-budget-usd", type=float, default=100.0)
@@ -365,6 +365,17 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     )
     p_dr.add_argument("--quiet", action="store_true", help="Suppress live stderr progress lines")
     p_dr.add_argument("--no-lock", action="store_true", help="Disable single-instance daemon flock")
+    p_dr.add_argument(
+        "--sync",
+        action="store_true",
+        help="Use legacy synchronous single-threaded scheduler loop instead of async parallel scheduler",
+    )
+    p_dr.add_argument(
+        "--max-goal-workers",
+        type=int,
+        default=4,
+        help="Max concurrent goal/task workers in async scheduler mode (default: 4)",
+    )
     p_dr.set_defaults(handler=cmd_daemon_run, _cmd_path="daemon run")
 
     p_drec = sub_daemon.add_parser("reconcile", help="Manually trigger 3-fault-point crash recovery reconciliation")
@@ -481,6 +492,8 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_srv.add_argument("--max-budget-bump-usd", type=float, default=200.0)
     p_srv.add_argument("--no-daemon", action="store_true", help="Serve mobile Control Plane HTTP API only (no scheduler loop)")
     p_srv.add_argument("--poll-sec", type=float, default=5.0)
+    p_srv.add_argument("--max-goal-workers", type=int, default=4, help="Max concurrent goal/task workers (default: 4)")
+    p_srv.add_argument("--sync", action="store_true", help="Fallback to synchronous single-threaded scheduler loop")
     p_srv.add_argument("--notify-config", default=None, help="Optional path to notify.toml (default: ~/.kapi/notify.toml)")
     p_srv.add_argument("--quiet", action="store_true")
     p_srv.set_defaults(handler=cmd_serve, _cmd_path="serve")
@@ -663,6 +676,89 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_re.add_argument("--db", default=argparse.SUPPRESS)
     p_re.add_argument("--json", dest="json_stdin", action="store_true")
     p_re.set_defaults(handler=cmd_remote_export_bundle, _cmd_path="remote export-bundle")
+
+    p_rdec = sub_rem.add_parser("decisions", help="Project this destination node's authoritative store into Hub inbox items")
+    p_rdec.add_argument("--goal-id", default=None)
+    p_rdec.add_argument("--no-delivered", action="store_true")
+    p_rdec.add_argument("--db", default=argparse.SUPPRESS)
+    p_rdec.add_argument("--json", dest="json_stdin", action="store_true")
+    p_rdec.set_defaults(handler=cmd_remote_decisions, _cmd_path="remote decisions")
+
+    p_rdo = sub_rem.add_parser("decide", help="Execute an authoritative CAS Hub decision on this destination node")
+    p_rdo.add_argument("--db", default=argparse.SUPPRESS)
+    p_rdo.add_argument("--payload-file", default=None, help="Path to JSON decision payload file, or '-' for stdin")
+    p_rdo.add_argument("--json", dest="json_stdin", action="store_true")
+    p_rdo.set_defaults(handler=cmd_remote_decide, _cmd_path="remote decide")
+
+    # ===== hub (Federated Human Decision Hub, v1.5.0) =====
+    p_hub = sub.add_parser(
+        "hub",
+        help="Run federated Human Decision Hub web server across registered local stores and remote nodes",
+    )
+    p_hub.add_argument("--bind", default="127.0.0.1", help="Bind IP (loopback or private/Tailscale IP; default: 127.0.0.1)")
+    p_hub.add_argument("--port", type=int, default=8765)
+    p_hub.add_argument("--token", default=None, help="Bearer token (prefer KAPI_CONTROL_PLANE_TOKEN or --token-file)")
+    p_hub.add_argument("--token-file", default=None, help="Path to 0600 token file (default: ~/.kapi/control-plane.token)")
+    p_hub.add_argument("--init-token", action="store_true", help="Create a 0600 token file if missing")
+    p_hub.add_argument("--all-nodes", action="store_true", help="Include configured remote nodes from ~/.kapi/nodes.toml")
+    p_hub.add_argument("--allow-unsafe-bind", action="store_true", help="Allow 0.0.0.0/public bind (requires strong token)")
+    p_hub.add_argument("--registry", default=None, help="Override ~/.kapi/hub.toml path")
+    p_hub.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    p_hub.add_argument("--max-budget-bump-usd", type=float, default=200.0)
+    p_hub.set_defaults(handler=cmd_hub, _cmd_path="hub")
+
+    # ===== inbox (Federated Human Attention Inbox & Owner-Routed Decisions, v1.5.0) =====
+    p_inb = sub.add_parser(
+        "inbox",
+        help="List prioritized human decisions/deliverables or execute an owner-routed CAS decision",
+    )
+    p_inb.add_argument("--all-nodes", action="store_true", help="Include configured remote nodes from ~/.kapi/nodes.toml")
+    p_inb.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
+    p_inb.add_argument("--no-delivered", action="store_true", help="Exclude P2 verified deliverables")
+    p_inb.add_argument("--goal-id", default=None, help="Filter inbox items to a single goal_id")
+    p_inb.add_argument("--db", default=None, help="Restrict local scan to a specific SQLite DB path")
+    p_inb.add_argument("--registry", default=None, help="Override ~/.kapi/hub.toml path")
+    p_inb.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    p_inb.set_defaults(handler=cmd_inbox, _cmd_path="inbox")
+
+    sub_inb = p_inb.add_subparsers(dest="inbox_cmd", required=False)
+    p_inb_dec = sub_inb.add_parser(
+        "decide",
+        help="Execute an owner-routed CAS decision (verifies revision, facts_digest, and command idempotency)",
+    )
+    p_inb_dec.add_argument("--goal-id", required=True)
+    p_inb_dec.add_argument(
+        "--decision",
+        required=True,
+        choices=["approved", "rejected", "resume", "retry_failed", "pause"],
+    )
+    p_inb_dec.add_argument("--revision", type=int, required=True)
+    p_inb_dec.add_argument("--idempotency-key", required=True)
+    p_inb_dec.add_argument("--approval-id", "--decision-id", dest="approval_id", default=None)
+    p_inb_dec.add_argument("--item-id", default=None)
+    p_inb_dec.add_argument("--node", default="local")
+    p_inb_dec.add_argument("--db", default=argparse.SUPPRESS)
+    p_inb_dec.add_argument("--registry", default=argparse.SUPPRESS)
+    p_inb_dec.add_argument("--nodes-file", default=argparse.SUPPRESS)
+    p_inb_dec.add_argument("--facts-digest", default=None)
+    p_inb_dec.add_argument("--add-budget-usd", "--add-total-budget-usd", dest="add_budget_usd", type=float, default=None)
+    p_inb_dec.add_argument("--add-daily-budget-usd", type=float, default=None)
+    p_inb_dec.add_argument("--add-rounds", "--add-max-rounds", dest="add_rounds", type=int, default=None)
+    p_inb_dec.add_argument("--retry-failed", action="store_true")
+    p_inb_dec.add_argument("--no-resume", action="store_true")
+    p_inb_dec.add_argument("--note", default="")
+    p_inb_dec.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
+    p_inb_dec.set_defaults(handler=cmd_inbox_decide, _cmd_path="inbox decide")
+
+    # ===== mcp (Ultra-Thin Stdio JSON-RPC 2.0 MCP Server, v1.5.0) =====
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run ultra-thin pure-stdlib JSON-RPC 2.0 stdio MCP server (5 read/propose tools, zero silent approval)",
+    )
+    p_mcp.add_argument("--db", default=None, help="Default SQLite goal store path")
+    p_mcp.add_argument("--registry", default=None, help="Override ~/.kapi/hub.toml path")
+    p_mcp.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    p_mcp.set_defaults(handler=cmd_mcp, _cmd_path="mcp")
 
 
 # ============================================================
@@ -1226,6 +1322,9 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
     try:
         store = _store_from_args(args)
         exit_on_block = bool(getattr(args, "exit_on_block", False))
+        use_sync = bool(getattr(args, "sync", False))
+        max_goal_workers = max(1, int(getattr(args, "max_goal_workers", 4) or 4))
+        use_async = (not args.once) and (args.max_ticks != 1) and (not use_sync)
         notify_cfg = None
         try:
             env_cfg_path = (os.environ.get("KAPI_NOTIFY_CONFIG") or "").strip()
@@ -1233,27 +1332,27 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
         except Exception:
             notify_cfg = None
         use_lock = (not args.once and args.max_ticks is None and not bool(getattr(args, "no_lock", False)))
-        if use_lock:
-            with (
-                _always_on.DaemonLock(store.db_path),
-                _always_on.SchedulerHeartbeat(store, mode="daemon", poll_sec=args.poll_sec),
-            ):
-                results = _daemon.run_daemon(
+
+        def _execute_loop(eff_max_ticks: int | None) -> list[dict]:
+            if use_async:
+                from . import scheduler as _scheduler
+
+                sched_res = _scheduler.run_async_scheduler_loop(
                     store,
                     goal_id=args.goal_id,
-                    max_ticks=None,
+                    max_goal_workers=max_goal_workers,
                     poll_sec=args.poll_sec,
-                    use_worktree=True,
-                    on_failure=on_failure,
-                    on_progress=on_progress,
-                    notify_config=notify_cfg,
+                    max_ticks=eff_max_ticks,
                     exit_on_block=exit_on_block,
+                    notify_config=notify_cfg,
+                    on_progress=on_progress,
+                    on_failure=on_failure,
                 )
-        else:
-            results = _daemon.run_daemon(
+                return list(sched_res.get("results") or [])
+            return _daemon.run_daemon(
                 store,
                 goal_id=args.goal_id,
-                max_ticks=1 if args.once else args.max_ticks,
+                max_ticks=eff_max_ticks,
                 poll_sec=args.poll_sec,
                 use_worktree=True,
                 on_failure=on_failure,
@@ -1261,6 +1360,15 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
                 notify_config=notify_cfg,
                 exit_on_block=exit_on_block,
             )
+
+        if use_lock:
+            with (
+                _always_on.DaemonLock(store.db_path),
+                _always_on.SchedulerHeartbeat(store, mode="daemon", poll_sec=args.poll_sec),
+            ):
+                results = _execute_loop(None)
+        else:
+            results = _execute_loop(1 if args.once else args.max_ticks)
     except _always_on.DaemonAlreadyRunningError as exc:
         _io.emit_error("daemon_already_running", str(exc), exit_code=1)
         return
@@ -1495,6 +1603,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
             run_scheduler=not bool(args.no_daemon),
             goal_id=args.goal_id,
             poll_sec=float(args.poll_sec),
+            max_goal_workers=max(1, int(getattr(args, "max_goal_workers", 4) or 4)),
+            use_async_scheduler=not bool(getattr(args, "sync", False)),
             notify_config=notify_cfg,
             on_progress=_on_prog,
             on_ready=_on_ready,
@@ -1990,3 +2100,205 @@ def cmd_remote_export_bundle(args: argparse.Namespace) -> None:
         _io.emit_error(exc.code, str(exc), exit_code=1)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         _io.emit_error("remote_export_bundle_failed", str(exc), exit_code=1)
+
+
+def cmd_remote_decisions(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        req = _read_json_input(
+            read_stdin=bool(getattr(args, "json_stdin", False))
+            or (args.goal_id is None and not sys.stdin.isatty()),
+            required=False,
+        )
+        goal_id = args.goal_id or str(req.get("goal_id") or "").strip() or None
+        include_delivered = bool(req.get("include_delivered", True))
+        if bool(getattr(args, "no_delivered", False)):
+            include_delivered = False
+        store = KapiStore(_resolve_db_path(args))
+        res = _remote_node.remote_decisions(
+            store=store,
+            include_delivered=include_delivered,
+            goal_id=goal_id,
+        )
+        _io.emit(res)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        _io.emit_error("remote_decisions_failed", str(exc), exit_code=1)
+
+
+def cmd_remote_decide(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        payload = _read_json_input(
+            payload_file=getattr(args, "payload_file", None),
+            read_stdin=bool(getattr(args, "json_stdin", False)) or not getattr(args, "payload_file", None),
+            required=True,
+        )
+        store = KapiStore(_resolve_db_path(args))
+        res = _remote_node.remote_decide(store=store, payload=payload)
+        _io.emit(res)
+    except ConflictError as exc:
+        _io.emit_error("conflict", str(exc), exit_code=1)
+    except NotFoundError as exc:
+        _io.emit_error("not_found", str(exc), exit_code=1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+        _io.emit_error("invalid_decision_payload", str(exc), exit_code=1)
+
+
+def cmd_hub(args: argparse.Namespace) -> None:
+    from . import control_plane as _control_plane
+    from . import hub as _hub
+
+    try:
+        tok_path = Path(args.token_file).expanduser() if args.token_file else None
+        token = (
+            args.token.strip()
+            if isinstance(args.token, str) and args.token.strip()
+            else _control_plane.load_or_create_token(tok_path, create=bool(args.init_token))
+        )
+        reg_path = Path(args.registry).expanduser() if getattr(args, "registry", None) else None
+        nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+        server = _hub.make_hub_server(
+            host=args.bind,
+            port=int(args.port),
+            token=token,
+            registry_path=reg_path,
+            nodes_path=nodes_path,
+            include_remote=bool(getattr(args, "all_nodes", False)),
+            allow_unsafe_bind=bool(getattr(args, "allow_unsafe_bind", False)),
+            max_budget_bump_usd=float(getattr(args, "max_budget_bump_usd", 200.0)),
+        )
+        actual_host, actual_port = server.server_address[0], int(server.server_address[1])
+        fmt_host = f"[{actual_host}]" if ":" in str(actual_host) and not str(actual_host).startswith("[") else str(actual_host)
+        _io.warn(
+            f"Kapi {__version__} Federated Decision Hub listening on http://{fmt_host}:{actual_port} "
+            f"(Bearer auth enabled, remote={'ON' if args.all_nodes else 'OFF'})"
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+    except Exception as exc:
+        _io.emit_error("hub_failed", str(exc), exit_code=1)
+
+
+def _format_inbox_text(inbox: dict) -> str:
+    summary = inbox.get("summary") or {}
+    lines = [
+        f"Kapi Inbox — NEEDS YOU: {summary.get('needs_you', 0)} | "
+        f"DELIVERED: {summary.get('delivered', 0)} | "
+        f"RUNNING: {summary.get('running', 0)} | "
+        f"WAITING_AUTO: {summary.get('waiting_auto', 0)}"
+    ]
+    nodes = inbox.get("node_health") or []
+    if nodes:
+        node_str = ", ".join(f"{n.get('node_id')}={n.get('status')}" for n in nodes)
+        lines.append(f"Nodes: {node_str}")
+    items = inbox.get("items") or []
+    if not items:
+        lines.append("All clear — no pending decisions or deliverables.")
+        return "\n".join(lines)
+    for it in items:
+        prio = f"P{it.get('priority', '?')}"
+        cat = str(it.get("category") or it.get("kind") or "item")
+        node = str(it.get("node_id") or "local")
+        gid = str(it.get("goal_id") or "")
+        rev = it.get("goal_revision")
+        title = str(it.get("title") or it.get("goal_title") or gid)
+        extra = ""
+        det = it.get("details") if isinstance(it.get("details"), dict) else {}
+        if det.get("needed_usd") is not None:
+            extra += f" needed=${float(det['needed_usd']):.2f}"
+        if it.get("decision_id"):
+            extra += f" approval={it['decision_id']}"
+        if it.get("facts_digest"):
+            extra += f" facts={str(it['facts_digest'])[:12]}"
+        lines.append(f"[{prio} {cat}] ({node}) {gid} rev={rev}: {title}{extra}")
+    return "\n".join(lines)
+
+
+def cmd_inbox(args: argparse.Namespace) -> None:
+    from . import hub as _hub
+
+    try:
+        db_raw = getattr(args, "db", None)
+        local_stores = [Path(db_raw).expanduser()] if db_raw else None
+        reg_path = Path(args.registry).expanduser() if getattr(args, "registry", None) else None
+        nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+        res = _hub.collect_inbox(
+            local_stores=local_stores,
+            registry_path=reg_path,
+            nodes_path=nodes_path,
+            include_remote=bool(getattr(args, "all_nodes", False)),
+            include_delivered=not bool(getattr(args, "no_delivered", False)),
+            goal_id=getattr(args, "goal_id", None),
+        )
+        if bool(getattr(args, "as_json", False)):
+            _io.emit(res)
+        else:
+            print(_format_inbox_text(res))
+    except Exception as exc:
+        _io.emit_error("inbox_failed", str(exc), exit_code=1)
+
+
+def cmd_inbox_decide(args: argparse.Namespace) -> None:
+    from . import hub as _hub
+    from . import remote_node as _remote_node
+
+    try:
+        db_raw = getattr(args, "db", None)
+        reg_path = Path(args.registry).expanduser() if getattr(args, "registry", None) else None
+        nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+        res = _hub.execute_hub_decision(
+            item_id=getattr(args, "item_id", None),
+            node_id=str(getattr(args, "node", "local") or "local"),
+            db_path=Path(db_raw).expanduser() if db_raw else None,
+            goal_id=args.goal_id,
+            decision_id=getattr(args, "approval_id", None),
+            decision=args.decision,
+            expected_revision=int(args.revision),
+            facts_digest=getattr(args, "facts_digest", None),
+            idempotency_key=args.idempotency_key,
+            add_total_budget_usd=getattr(args, "add_budget_usd", None),
+            add_daily_budget_usd=getattr(args, "add_daily_budget_usd", None),
+            add_max_rounds=getattr(args, "add_rounds", None),
+            retry_failed_tasks=bool(getattr(args, "retry_failed", False)),
+            resume_goal=not bool(getattr(args, "no_resume", False)),
+            note=str(getattr(args, "note", "") or ""),
+            caller_host=_resolved_caller(args),
+            nodes_path=nodes_path,
+            registry_path=reg_path,
+        )
+        _io.emit(res)
+    except ConflictError as exc:
+        _io.emit_error("conflict", str(exc), exit_code=1)
+    except NotFoundError as exc:
+        _io.emit_error("not_found", str(exc), exit_code=1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except ValueError as exc:
+        _io.emit_error("invalid_decision", str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("inbox_decide_failed", str(exc), exit_code=1)
+
+
+def cmd_mcp(args: argparse.Namespace) -> None:
+    from . import mcp_server as _mcp_server
+
+    db_path = Path(args.db).expanduser() if getattr(args, "db", None) else None
+    reg_path = Path(args.registry).expanduser() if getattr(args, "registry", None) else None
+    nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+    rc = _mcp_server.serve_stdio(
+        db_path=db_path,
+        registry_path=reg_path,
+        nodes_path=nodes_path,
+    )
+    if rc:
+        raise SystemExit(rc)
