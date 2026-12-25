@@ -24,7 +24,7 @@ import secrets
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
 from .. import __version__
@@ -36,8 +36,14 @@ from .store import ConflictError, KapiStore, NotFoundError
 DEFAULT_TOKEN_PATH = Path.home() / ".kapi" / "control-plane.token"
 MIN_TOKEN_LENGTH = 24
 MAX_POST_BODY_BYTES = 64 * 1024
+MAX_SUBMIT_BODY_BYTES = 512 * 1024
 DEFAULT_MAX_REMOTE_BUDGET_BUMP_USD = 200.0
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_SCHEDULER_UNAVAILABLE_CODES = (
+    "remote_scheduler_not_running",
+    "remote_scheduler_http_only",
+    "remote_scheduler_stale",
+)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -401,6 +407,7 @@ def make_control_plane_server(
     token: str,
     allow_unsafe_bind: bool = False,
     max_remote_budget_bump_usd: float = DEFAULT_MAX_REMOTE_BUDGET_BUMP_USD,
+    submit_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     """Create an authenticated mobile-first Mission Control & Remote Approval HTTP server."""
     bound_host = validate_bind_host(host, token=token, allow_unsafe_bind=allow_unsafe_bind)
@@ -452,21 +459,29 @@ def make_control_plane_server(
                 return False
             return True
 
-        def _read_json_body(self) -> dict[str, Any] | None:
+        def _read_json_body(
+            self,
+            *,
+            max_bytes: int = MAX_POST_BODY_BYTES,
+            csrf_status: int = 400,
+        ) -> dict[str, Any] | None:
+            if (self.headers.get("X-Kapi-Action") or "").strip() != "1":
+                self._send_json(
+                    csrf_status,
+                    {"ok": False, "error": "missing_csrf_header", "message": "X-Kapi-Action: 1 header required"},
+                )
+                return None
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
                 self._send_json(400, {"ok": False, "error": "invalid_content_type", "message": "Content-Type: application/json required"})
-                return None
-            if (self.headers.get("X-Kapi-Action") or "").strip() != "1":
-                self._send_json(400, {"ok": False, "error": "missing_csrf_header", "message": "X-Kapi-Action: 1 header required"})
                 return None
             try:
                 clen = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 self._send_json(400, {"ok": False, "error": "invalid_content_length"})
                 return None
-            if clen <= 0 or clen > MAX_POST_BODY_BYTES:
-                self._send_json(400, {"ok": False, "error": "invalid_body_size", "message": f"Body must be 1..{MAX_POST_BODY_BYTES} bytes"})
+            if clen <= 0 or clen > max_bytes:
+                self._send_json(400, {"ok": False, "error": "invalid_body_size", "message": f"Body must be 1..{max_bytes} bytes"})
                 return None
             raw = self.rfile.read(clen)
             try:
@@ -491,6 +506,34 @@ def make_control_plane_server(
             if not self._check_auth():
                 return
             local_store = KapiStore(db_path)
+            if path == "/api/v1/node/capabilities":
+                from . import always_on as _always_on
+                from . import router as _router
+
+                try:
+                    loaded_profiles = _router.load_profiles()
+                except Exception:
+                    loaded_profiles = _router.BUILTIN_PROFILES
+                safe_profiles = [
+                    {
+                        "name": prof.name,
+                        "vendor": prof.vendor,
+                        "tier": prof.tier,
+                        "adapter": prof.adapter,
+                    }
+                    for _, prof in sorted(loaded_profiles.items())
+                ]
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "version": __version__,
+                        "scheduler": _always_on.read_scheduler_heartbeat(db_path),
+                        "goals_count": len(local_store.list_goals()),
+                        "profiles": safe_profiles,
+                    },
+                )
+                return
             if path == "/api/goals":
                 items = []
                 for g in local_store.list_goals():
@@ -567,10 +610,57 @@ def make_control_plane_server(
         def do_POST(self) -> None:
             if not self._check_auth():
                 return
-            body = self._read_json_body()
+            parts = [unquote(p) for p in urlparse(self.path).path.strip("/").split("/") if p]
+            is_v1_submit = (
+                len(parts) == 4
+                and parts[0] == "api"
+                and parts[1] == "v1"
+                and parts[2] == "goals"
+                and parts[3] == "submit"
+            )
+            body = self._read_json_body(
+                max_bytes=MAX_SUBMIT_BODY_BYTES if is_v1_submit else MAX_POST_BODY_BYTES,
+                csrf_status=403 if is_v1_submit else 400,
+            )
             if body is None:
                 return
-            parts = [unquote(p) for p in urlparse(self.path).path.strip("/").split("/") if p]
+
+            # POST /api/v1/goals/submit
+            if is_v1_submit:
+                try:
+                    if submit_handler is not None:
+                        result = submit_handler(body)
+                    else:
+                        from . import remote_node as _remote_node
+
+                        result = _remote_node.remote_accept(store=KapiStore(db_path), payload=body)
+                    if not isinstance(result, dict):
+                        raise ValueError("submit_handler must return a JSON object")
+                    resp_obj = result if "ok" in result else {"ok": True, **result}
+                    self._send_json(200, resp_obj)
+                except ConflictError as exc:
+                    self._send_json(
+                        409,
+                        {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]},
+                    )
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "bad_request", "message": _oracle._redact(str(exc))[:300]},
+                    )
+                except RuntimeError as exc:
+                    msg = _oracle._redact(str(exc))[:300]
+                    if any(code in msg for code in _SCHEDULER_UNAVAILABLE_CODES):
+                        self._send_json(
+                            503,
+                            {"ok": False, "error": "service_unavailable", "message": msg},
+                        )
+                    else:
+                        self._send_json(
+                            500,
+                            {"ok": False, "error": "internal_error", "message": msg},
+                        )
+                return
 
             # POST /api/approvals/<approval_id>/decide
             if len(parts) == 4 and parts[0] == "api" and parts[1] == "approvals" and parts[3] == "decide":
