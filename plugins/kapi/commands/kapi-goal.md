@@ -27,6 +27,10 @@ category: Workflow
     - 事务 Outbox 推送与失联告警：在 `~/.kapi/notify.toml` 或环境变量配置 `ntfy` / 飞书（Lark）HMAC Webhook / 通用 Webhook 与 `KAPI_HEARTBEAT_URL`，用 `kapi notify test` / `kapi notify status` / `kapi notify drain` 验证；
     - Mac Mini 24×7 部署：用 `kapi service render --target launchd` 或 `kapi service install --label main --bind <Tailscale IP>` 生成无明文密钥的 `LaunchAgent`（另附 `--target systemd` 与 `docker-compose` 模板），配合 `DaemonLock` 防止重复 daemon 撞库；
     - 受控自举授权：仅当已安装的外部 `kapi` 进程位于目标仓库 `src/kapi` 之外时，可显式传 `--allow-kapi-source-edits` 进行受审自举。
+- **v1.4.0 跨机远端提交（抗合盖：笔记本提单 → Mac Mini 24×7 自治执行 → 回拉已验交付）**：
+  - 登记并探测远端常驻节点（无明文密钥 `~/.kapi/nodes.toml`，支持 `orca_paired` / `ssh` / `http`）：`kapi node add macmini-1 --transport ssh --ssh user@100.x.y.z --remote-repo /path/to/repo`（或 `--transport orca_paired --orca-env macmini` / `--transport http --control-plane-url http://100.x.y.z:8765 --token-env MACMINI_TOKEN`），再执行 `kapi node probe macmini-1` 校验远端调度心跳、仓库规范身份与跨厂商配置；
+  - 一键提交到远端并合盖离线：`kapi goal from-spec --change "$CHANGE" --node macmini-1`（预览）→ 追加 `--yes` 自动校验本地工作区干净、同步精确 `base_sha`（共享 `origin` 传输 ref 或临时 `git bundle`）、幂等落盘到远端单写者 SQLite，并在本地记录只读回执（`kapi goal remote-list` 查看，绝不双写分脑）；
+  - 远端状态与交付回拉：`kapi goal status --node macmini-1 --goal-id "$GOAL_ID"` 查询远端权威进度；远端独立验收通过后执行 `kapi goal fetch --node macmini-1 --goal-id "$GOAL_ID"` 按精确 SHA 校验拉回 `refs/kapi-remote/macmini-1/$GOAL_ID`。
 
 ## 1. 先识别请求
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -136,6 +137,37 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Explicitly authorize editing src/kapi/** (requires externally installed kapi binary outside target repo)",
     )
+    p_gfs.add_argument(
+        "--node",
+        default=None,
+        help="Submit Goal to a registered remote node name or ad-hoc spec (orca:<env>, ssh:<host>, http(s)://...)",
+    )
+    p_gfs.add_argument(
+        "--remote-runtime",
+        choices=["local", "orca"],
+        default=None,
+        help="Execution runtime on the remote node (defaults to node config or 'local')",
+    )
+    p_gfs.add_argument(
+        "--remote-repo",
+        default=None,
+        help="Override repository directory path on the remote node",
+    )
+    p_gfs.add_argument(
+        "--nodes-file",
+        default=None,
+        help="Override ~/.kapi/nodes.toml path",
+    )
+    p_gfs.add_argument(
+        "--receipts-file",
+        default=None,
+        help="Override ~/.kapi/remote-receipts.json path",
+    )
+    p_gfs.add_argument(
+        "--submission-id",
+        default=None,
+        help="Explicit idempotency submission_id for remote replay safety",
+    )
     p_gfs.add_argument("--yes", action="store_true", help="Confirm preview and atomically create + import DAG + start goal")
     p_gfs.add_argument("--run", action="store_true", help="Also run one daemon tick immediately after launch (implies --yes)")
     p_gfs.set_defaults(handler=cmd_goal_from_spec, _cmd_path="goal from-spec")
@@ -144,9 +176,23 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gl.add_argument("--phase", default=None)
     p_gl.set_defaults(handler=cmd_goal_list, _cmd_path="goal list")
 
-    p_gs = sub_goal.add_parser("show", help="Inspect goal details and budget snapshot")
+    p_gs = sub_goal.add_parser("show", aliases=["status"], help="Inspect goal details and budget snapshot (alias: status)")
     p_gs.add_argument("--goal-id", required=True)
+    p_gs.add_argument("--node", default=None, help="Query authoritative status from a remote node")
+    p_gs.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    p_gs.add_argument("--db", default=argparse.SUPPRESS, help="Override SQLite goal store path")
     p_gs.set_defaults(handler=cmd_goal_show, _cmd_path="goal show")
+
+    p_gfetch = sub_goal.add_parser("fetch", help="Fetch and SHA-verify a remote Goal's result commit into local Git")
+    p_gfetch.add_argument("--goal-id", required=True)
+    p_gfetch.add_argument("--node", required=True, help="Registered remote node name or ad-hoc spec")
+    p_gfetch.add_argument("--repo", default=".")
+    p_gfetch.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    p_gfetch.set_defaults(handler=cmd_goal_fetch, _cmd_path="goal fetch")
+
+    p_grl = sub_goal.add_parser("remote-list", help="List read-only local receipts for remotely submitted Goals")
+    p_grl.add_argument("--receipts-file", default=None, help="Override ~/.kapi/remote-receipts.json path")
+    p_grl.set_defaults(handler=cmd_goal_remote_list, _cmd_path="goal remote-list")
 
     p_series = sub_goal.add_parser("series", help="Inspect cross-change version series and verification evidence")
     p_series.add_argument("--goal-id", required=True, help="Goal ID of any version in the series")
@@ -295,7 +341,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_or.add_argument("--blocker", default=None)
     p_or.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca reply")
 
-    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gt, p_gat, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_series, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
+    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gfetch, p_grl, p_gt, p_gat, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_series, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
         cmd.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
     for cmd in (p_gp, p_gr, p_ga):
         cmd.add_argument("--revision", type=int, help="Current revision from goal show")
@@ -533,6 +579,91 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_ta.add_argument("--reason", default="host_subagent_aborted")
     p_ta.set_defaults(handler=cmd_task_abort, _cmd_path="task abort")
 
+    # ===== node (Cross-Node Remote Registry & Probe, v1.4.0) =====
+    p_node = sub.add_parser("node", help="Manage secret-free remote always-on Kapi nodes (~/.kapi/nodes.toml)")
+    p_node.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    sub_node = p_node.add_subparsers(dest="node_cmd", required=True)
+
+    p_na = sub_node.add_parser("add", help="Register or update a remote always-on Kapi node")
+    p_na.add_argument("name", help="Short node name (e.g. macmini-1)")
+    p_na.add_argument("--transport", required=True, choices=["orca_paired", "ssh", "http"])
+    p_na.add_argument("--orca-env", default="", help="Orca paired environment name (required for orca_paired)")
+    p_na.add_argument("--ssh", default="", help="SSH destination user@host (required for ssh)")
+    p_na.add_argument("--remote-repo", default="", help="Default repository root path on the remote node")
+    p_na.add_argument("--remote-runtime", choices=["local", "orca"], default="local")
+    p_na.add_argument("--control-plane-url", default="", help="Control plane URL (required for http)")
+    p_na.add_argument("--token-env", default="", help="Environment variable holding Bearer token (never inline token)")
+    p_na.add_argument("--generator", default="", help="Default generator profile on this node")
+    p_na.add_argument("--verifier", default="", help="Default verifier profile on this node")
+    p_na.add_argument("--db-path", default="", help="Optional remote SQLite DB path")
+    p_na.add_argument("--allow-unsafe-host", action="store_true", help="Allow non-private/non-Tailscale control plane host")
+    p_na.add_argument("--nodes-file", default=argparse.SUPPRESS)
+    p_na.set_defaults(handler=cmd_node_add, _cmd_path="node add")
+
+    p_nl = sub_node.add_parser("list", help="List all registered remote nodes")
+    p_nl.add_argument("--nodes-file", default=argparse.SUPPRESS)
+    p_nl.set_defaults(handler=cmd_node_list, _cmd_path="node list")
+
+    p_np = sub_node.add_parser("probe", help="Probe a remote node's scheduler liveness, repo identity, and profiles")
+    p_np.add_argument("name", help="Registered node name or ad-hoc spec (orca:<env>, ssh:<host>, http(s)://...)")
+    p_np.add_argument("--repo", default=".")
+    p_np.add_argument("--remote-repo", default=None)
+    p_np.add_argument("--generator", default=None)
+    p_np.add_argument("--verifier", default=None)
+    p_np.add_argument("--remote-runtime", choices=["local", "orca"], default=None)
+    p_np.add_argument("--nodes-file", default=argparse.SUPPRESS)
+    p_np.set_defaults(handler=cmd_node_probe, _cmd_path="node probe")
+
+    p_nr = sub_node.add_parser("rm", help="Remove a registered remote node")
+    p_nr.add_argument("name", help="Registered node name to remove")
+    p_nr.add_argument("--nodes-file", default=argparse.SUPPRESS)
+    p_nr.set_defaults(handler=cmd_node_rm, _cmd_path="node rm")
+
+    # ===== remote (Destination Server-Side Handlers, invoked by SSH/Orca transports) =====
+    p_rem = sub.add_parser("remote", help="Destination-side remote node handlers (probe, accept, status, cancel, export-bundle)")
+    p_rem.add_argument("--db", default=None, help="Override SQLite goal store path")
+    sub_rem = p_rem.add_subparsers(dest="remote_cmd", required=True)
+
+    p_rp = sub_rem.add_parser("probe", help="Probe destination node readiness and repo identity")
+    p_rp.add_argument("--repo", default=None, help="Destination repository root path (or pass via stdin JSON)")
+    p_rp.add_argument("--db", default=argparse.SUPPRESS)
+    p_rp.add_argument("--json", dest="json_stdin", action="store_true", help="Read JSON arguments from stdin")
+    p_rp.add_argument("--expected-repo-key", default=None)
+    p_rp.add_argument("--expected-base-sha", default=None)
+    p_rp.add_argument("--generator", default=None)
+    p_rp.add_argument("--verifier", default=None)
+    p_rp.add_argument("--remote-runtime", choices=["local", "orca"], default=None)
+    p_rp.add_argument("--no-require-scheduler", action="store_true")
+    p_rp.set_defaults(handler=cmd_remote_probe, _cmd_path="remote probe")
+
+    p_ra = sub_rem.add_parser("accept", help="Idempotently accept and launch a remotely submitted Goal")
+    p_ra.add_argument("--db", default=argparse.SUPPRESS)
+    p_ra.add_argument("--json", dest="json_stdin", action="store_true", help="Read JSON submission payload from stdin")
+    p_ra.add_argument("--payload-file", default=None, help="Path to JSON submission payload file, or '-' for stdin")
+    p_ra.add_argument("--no-require-scheduler", action="store_true")
+    p_ra.add_argument("--skip-preflight", action="store_true")
+    p_ra.set_defaults(handler=cmd_remote_accept, _cmd_path="remote accept")
+
+    p_rs = sub_rem.add_parser("status", help="Return authoritative Goal status on destination node")
+    p_rs.add_argument("--goal-id", default=None)
+    p_rs.add_argument("--db", default=argparse.SUPPRESS)
+    p_rs.add_argument("--json", dest="json_stdin", action="store_true")
+    p_rs.set_defaults(handler=cmd_remote_status, _cmd_path="remote status")
+
+    p_rc = sub_rem.add_parser("cancel", help="Pause/cancel a Goal on destination node with CAS revision check")
+    p_rc.add_argument("--goal-id", default=None)
+    p_rc.add_argument("--revision", type=int, default=None)
+    p_rc.add_argument("--reason", default=None)
+    p_rc.add_argument("--db", default=argparse.SUPPRESS)
+    p_rc.add_argument("--json", dest="json_stdin", action="store_true")
+    p_rc.set_defaults(handler=cmd_remote_cancel, _cmd_path="remote cancel")
+
+    p_re = sub_rem.add_parser("export-bundle", help="Export verified checkpoint or goal_branch commit as base64 git bundle")
+    p_re.add_argument("--goal-id", default=None)
+    p_re.add_argument("--db", default=argparse.SUPPRESS)
+    p_re.add_argument("--json", dest="json_stdin", action="store_true")
+    p_re.set_defaults(handler=cmd_remote_export_bundle, _cmd_path="remote export-bundle")
+
 
 # ============================================================
 # Handlers
@@ -653,11 +784,41 @@ def cmd_goal_env(args: argparse.Namespace) -> None:
 
 def cmd_goal_from_spec(args: argparse.Namespace) -> None:
     from . import from_spec as _from_spec
+    from . import remote_node as _remote_node
 
     try:
         root = _resolve_repo_root(args.repo)
-        db = _resolve_db_path(args, root)
         do_yes = bool(args.yes or args.run)
+        if getattr(args, "node", None):
+            nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+            receipts_path = Path(args.receipts_file).expanduser() if getattr(args, "receipts_file", None) else None
+            node_cfg = _remote_node.resolve_node_spec(
+                args.node,
+                nodes_path=nodes_path,
+                remote_repo_root=getattr(args, "remote_repo", None) or "",
+                remote_runtime=getattr(args, "remote_runtime", None),
+            )
+            result = _remote_node.submit_goal_to_node(
+                node=node_cfg,
+                repo_root=root,
+                change=args.change,
+                generator=args.generator,
+                verifier=args.verifier,
+                verifier_review=args.verifier_review,
+                budget_policy=args.budget_policy,
+                remote_runtime=getattr(args, "remote_runtime", None),
+                max_concurrency=args.max_concurrency,
+                verify_config=args.verify_config,
+                test_cmd=args.test_cmd,
+                write_scopes=args.write_scope or None,
+                submission_id=getattr(args, "submission_id", None),
+                yes=do_yes,
+                receipts_path=receipts_path,
+            )
+            _io.emit(result)
+            return
+
+        db = _resolve_db_path(args, root)
         result = _from_spec.launch_from_spec(
             repo_root=root,
             change=args.change,
@@ -710,6 +871,10 @@ def cmd_goal_from_spec(args: argparse.Namespace) -> None:
                 _io.emit(result)
                 sys.exit(1)
         _io.emit(result)
+    except ConflictError as exc:
+        _io.emit_error("conflict", str(exc), exit_code=1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
     except Exception as exc:
         _io.emit_error("goal_from_spec_failed", str(exc), exit_code=1)
 
@@ -736,6 +901,23 @@ def cmd_goal_list(args: argparse.Namespace) -> None:
 
 
 def cmd_goal_show(args: argparse.Namespace) -> None:
+    if getattr(args, "node", None):
+        from . import remote_node as _remote_node
+
+        try:
+            nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+            cfg = _remote_node.resolve_node_spec(args.node, nodes_path=nodes_path)
+            tx = _remote_node.make_transport(cfg)
+            res = tx.status(args.goal_id)
+            out = {"ok": True, "node": cfg.name, "transport": cfg.transport, **res}
+            _io.emit(out)
+        except NotFoundError as exc:
+            _io.emit_error("not_found", str(exc), exit_code=1)
+        except _remote_node.RemoteNodeError as exc:
+            _io.emit_error(exc.code, str(exc), exit_code=1)
+        except Exception as exc:
+            _io.emit_error("goal_show_failed", str(exc), exit_code=1)
+        return
     try:
         store = _store_from_args(args)
         data = _digest.build_digest_data(store, args.goal_id)
@@ -743,6 +925,38 @@ def cmd_goal_show(args: argparse.Namespace) -> None:
         _io.emit({"ok": True, **data})
     except NotFoundError as exc:
         _io.emit_error("not_found", str(exc), exit_code=1)
+
+
+def cmd_goal_fetch(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        root = _resolve_repo_root(args.repo)
+        nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+        cfg = _remote_node.resolve_node_spec(args.node, nodes_path=nodes_path)
+        res = _remote_node.fetch_goal_from_node(
+            node=cfg,
+            remote_goal_id=args.goal_id,
+            local_repo=root,
+        )
+        _io.emit(res)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("goal_fetch_failed", str(exc), exit_code=1)
+
+
+def cmd_goal_remote_list(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        receipts_path = Path(args.receipts_file).expanduser() if getattr(args, "receipts_file", None) else None
+        receipts = _remote_node.list_remote_receipts(path=receipts_path)
+        _io.emit({"ok": True, "receipts": receipts})
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("goal_remote_list_failed", str(exc), exit_code=1)
 
 
 def cmd_goal_series(args: argparse.Namespace) -> None:
@@ -1498,3 +1712,278 @@ def cmd_task_abort(args: argparse.Namespace) -> None:
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("task_abort_failed", str(exc), exit_code=1)
+
+
+# ============================================================
+# Cross-Node Remote Registry & Destination Handlers (v1.4.0)
+# ============================================================
+
+
+def _nodes_path_from_args(args: argparse.Namespace) -> Path | None:
+    raw = getattr(args, "nodes_file", None)
+    return Path(raw).expanduser() if raw else None
+
+
+def cmd_node_add(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        cfg = _remote_node.NodeConfig(
+            name=args.name,
+            transport=args.transport,
+            orca_environment=args.orca_env or "",
+            ssh_target=args.ssh or "",
+            remote_repo_root=args.remote_repo or "",
+            remote_runtime=args.remote_runtime or "local",
+            control_plane_url=args.control_plane_url or "",
+            token_env=args.token_env or "",
+            default_generator=args.generator or "",
+            default_verifier=args.verifier or "",
+            db_path=args.db_path or "",
+            allow_unsafe_host=bool(getattr(args, "allow_unsafe_host", False)),
+        )
+        saved = _remote_node.save_node(cfg, path=_nodes_path_from_args(args))
+        _io.emit({"ok": True, "node": cfg.to_dict(), "nodes_file": str(saved)})
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("node_add_failed", str(exc), exit_code=1)
+
+
+def cmd_node_list(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        nodes = _remote_node.load_nodes(path=_nodes_path_from_args(args))
+        _io.emit({"ok": True, "nodes": [nodes[name].to_dict() for name in sorted(nodes)]})
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("node_list_failed", str(exc), exit_code=1)
+
+
+def cmd_node_probe(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        cfg = _remote_node.resolve_node_spec(
+            args.name,
+            nodes_path=_nodes_path_from_args(args),
+            remote_repo_root=args.remote_repo or "",
+            remote_runtime=args.remote_runtime,
+        )
+        repo_ctx: dict[str, object] = {
+            "repo_root": args.remote_repo or cfg.remote_repo_root or "",
+            "remote_runtime": args.remote_runtime or cfg.remote_runtime or "local",
+        }
+        local_root = _resolve_repo_root(args.repo)
+        try:
+            repo_key = _remote_node.compute_repo_canonical_key(local_root)
+            base_sha = _remote_node.resolve_head_sha(local_root)
+            repo_ctx["repo_canonical_key"] = repo_key
+            repo_ctx["expected_repo_key"] = repo_key
+            repo_ctx["base_sha"] = base_sha
+            repo_ctx["expected_base_sha"] = base_sha
+        except _remote_node.RemoteNodeError:
+            pass
+        eff_gen = args.generator or cfg.default_generator
+        eff_ver = args.verifier or cfg.default_verifier
+        if eff_gen:
+            repo_ctx["generator"] = eff_gen
+        if eff_ver:
+            repo_ctx["verifier"] = eff_ver
+
+        tx = _remote_node.make_transport(cfg)
+        res = tx.probe(repo_ctx)
+        out = {"node": cfg.name, "transport": cfg.transport, **res}
+        _io.emit(out)
+        if "ready" in res:
+            is_ready = bool(res.get("ready"))
+        else:
+            sched = res.get("scheduler") if isinstance(res.get("scheduler"), dict) else {}
+            is_ready = bool(res.get("ok")) and bool(sched.get("alive", True))
+        if not is_ready:
+            sys.exit(1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("node_probe_failed", str(exc), exit_code=1)
+
+
+def cmd_node_rm(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        removed = _remote_node.remove_node(args.name, path=_nodes_path_from_args(args))
+        _io.emit({"ok": True, "name": args.name, "removed": removed})
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except Exception as exc:
+        _io.emit_error("node_rm_failed", str(exc), exit_code=1)
+
+
+def _read_json_input(
+    *,
+    payload_file: str | None = None,
+    read_stdin: bool = False,
+    required: bool = False,
+) -> dict:
+    raw = ""
+    if payload_file and payload_file != "-":
+        raw = Path(payload_file).expanduser().read_text(encoding="utf-8")
+    elif payload_file == "-" or read_stdin:
+        raw = sys.stdin.read()
+    elif required and not sys.stdin.isatty():
+        raw = sys.stdin.read()
+
+    if not raw.strip():
+        if required:
+            raise ValueError("Empty JSON payload input")
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON payload must be an object")
+    return parsed
+
+
+def cmd_remote_probe(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        req = _read_json_input(
+            read_stdin=bool(getattr(args, "json_stdin", False)) or (args.repo is None and not sys.stdin.isatty()),
+            required=False,
+        )
+        repo_raw = args.repo or str(req.get("repo_root") or "").strip() or "."
+        repo_root = Path(repo_raw).expanduser().resolve()
+        db = _resolve_db_path(args, repo_root)
+        expected_repo_key = args.expected_repo_key or req.get("expected_repo_key") or req.get("repo_canonical_key")
+        expected_base_sha = args.expected_base_sha or req.get("expected_base_sha") or req.get("base_sha")
+        generator = args.generator or req.get("generator")
+        verifier = args.verifier or req.get("verifier")
+        remote_runtime = args.remote_runtime or str(req.get("remote_runtime") or "local").strip() or "local"
+
+        res = _remote_node.remote_probe(
+            store=KapiStore(db),
+            repo_root=repo_root,
+            expected_repo_key=str(expected_repo_key) if expected_repo_key else None,
+            expected_base_sha=str(expected_base_sha) if expected_base_sha else None,
+            generator=str(generator) if generator else None,
+            verifier=str(verifier) if verifier else None,
+            remote_runtime=remote_runtime,
+            require_scheduler=not bool(args.no_require_scheduler),
+        )
+        _io.emit(res)
+        if not res.get("ready"):
+            sys.exit(1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        _io.emit_error("remote_probe_failed", str(exc), exit_code=1)
+
+
+def cmd_remote_accept(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        payload = _read_json_input(
+            payload_file=getattr(args, "payload_file", None),
+            read_stdin=bool(getattr(args, "json_stdin", False)) or not getattr(args, "payload_file", None),
+            required=True,
+        )
+        if not str(payload.get("source_node") or "").strip():
+            payload = dict(payload)
+            payload["source_node"] = str(payload.get("transport") or "remote-cli").strip() or "remote-cli"
+        repo_hint = Path(str(payload["repo_root"])).expanduser().resolve() if payload.get("repo_root") else None
+        db = _resolve_db_path(args, repo_hint)
+        res = _remote_node.remote_accept(
+            store=KapiStore(db),
+            payload=payload,
+            require_scheduler=not bool(args.no_require_scheduler),
+            skip_preflight=bool(args.skip_preflight),
+        )
+        _io.emit(res)
+    except ConflictError as exc:
+        _io.emit_error("conflict", str(exc), exit_code=1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+        _io.emit_error("invalid_submission_payload", str(exc), exit_code=1)
+
+
+def cmd_remote_status(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        req = _read_json_input(
+            read_stdin=bool(getattr(args, "json_stdin", False)) or (args.goal_id is None and not sys.stdin.isatty()),
+            required=False,
+        )
+        goal_id = args.goal_id or str(req.get("goal_id") or "").strip()
+        if not goal_id:
+            raise ValueError("goal_id is required")
+        store = KapiStore(_resolve_db_path(args))
+        res = _remote_node.remote_status(store=store, goal_id=goal_id)
+        _io.emit(res)
+    except NotFoundError as exc:
+        _io.emit_error("not_found", str(exc), exit_code=1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        _io.emit_error("remote_status_failed", str(exc), exit_code=1)
+
+
+def cmd_remote_cancel(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        req = _read_json_input(
+            read_stdin=bool(getattr(args, "json_stdin", False))
+            or ((args.goal_id is None or args.revision is None) and not sys.stdin.isatty()),
+            required=False,
+        )
+        goal_id = args.goal_id or str(req.get("goal_id") or "").strip()
+        if not goal_id:
+            raise ValueError("goal_id is required")
+        raw_rev = args.revision if args.revision is not None else req.get("expected_revision", req.get("revision"))
+        if raw_rev is None or isinstance(raw_rev, bool) or not isinstance(raw_rev, int):
+            raise ValueError("revision must be an integer")
+        reason = args.reason if args.reason is not None else str(req.get("reason") or "remote_cancel")
+        store = KapiStore(_resolve_db_path(args))
+        res = _remote_node.remote_cancel(
+            store=store,
+            goal_id=goal_id,
+            expected_revision=raw_rev,
+            reason=reason,
+        )
+        _io.emit(res)
+    except ConflictError as exc:
+        _io.emit_error("conflict", str(exc), exit_code=1)
+    except NotFoundError as exc:
+        _io.emit_error("not_found", str(exc), exit_code=1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        _io.emit_error("remote_cancel_failed", str(exc), exit_code=1)
+
+
+def cmd_remote_export_bundle(args: argparse.Namespace) -> None:
+    from . import remote_node as _remote_node
+
+    try:
+        req = _read_json_input(
+            read_stdin=bool(getattr(args, "json_stdin", False)) or (args.goal_id is None and not sys.stdin.isatty()),
+            required=False,
+        )
+        goal_id = args.goal_id or str(req.get("goal_id") or "").strip()
+        if not goal_id:
+            raise ValueError("goal_id is required")
+        store = KapiStore(_resolve_db_path(args))
+        res = _remote_node.remote_export_bundle(store=store, goal_id=goal_id)
+        _io.emit(res)
+    except NotFoundError as exc:
+        _io.emit_error("not_found", str(exc), exit_code=1)
+    except _remote_node.RemoteNodeError as exc:
+        _io.emit_error(exc.code, str(exc), exit_code=1)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        _io.emit_error("remote_export_bundle_failed", str(exc), exit_code=1)
