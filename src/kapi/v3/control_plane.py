@@ -598,7 +598,43 @@ def make_control_plane_server(
                     })
                 self._send_json(200, {"ok": True, "goals": items})
                 return
+            if path == "/api/v1/inbox":
+                from urllib.parse import parse_qs
+                from . import hub as _hub
+
+                qs = parse_qs(parsed.query)
+                raw_deliv = (qs.get("include_delivered") or ["1"])[0].strip().lower()
+                inc_deliv = raw_deliv not in ("0", "false", "no", "off")
+                q_gid = (qs.get("goal_id") or [None])[0]
+                inbox = _hub.collect_inbox(
+                    local_stores=[db_path],
+                    include_remote=False,
+                    include_delivered=inc_deliv,
+                    goal_id=q_gid,
+                )
+                self._send_json(200, inbox)
+                return
+            if len(parts := [unquote(p) for p in path.strip("/").split("/") if p]) == 4 and parts[:3] == ["api", "v1", "inbox"]:
+                from urllib.parse import parse_qs
+                from . import hub as _hub
+
+                qs = parse_qs(parsed.query)
+                raw_deliv = (qs.get("include_delivered") or ["1"])[0].strip().lower()
+                inc_deliv = raw_deliv not in ("0", "false", "no", "off")
+                try:
+                    res = _hub.get_inbox_item(
+                        parts[3],
+                        local_stores=[db_path],
+                        include_remote=False,
+                        include_delivered=inc_deliv,
+                    )
+                    self._send_json(200, res)
+                except NotFoundError as exc:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": str(exc)[:300]})
+                return
             if path == "/api/approvals":
+                from . import hub as _hub
+
                 out_aprs = []
                 for g in local_store.list_goals():
                     gid = g["goal_id"]
@@ -608,6 +644,8 @@ def make_control_plane_server(
                         det = a.get("details") if isinstance(a.get("details"), dict) else {}
                         note_parts = [str(det.get("error") or ""), str(g.get("blocked_message") or "")]
                         redacted_note = _oracle._redact(" | ".join(p for p in note_parts if p.strip()))[:320]
+                        structured_details = _hub.build_approval_details(g, a, snap)
+                        facts_digest = _hub.compute_approval_facts_digest(g, a, snap, details=structured_details)
                         out_aprs.append({
                             "approval_id": a["approval_id"],
                             "goal_id": gid,
@@ -619,6 +657,9 @@ def make_control_plane_server(
                             "kind": a["kind"],
                             "title": _oracle._redact(str(a.get("title") or ""))[:200],
                             "redacted_note": redacted_note,
+                            "details": structured_details,
+                            "facts_digest": facts_digest,
+                            "allowed_actions": ["approved", "rejected"],
                             "created_at": a.get("created_at"),
                         })
                 self._send_json(200, {"ok": True, "approvals": out_aprs})
@@ -666,11 +707,51 @@ def make_control_plane_server(
                 and parts[2] == "goals"
                 and parts[3] == "submit"
             )
+            is_v1_inbox_decide = (
+                len(parts) == 4
+                and parts[0] == "api"
+                and parts[1] == "v1"
+                and parts[2] == "inbox"
+                and parts[3] == "decide"
+            )
             body = self._read_json_body(
                 max_bytes=MAX_SUBMIT_BODY_BYTES if is_v1_submit else MAX_POST_BODY_BYTES,
-                csrf_status=403 if is_v1_submit else 400,
+                csrf_status=403 if (is_v1_submit or is_v1_inbox_decide) else 400,
             )
             if body is None:
+                return
+
+            # POST /api/v1/inbox/decide
+            if is_v1_inbox_decide:
+                from . import hub as _hub
+
+                try:
+                    res = _hub.execute_hub_decision(
+                        item_id=body.get("item_id"),
+                        node_id="local",
+                        db_path=db_path,
+                        goal_id=str(body.get("goal_id") or ""),
+                        decision_id=body.get("decision_id"),
+                        decision=str(body.get("decision") or ""),
+                        expected_revision=body.get("expected_revision"),  # type: ignore[arg-type]
+                        facts_digest=body.get("facts_digest"),
+                        idempotency_key=body.get("idempotency_key"),  # type: ignore[arg-type]
+                        add_total_budget_usd=body.get("add_total_budget_usd"),
+                        add_daily_budget_usd=body.get("add_daily_budget_usd"),
+                        add_max_rounds=body.get("add_max_rounds"),
+                        retry_failed_tasks=body.get("retry_failed_tasks", False),
+                        resume_goal=body.get("resume_goal", True),
+                        note=str(body.get("note") or ""),
+                        caller_host=str(body.get("caller_host") or "hub"),
+                        max_budget_bump_usd=max_bump,
+                    )
+                    self._send_json(200, res)
+                except NotFoundError as exc:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": _oracle._redact(str(exc))[:300]})
+                except ConflictError as exc:
+                    self._send_json(409, {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "bad_request", "message": _oracle._redact(str(exc))[:300]})
                 return
 
             # POST /api/v1/goals/submit

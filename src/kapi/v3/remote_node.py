@@ -1451,6 +1451,53 @@ def remote_export_bundle(
     }
 
 
+def remote_decisions(
+    *,
+    store: KapiStore,
+    include_delivered: bool = True,
+    goal_id: str | None = None,
+) -> dict[str, Any]:
+    """Destination handler projecting this node's authoritative store into Hub inbox items."""
+    from . import hub as _hub
+
+    return _hub.collect_inbox(
+        local_stores=[store.db_path],
+        include_remote=False,
+        include_delivered=bool(include_delivered),
+        goal_id=goal_id,
+    )
+
+
+def remote_decide(
+    *,
+    store: KapiStore,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Destination handler executing an authoritative CAS Hub decision on this node's store."""
+    if not isinstance(payload, dict):
+        raise RemoteNodeError("invalid_decision_payload", "Decision payload must be a JSON object")
+    from . import hub as _hub
+
+    return _hub.execute_hub_decision(
+        item_id=payload.get("item_id"),
+        node_id="local",
+        db_path=store.db_path,
+        goal_id=str(payload.get("goal_id") or ""),
+        decision_id=payload.get("decision_id"),
+        decision=str(payload.get("decision") or ""),
+        expected_revision=payload.get("expected_revision"),  # type: ignore[arg-type]
+        facts_digest=payload.get("facts_digest"),
+        idempotency_key=payload.get("idempotency_key"),  # type: ignore[arg-type]
+        add_total_budget_usd=payload.get("add_total_budget_usd"),
+        add_daily_budget_usd=payload.get("add_daily_budget_usd"),
+        add_max_rounds=payload.get("add_max_rounds"),
+        retry_failed_tasks=payload.get("retry_failed_tasks", False),
+        resume_goal=payload.get("resume_goal", True),
+        note=str(payload.get("note") or ""),
+        caller_host=str(payload.get("caller_host") or "hub"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 6. 6-Verb RemoteNodeTransport ABC + 3 Transports + High-Level Orchestrators
 # ---------------------------------------------------------------------------
@@ -1621,6 +1668,38 @@ class RemoteNodeTransport(ABC):
     @abstractmethod
     def fetch_result(self, remote_goal_id: str, local_repo: Path) -> dict[str, Any]:
         """Fetch and SHA-verify a remote Goal's result commit into `local_repo`."""
+
+    def list_decisions(
+        self,
+        *,
+        include_delivered: bool = True,
+        goal_id: str | None = None,
+    ) -> dict[str, Any]:
+        """List actionable Hub decision items from this remote node."""
+        raise NotImplementedError("list_decisions is not implemented by this transport")
+
+    def get_decision(
+        self,
+        item_id: str,
+        *,
+        include_delivered: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch a single Hub decision item from this remote node."""
+        needle = str(item_id or "").strip()
+        alt = (
+            "local:" + needle[len(f"{self.node.name}:") :]
+            if needle.startswith(f"{self.node.name}:")
+            else needle
+        )
+        listing = self.list_decisions(include_delivered=include_delivered)
+        for item in listing.get("items") or []:
+            if isinstance(item, dict) and str(item.get("item_id") or "") in (needle, alt):
+                return {"ok": True, "item": item}
+        raise NotFoundError(f"remote decision item not found: {item_id}")
+
+    def decide_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Execute an owner-routed CAS decision on this remote node."""
+        raise NotImplementedError("decide_decision is not implemented by this transport")
 
 
 class OrcaPairedTransport(RemoteNodeTransport):
@@ -1934,6 +2013,28 @@ class OrcaPairedTransport(RemoteNodeTransport):
             verified=bool(exported.get("verified", False)),
         )
 
+    def list_decisions(
+        self,
+        *,
+        include_delivered: bool = True,
+        goal_id: str | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"include_delivered": bool(include_delivered)}
+        if goal_id:
+            req["goal_id"] = str(goal_id)
+        return self._invoke_remote("decisions", req)
+
+    def get_decision(
+        self,
+        item_id: str,
+        *,
+        include_delivered: bool = True,
+    ) -> dict[str, Any]:
+        return super().get_decision(item_id, include_delivered=include_delivered)
+
+    def decide_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._invoke_remote("decide", dict(payload))
+
 
 class SshTransport(RemoteNodeTransport):
     """Transport #2: invoke destination `kapi remote ...` over OpenSSH with JSON on stdin."""
@@ -2043,6 +2144,28 @@ class SshTransport(RemoteNodeTransport):
             phase=exported.get("phase"),
             verified=bool(exported.get("verified", False)),
         )
+
+    def list_decisions(
+        self,
+        *,
+        include_delivered: bool = True,
+        goal_id: str | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"include_delivered": bool(include_delivered)}
+        if goal_id:
+            req["goal_id"] = str(goal_id)
+        return self._invoke_remote("decisions", req)
+
+    def get_decision(
+        self,
+        item_id: str,
+        *,
+        include_delivered: bool = True,
+    ) -> dict[str, Any]:
+        return super().get_decision(item_id, include_delivered=include_delivered)
+
+    def decide_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._invoke_remote("decide", dict(payload))
 
 
 class KapiHttpTransport(RemoteNodeTransport):
@@ -2215,6 +2338,44 @@ class KapiHttpTransport(RemoteNodeTransport):
             phase=st.get("phase"),
             verified=bool(latest_cp.get("commit_sha") == commit_sha or st.get("phase") == "verified"),
         )
+
+    def list_decisions(
+        self,
+        *,
+        include_delivered: bool = True,
+        goal_id: str | None = None,
+    ) -> dict[str, Any]:
+        query: dict[str, Any] = {
+            "include_remote": "0",
+            "include_delivered": "1" if include_delivered else "0",
+        }
+        if goal_id:
+            query["goal_id"] = str(goal_id)
+        return self._request_json("GET", "/api/v1/inbox", query=query)
+
+    def get_decision(
+        self,
+        item_id: str,
+        *,
+        include_delivered: bool = True,
+    ) -> dict[str, Any]:
+        raw_id = str(item_id or "").strip()
+        if raw_id.startswith(f"{self.node.name}:"):
+            raw_id = "local:" + raw_id[len(f"{self.node.name}:") :]
+        encoded = urllib.parse.quote(raw_id, safe="")
+        try:
+            return self._request_json(
+                "GET",
+                f"/api/v1/inbox/{encoded}",
+                query={"include_remote": "0", "include_delivered": "1" if include_delivered else "0"},
+            )
+        except RemoteNodeError as exc:
+            if exc.code in ("http_404", "not_found"):
+                raise NotFoundError(str(exc)) from exc
+            raise
+
+    def decide_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request_json("POST", "/api/v1/inbox/decide", body=dict(payload))
 
 
 def make_transport(node: NodeConfig, **kwargs: Any) -> RemoteNodeTransport:
