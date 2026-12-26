@@ -41,6 +41,7 @@ def build_adapter_command(
     checks_json: str | None = None,
     requires_bin: list[str] | None = None,
     use_shell: bool = False,
+    auto_deps: bool = False,
     python_exe: str | None = None,
 ) -> str:
     """Build an isolated (`python -I <trusted_script>`) command invoking this Oracle adapter."""
@@ -59,6 +60,8 @@ def build_adapter_command(
         parts.extend(["--test-cmd", test_cmd])
         if use_shell:
             parts.append("--shell")
+    if auto_deps:
+        parts.append("--auto-deps")
     for b in requires_bin or []:
         parts.extend(["--requires-bin", b])
     return shlex.join(parts)
@@ -93,6 +96,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     group.add_argument("--checks-json", help="Serialized shell-free VerifyConfig JSON checks list")
     parser.add_argument("--requires-bin", action="append", default=[], help="Required binary prerequisite")
     parser.add_argument("--shell", action="store_true", help="Allow shell execution for --test-cmd")
+    parser.add_argument("--auto-deps", action="store_true", help="Auto-detect isolated JS/TS CoW dep cache when no [deps] configured")
     return parser
 
 
@@ -104,12 +108,14 @@ def resolve_config_for_adapter(
     checks_json: str | None = None,
     requires_bin: list[str] | None = None,
     use_shell: bool = False,
+    auto_deps: bool = False,
 ) -> verify_recipes.VerifyConfig:
+    cfg: verify_recipes.VerifyConfig
     if verify_config_rel:
-        return verify_recipes.load_verify_config(wt, verify_config_rel)
-    if checks_json:
-        return verify_recipes.parse_checks_spec(checks_json, wt)
-    if test_cmd:
+        cfg = verify_recipes.load_verify_config(wt, verify_config_rel)
+    elif checks_json:
+        cfg = verify_recipes.parse_checks_spec(checks_json, wt)
+    elif test_cmd:
         if use_shell:
             chk = verify_recipes.VerifyCheck(
                 name="command-gate",
@@ -128,14 +134,29 @@ def resolve_config_for_adapter(
             )
             tokens = list(argv)
         scripts = verify_recipes.discover_referenced_scripts(tokens, wt, ".")
-        return verify_recipes.VerifyConfig(
+        cfg = verify_recipes.VerifyConfig(
             version=1,
             source_path=None,
             checks=(chk,),
             preflight_requires_bin=tuple(requires_bin or ()),
             protected_paths=tuple(sorted(scripts)),
         )
-    raise ValueError("oracle_adapter requires --verify-config, --checks-json, or --test-cmd")
+    else:
+        raise ValueError("oracle_adapter requires --verify-config, --checks-json, or --test-cmd")
+    if auto_deps and cfg.deps is None:
+        detected = verify_recipes.detect_auto_deps(wt)
+        if detected is not None:
+            cfg = verify_recipes.VerifyConfig(
+                version=cfg.version,
+                source_path=cfg.source_path,
+                checks=cfg.checks,
+                preflight_requires_bin=cfg.preflight_requires_bin,
+                preflight_checks=cfg.preflight_checks,
+                protected_paths=cfg.protected_paths,
+                detected_stack=cfg.detected_stack,
+                deps=detected,
+            )
+    return cfg
 
 
 def run_adapter(
@@ -148,6 +169,8 @@ def run_adapter(
     checks_json: str | None = None,
     requires_bin: list[str] | None = None,
     use_shell: bool = False,
+    auto_deps: bool = False,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """Execute recipes or test command and write an honest command_gate receipt."""
     wt = Path(worktree).resolve()
@@ -161,8 +184,9 @@ def run_adapter(
         checks_json=checks_json,
         requires_bin=requires_bin,
         use_shell=use_shell,
+        auto_deps=auto_deps,
     )
-    res = verify_recipes.run_verify_recipes(cfg, wt, art)
+    res = verify_recipes.run_verify_recipes(cfg, wt, art, scope=scope)
     # Authoritative `checks` includes ONLY required checks with their real boolean verdicts.
     # Optional checks are recorded honestly under `optional_checks` (never rewritten to passed=True).
     required_checks = [
@@ -206,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     out_raw = os.environ.get("KAPI_ORACLE_OUT")
     wt_raw = os.environ.get("KAPI_ORACLE_WORKTREE") or os.getcwd()
     art_raw = os.environ.get("KAPI_ORACLE_ARTIFACTS")
+    scope_raw = (os.environ.get("KAPI_ORACLE_SCOPE") or "").strip() or None
     if not out_raw:
         sys.stderr.write("KAPI_ORACLE_OUT is required\n")
         return 2
@@ -222,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
             checks_json=args.checks_json,
             requires_bin=args.requires_bin,
             use_shell=args.shell,
+            auto_deps=args.auto_deps,
+            scope=scope_raw,
         )
     except verify_recipes.VerifyRecipeError as exc:
         out_path.parent.mkdir(parents=True, exist_ok=True)

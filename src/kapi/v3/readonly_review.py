@@ -60,16 +60,7 @@ READONLY_REVIEW_SCHEMA: dict[str, Any] = {
                     "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
                     "defect_type": {
                         "type": "string",
-                        "enum": [
-                            "contract-break",
-                            "bug",
-                            "security",
-                            "missing-requirement",
-                            "regression",
-                            "infra-oracle-gap",
-                            "style",
-                            "noise",
-                        ],
+                        "enum": ["contract-break", "bug", "security", "missing-requirement", "regression", "infra-oracle-gap", "style", "noise"],
                     },
                     "repo": {"type": "string"},
                     "file": {"type": "string"},
@@ -83,9 +74,7 @@ READONLY_REVIEW_SCHEMA: dict[str, Any] = {
 }
 
 _STYLE_DEFECT_TYPES = frozenset({"style", "noise"})
-_STYLE_ISSUE_RE = re.compile(
-    r"(?i)\b(style|formatting|naming convention|nit|nitpick|whitespace|comment wording|typo)\b"
-)
+_STYLE_ISSUE_RE = re.compile(r"(?i)\b(style|formatting|naming convention|nit|nitpick|whitespace|comment wording|typo)\b")
 
 
 class ReadonlyReviewError(ValueError):
@@ -153,12 +142,7 @@ def _snapshot_checkout(wt: Path) -> tuple[str, str, str]:
     root = Path(wt).resolve()
     head = _git(root, "rev-parse", "HEAD")
     st = _git(root, "status", "--porcelain=v1", "-uall", "--ignored=matching")
-    diff_p = subprocess.run(
-        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "diff", "HEAD"],
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
+    diff_p = subprocess.run(["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "diff", "HEAD"], capture_output=True, timeout=60, check=False)
     if head.returncode != 0 or st.returncode != 0 or diff_p.returncode != 0:
         raise ReadonlyReviewError(f"readonly_checkout_unreadable:{root}")
 
@@ -238,12 +222,7 @@ def supports_readonly_review(verifier_profile: _router.ModelProfile) -> bool:
         return False
     vendor_l = verifier_profile.vendor.lower()
     bin_l = (verifier_profile.cli_bin or "").lower()
-    return (
-        "codex" in vendor_l
-        or "codex" in bin_l
-        or "anthropic" in vendor_l
-        or "claude" in bin_l
-    )
+    return ("codex" in vendor_l or "codex" in bin_l or "anthropic" in vendor_l or "claude" in bin_l)
 
 
 def is_reviewer_eligible(
@@ -280,21 +259,15 @@ def _validate_verifier_policy(
 ) -> None:
     """Enforce Generation ⊥ Verification (canonical upstream) and forbid cheap/MiMo verifiers."""
     if is_cheap_or_mimo_verifier(verifier_profile):
-        raise ReadonlyReviewError(
-            f"readonly_verifier_cheap_forbidden:{verifier_profile.name} (tier={verifier_profile.tier})"
-        )
+        raise ReadonlyReviewError(f"readonly_verifier_cheap_forbidden:{verifier_profile.name} (tier={verifier_profile.tier})")
     for gp in generator_profiles:
         gen_ident = _router.canonical_profile_identity(gp)
         if _router.identities_conflict(gen_ident, verifier_profile):
-            raise ReadonlyReviewError(
-                f"readonly_cross_vendor_violation:generator={gp.name}({gen_ident}),verifier={verifier_profile.name}"
-            )
+            raise ReadonlyReviewError(f"readonly_cross_vendor_violation:generator={gp.name}({gen_ident}),verifier={verifier_profile.name}")
     for raw_ident in generator_identities or ():
         ident = str(raw_ident or "").strip()
         if ident and _router.identities_conflict(ident, verifier_profile):
-            raise ReadonlyReviewError(
-                f"readonly_cross_vendor_violation:generator_identity={ident},verifier={verifier_profile.name}"
-            )
+            raise ReadonlyReviewError(f"readonly_cross_vendor_violation:generator_identity={ident},verifier={verifier_profile.name}")
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -391,21 +364,10 @@ def filter_readonly_findings(
         sev = str(row.get("severity") or "medium").lower()
         dtype = str(row.get("defect_type") or "bug").lower()
         issue = str(row.get("issue") or "")
-        anchored = _resolve_finding_anchor(
-            row,
-            mounted,
-            default_repo_key,
-            frozen_spec_dirs=frozen_spec_dirs,
-            scenario_ids=scenario_ids,
-        )
+        anchored = _resolve_finding_anchor(row, mounted, default_repo_key, frozen_spec_dirs=frozen_spec_dirs, scenario_ids=scenario_ids)
         is_style = dtype in _STYLE_DEFECT_TYPES or (dtype == "bug" and bool(_STYLE_ISSUE_RE.search(issue)) and not anchored)
 
-        enriched = {
-            **row,
-            "severity": sev,
-            "defect_type": dtype,
-            "anchored": anchored,
-        }
+        enriched = {**row, "severity": sev, "defect_type": dtype, "anchored": anchored}
         if sev == "critical":
             if anchored and not is_style:
                 blocking.append(enriched)
@@ -536,20 +498,13 @@ def _default_engine_runner(
             raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
         strict_schema = _schema.to_codex_strict_schema(READONLY_REVIEW_SCHEMA)
         schema_path.write_text(json.dumps(strict_schema, ensure_ascii=False), encoding="utf-8")
-        engine: _engines.ReviewEngine = _engines.CodexEngine(
-            resolved_bin,
-            model=verifier_profile.model or None,
-            reasoning_effort="medium",
-        )
+        engine: _engines.ReviewEngine = _engines.CodexEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort="medium")
     elif "anthropic" in vendor_l or "claude" in bin_l:
         raw_bin = verifier_profile.cli_bin or "claude"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
         if not resolved_bin:
             raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
-        engine = _engines.ClaudeEngine(
-            resolved_bin,
-            model=verifier_profile.model or None,
-        )
+        engine = _engines.ClaudeEngine(resolved_bin, model=verifier_profile.model or None)
     else:
         raise ReadonlyReviewError(f"readonly_review_unsupported_engine:{verifier_profile.name}")
 
@@ -628,16 +583,7 @@ def run_readonly_review(
                 suffix = hashlib.sha256(cand.repo_key.encode("utf-8")).hexdigest()[:6]
                 dest = tmp_root / "checkouts" / f"{idx:02d}-{slug}-{suffix}"
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                clone_proc = _git(
-                    cand.repo_root,
-                    "clone",
-                    "--quiet",
-                    "--shared",
-                    "--no-checkout",
-                    "--",
-                    str(cand.repo_root.resolve()),
-                    str(dest),
-                )
+                clone_proc = _git(cand.repo_root, "clone", "--quiet", "--shared", "--no-checkout", "--", str(cand.repo_root.resolve()), str(dest))
                 if clone_proc.returncode != 0:
                     raise ReadonlyReviewError(f"readonly_clone_failed:{cand.repo_key}:{clone_proc.stderr.strip()[:200]}")
                 co_proc = _git(dest, "checkout", "--quiet", "--detach", cand.candidate_sha)
@@ -693,9 +639,7 @@ def run_readonly_review(
             schema_path.write_text(json.dumps(READONLY_REVIEW_SCHEMA, ensure_ascii=False), encoding="utf-8")
 
             primary_checkout = mounted[primary_key]
-            extra_checkouts = tuple(
-                [mounted[c.repo_key] for c in candidates[1:]] + list(frozen_spec_dirs.values())
-            )
+            extra_checkouts = tuple([mounted[c.repo_key] for c in candidates[1:]] + list(frozen_spec_dirs.values()))
 
             # Enforce OS-level read-only permissions on detached trees AND frozen OpenSpec dirs
             if review_runner is None:

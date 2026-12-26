@@ -124,6 +124,16 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
         help="Do not add implicit sequential wave barriers between markdown sections in tasks.md (only honor explicit depends_on)",
     )
     p_gfs.add_argument(
+        "--batch-by-section",
+        action="store_true",
+        help="Contract tightly coupled checkboxes within each section into 1 macro hot-session task (3-4x faster)",
+    )
+    p_gfs.add_argument(
+        "--auto-deps",
+        action="store_true",
+        help="Auto-enable zero-trust CoW dependency caching for unambiguous JS/TS lockfiles (--ignore-scripts)",
+    )
+    p_gfs.add_argument(
         "--allow-kapi-source-edits",
         action="store_true",
         help="Explicitly authorize editing src/kapi/** (requires externally installed kapi binary outside target repo)",
@@ -576,6 +586,20 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_tr.add_argument("--request-id", default=None)
     p_tr.set_defaults(handler=cmd_task_add_remediation, _cmd_path="task add-remediation")
 
+    # ===== gate (One-Shot Zero-Trust Fast-Track Gate, v2.3.0) =====
+    p_gate = sub.add_parser("gate", help="One-shot zero-trust verification on current branch (clean checkout Oracle + anti-tamper + optional cross-vendor review)")
+    p_gate.add_argument("--repo", default=".", help="Repository path (default: cwd)")
+    p_gate.add_argument("--base", dest="base_ref", default=None, help="Base commit/branch for diff & anti-tamper check (default: merge-base with main)")
+    p_gate.add_argument("--verify-config", default=None, help="Repo-relative path to `.kapi/verify.toml`")
+    p_gate.add_argument("--test-cmd", default=None, help="Fallback verification command")
+    p_gate.add_argument("--auto-deps", action="store_true", help="Auto-enable isolated CoW dep cache for JS/TS lockfiles")
+    p_gate.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude"], default="off",
+                        help="Optional cross-vendor read-only review on clean checkout (off|codex|claude)")
+    p_gate.add_argument("--author-vendor", default=None, help="Author vendor name (enforces cross-vendor orthogonality when --review is enabled)")
+    p_gate.add_argument("--protected-path", action="append", default=[], help="Extra protected path(s) that must not be modified in base..HEAD")
+    p_gate.add_argument("--allow-kapi-source-edits", action="store_true", help="Allow edits to src/kapi/**")
+    p_gate.set_defaults(handler=cmd_gate, _cmd_path="gate")
+
     # ===== gc (Safe Systemic Garbage Collection, v2.2.0) =====
     p_gc_cmd = sub.add_parser("gc", help="Safely inspect or reclaim stale Kapi worktrees, scratch files, and tmp DBs (dry-run by default)")
     p_gc_cmd.add_argument("--apply", action="store_true", help="Actually delete eligible stale resources (default: dry-run preview)")
@@ -895,6 +919,8 @@ def cmd_goal_from_spec(args: argparse.Namespace) -> None:
             skip_preflight=bool(args.skip_preflight),
             allow_kapi_source_edits=bool(getattr(args, "allow_kapi_source_edits", False)),
             section_barriers=not bool(getattr(args, "no_section_barriers", False)),
+            batch_by_section=bool(getattr(args, "batch_by_section", False)),
+            auto_deps=bool(getattr(args, "auto_deps", False)),
         )
         if not result.get("ok"):
             _io.emit(result)
@@ -1795,6 +1821,28 @@ def cmd_task_add_remediation(args: argparse.Namespace) -> None:
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("task_add_remediation_failed", str(exc), exit_code=1)
+
+
+def cmd_gate(args: argparse.Namespace) -> None:
+    from . import gate as _gate
+
+    try:
+        res = _gate.run_gate(
+            args.repo,
+            base_ref=args.base_ref,
+            verify_config_rel=args.verify_config,
+            test_cmd=args.test_cmd,
+            auto_deps=bool(args.auto_deps),
+            review_engine=str(args.review_engine or "off"),
+            author_vendor=args.author_vendor,
+            protected_paths=list(args.protected_path or []),
+            allow_kapi_source_edits=bool(args.allow_kapi_source_edits),
+        )
+        _io.emit(res)
+        if not res.get("passed"):
+            sys.exit(1)
+    except Exception as exc:
+        _io.emit_error("gate_failed", str(exc), exit_code=1)
 
 
 def cmd_gc(args: argparse.Namespace) -> None:

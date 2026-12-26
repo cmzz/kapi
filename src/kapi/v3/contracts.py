@@ -634,6 +634,8 @@ def validate_composition(predecessor: dict, contract: dict) -> None:
         criteria.append("coverage_mode")
     if "required_recipe_ids" in parent or "required_recipe_ids" in contract:
         criteria.append("required_recipe_ids")
+    if "stage_required_recipe_ids" in parent or "stage_required_recipe_ids" in contract:
+        criteria.append("stage_required_recipe_ids")
     if digest({key: contract.get(key) for key in criteria}) != parent["oracle_digest"]:
         raise ValueError("contract_oracle_drift")
 
@@ -869,6 +871,7 @@ def compile_contract(
         if any((clean / d).exists() or (clean / d).is_symlink() for d in _legacy.spec_snapshot_dirs()):
             raise ValueError("contract_reserved_snapshot_path")
         required_recipe_ids: list[str] | None = None
+        stage_required_recipe_ids: list[str] | None = None
         if coverage_mode == "command_gate":
             from . import oracle_adapter, verify_recipes
 
@@ -882,17 +885,26 @@ def compile_contract(
                     checks_json=adapter_args.checks_json,
                     requires_bin=adapter_args.requires_bin,
                     use_shell=adapter_args.shell,
+                    auto_deps=adapter_args.auto_deps,
                 )
                 expanded_protected.update(cfg.protected_paths)
-                required_recipe_ids = cfg.required_recipe_ids()
+                required_recipe_ids = cfg.required_recipe_ids("final")
+                stage_ids = cfg.required_recipe_ids("stage")
+                if stage_ids != required_recipe_ids:
+                    stage_required_recipe_ids = stage_ids
             else:
                 for rel in list(protected):
                     if rel.endswith("verify.toml"):
                         cfg = verify_recipes.load_verify_config(clean, rel)
                         expanded_protected.update(cfg.protected_paths)
-                        required_recipe_ids = cfg.required_recipe_ids()
+                        required_recipe_ids = cfg.required_recipe_ids("final")
+                        stage_ids = cfg.required_recipe_ids("stage")
+                        if stage_ids != required_recipe_ids:
+                            stage_required_recipe_ids = stage_ids
             if not required_recipe_ids:
                 raise ValueError("contract_command_gate_requires_recipe_ids")
+            if stage_required_recipe_ids is not None and not stage_required_recipe_ids:
+                raise ValueError("contract_command_gate_missing_stage_recipe_ids")
             protected = sorted(expanded_protected)
         for rel in protected:
             _source_file(clean, rel)
@@ -918,6 +930,8 @@ def compile_contract(
             criteria["coverage_mode"] = coverage_mode
         if required_recipe_ids is not None:
             criteria["required_recipe_ids"] = required_recipe_ids
+        if stage_required_recipe_ids is not None:
+            criteria["stage_required_recipe_ids"] = stage_required_recipe_ids
         changed = []
         for name, text in sources.items():
             base_file = _source_file(clean, name)

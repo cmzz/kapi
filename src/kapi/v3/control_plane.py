@@ -39,11 +39,7 @@ MAX_POST_BODY_BYTES = 64 * 1024
 MAX_SUBMIT_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_REMOTE_BUDGET_BUMP_USD = 200.0
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
-_SCHEDULER_UNAVAILABLE_CODES = (
-    "remote_scheduler_not_running",
-    "remote_scheduler_http_only",
-    "remote_scheduler_stale",
-)
+_SCHEDULER_UNAVAILABLE_CODES = ("remote_scheduler_not_running", "remote_scheduler_http_only", "remote_scheduler_stale")
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -96,10 +92,7 @@ def validate_bind_host(
     if _is_private_or_tailscale_ip(clean_host):
         return clean_host
     if not allow_unsafe_bind:
-        raise ValueError(
-            f"refusing_public_or_wildcard_bind: {clean_host!r} is not loopback/RFC1918/Tailscale; "
-            "pass --allow-unsafe-bind only behind TLS/VPN"
-        )
+        raise ValueError(f"refusing_public_or_wildcard_bind: {clean_host!r} is not loopback/RFC1918/Tailscale; " "pass --allow-unsafe-bind only behind TLS/VPN")
     return clean_host
 
 
@@ -123,9 +116,7 @@ def load_or_create_token(
             raise ValueError(f"weak_or_missing_control_plane_token: {tok_path} token shorter than {MIN_TOKEN_LENGTH} chars")
         return tok
     if not create:
-        raise ValueError(
-            f"control_plane_token_missing: set KAPI_CONTROL_PLANE_TOKEN or run with --init-token ({tok_path})"
-        )
+        raise ValueError(f"control_plane_token_missing: set KAPI_CONTROL_PLANE_TOKEN or run with --init-token ({tok_path})")
     tok_path.parent.mkdir(parents=True, exist_ok=True)
     tok = secrets.token_hex(32)
     fd = os.open(str(tok_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -209,10 +200,7 @@ def make_control_plane_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
-            )
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -238,10 +226,7 @@ def make_control_plane_server(
             csrf_status: int = 400,
         ) -> dict[str, Any] | None:
             if (self.headers.get("X-Kapi-Action") or "").strip() != "1":
-                self._send_json(
-                    csrf_status,
-                    {"ok": False, "error": "missing_csrf_header", "message": "X-Kapi-Action: 1 header required"},
-                )
+                self._send_json(csrf_status, {"ok": False, "error": "missing_csrf_header", "message": "X-Kapi-Action: 1 header required"})
                 return None
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
@@ -290,12 +275,7 @@ def make_control_plane_server(
                 except Exception:
                     loaded_profiles = _router.BUILTIN_PROFILES
                 safe_profiles = [
-                    {
-                        "name": prof.name,
-                        "vendor": prof.vendor,
-                        "tier": prof.tier,
-                        "adapter": prof.adapter,
-                    }
+                    {"name": prof.name, "vendor": prof.vendor, "tier": prof.tier, "adapter": prof.adapter}
                     for _, prof in sorted(loaded_profiles.items())
                 ]
                 sched_hb = _always_on.read_scheduler_heartbeat(db_path)
@@ -355,14 +335,7 @@ def make_control_plane_server(
                         "phase": g["phase"],
                         "revision": g["revision"],
                         "goal_branch": g.get("goal_branch"),
-                        "latest_checkpoint": (
-                            {
-                                "checkpoint_id": latest_cp["checkpoint_id"],
-                                "commit_sha": latest_cp["commit_sha"],
-                            }
-                            if latest_cp
-                            else None
-                        ),
+                        "latest_checkpoint": ({"checkpoint_id": latest_cp["checkpoint_id"], "commit_sha": latest_cp["commit_sha"]} if latest_cp else None),
                         "blocked_code": g.get("blocked_code"),
                         "total_used_usd": snap.total_used_usd,
                         "total_budget_usd": snap.total_budget_usd,
@@ -378,12 +351,7 @@ def make_control_plane_server(
                 raw_deliv = (qs.get("include_delivered") or ["1"])[0].strip().lower()
                 inc_deliv = raw_deliv not in ("0", "false", "no", "off")
                 q_gid = (qs.get("goal_id") or [None])[0]
-                inbox = _hub.collect_inbox(
-                    local_stores=[db_path],
-                    include_remote=False,
-                    include_delivered=inc_deliv,
-                    goal_id=q_gid,
-                )
+                inbox = _hub.collect_inbox(local_stores=[db_path], include_remote=False, include_delivered=inc_deliv, goal_id=q_gid)
                 self._send_json(200, inbox)
                 return
             if len(parts := [unquote(p) for p in path.strip("/").split("/") if p]) == 4 and parts[:3] == ["api", "v1", "inbox"]:
@@ -394,12 +362,7 @@ def make_control_plane_server(
                 raw_deliv = (qs.get("include_delivered") or ["1"])[0].strip().lower()
                 inc_deliv = raw_deliv not in ("0", "false", "no", "off")
                 try:
-                    res = _hub.get_inbox_item(
-                        parts[3],
-                        local_stores=[db_path],
-                        include_remote=False,
-                        include_delivered=inc_deliv,
-                    )
+                    res = _hub.get_inbox_item(parts[3], local_stores=[db_path], include_remote=False, include_delivered=inc_deliv)
                     self._send_json(200, res)
                 except NotFoundError as exc:
                     self._send_json(404, {"ok": False, "error": "not_found", "message": str(exc)[:300]})
@@ -439,10 +402,7 @@ def make_control_plane_server(
             if path == "/api/outbox":
                 redacted_rows = []
                 for r in local_store.list_notifications(limit=50):
-                    safe_payload = {
-                        k: (_oracle._redact(str(v))[:240] if isinstance(v, str) else v)
-                        for k, v in (r.get("payload") or {}).items()
-                    }
+                    safe_payload = {k: (_oracle._redact(str(v))[:240] if isinstance(v, str) else v) for k, v in (r.get("payload") or {}).items()}
                     redacted_rows.append({
                         "outbox_id": r["outbox_id"],
                         "goal_id": r["goal_id"],
@@ -472,20 +432,8 @@ def make_control_plane_server(
             if not self._check_auth():
                 return
             parts = [unquote(p) for p in urlparse(self.path).path.strip("/").split("/") if p]
-            is_v1_submit = (
-                len(parts) == 4
-                and parts[0] == "api"
-                and parts[1] == "v1"
-                and parts[2] == "goals"
-                and parts[3] == "submit"
-            )
-            is_v1_inbox_decide = (
-                len(parts) == 4
-                and parts[0] == "api"
-                and parts[1] == "v1"
-                and parts[2] == "inbox"
-                and parts[3] == "decide"
-            )
+            is_v1_submit = (len(parts) == 4 and parts[0] == "api" and parts[1] == "v1" and parts[2] == "goals" and parts[3] == "submit")
+            is_v1_inbox_decide = (len(parts) == 4 and parts[0] == "api" and parts[1] == "v1" and parts[2] == "inbox" and parts[3] == "decide")
             body = self._read_json_body(
                 max_bytes=MAX_SUBMIT_BODY_BYTES if is_v1_submit else MAX_POST_BODY_BYTES,
                 csrf_status=403 if (is_v1_submit or is_v1_inbox_decide) else 400,
@@ -540,25 +488,14 @@ def make_control_plane_server(
                     resp_obj = result if "ok" in result else {"ok": True, **result}
                     self._send_json(200, resp_obj)
                 except ConflictError as exc:
-                    self._send_json(
-                        409,
-                        {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]},
-                    )
+                    self._send_json(409, {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]})
                 except (ValueError, FileNotFoundError) as exc:
-                    self._send_json(
-                        400,
-                        {"ok": False, "error": "bad_request", "message": _oracle._redact(str(exc))[:300]},
-                    )
+                    self._send_json(400, {"ok": False, "error": "bad_request", "message": _oracle._redact(str(exc))[:300]})
                 except RuntimeError as exc:
                     msg = _oracle._redact(str(exc))[:300]
                     err_code = str(getattr(exc, "code", "") or "")
-                    if err_code in _SCHEDULER_UNAVAILABLE_CODES or any(
-                        code in msg for code in _SCHEDULER_UNAVAILABLE_CODES
-                    ):
-                        self._send_json(
-                            503,
-                            {"ok": False, "error": err_code or "service_unavailable", "message": msg},
-                        )
+                    if err_code in _SCHEDULER_UNAVAILABLE_CODES or any(code in msg for code in _SCHEDULER_UNAVAILABLE_CODES):
+                        self._send_json(503, {"ok": False, "error": err_code or "service_unavailable", "message": msg})
                     elif err_code in ("repo_identity_mismatch", "base_sha_mismatch"):
                         self._send_json(409, {"ok": False, "error": err_code, "message": msg})
                     elif err_code:
@@ -566,10 +503,7 @@ def make_control_plane_server(
                     else:
                         self._send_json(500, {"ok": False, "error": "internal_error", "message": msg})
                 except Exception as exc:
-                    self._send_json(
-                        500,
-                        {"ok": False, "error": "internal_error", "message": _oracle._redact(str(exc))[:300]},
-                    )
+                    self._send_json(500, {"ok": False, "error": "internal_error", "message": _oracle._redact(str(exc))[:300]})
                 return
 
             # POST /api/approvals/<approval_id>/decide
@@ -583,12 +517,8 @@ def make_control_plane_server(
                     note = str(body.get("note") or "")[:500]
                     resume_goal = _parse_strict_bool(body.get("resume_goal"), "resume_goal", default=False)
                     retry_failed = _parse_strict_bool(body.get("retry_failed_tasks"), "retry_failed_tasks", default=False)
-                    add_total = _parse_bounded_float(
-                        body.get("add_total_budget_usd", 0.0), "add_total_budget_usd", max_value=max_bump
-                    )
-                    add_daily = _parse_bounded_float(
-                        body.get("add_daily_budget_usd", 0.0), "add_daily_budget_usd", max_value=max_bump
-                    )
+                    add_total = _parse_bounded_float(body.get("add_total_budget_usd", 0.0), "add_total_budget_usd", max_value=max_bump)
+                    add_daily = _parse_bounded_float(body.get("add_daily_budget_usd", 0.0), "add_daily_budget_usd", max_value=max_bump)
                     add_rounds = _parse_strict_int(body.get("add_max_rounds", 0), "add_max_rounds")
                     if add_rounds < 0 or add_rounds > 100:
                         raise ValueError("add_max_rounds must be between 0 and 100")
@@ -600,13 +530,7 @@ def make_control_plane_server(
                     return
 
                 try:
-                    hstore = _host.HostStore(
-                        db_path,
-                        "mobile",
-                        approval_id=aid,
-                        revision=exp_rev,
-                        idempotency_key=idem_key,
-                    )
+                    hstore = _host.HostStore(db_path, "mobile", approval_id=aid, revision=exp_rev, idempotency_key=idem_key)
                     res = hstore.decide_approval(
                         aid,
                         decision=decision,
@@ -651,13 +575,7 @@ def make_control_plane_server(
                     return
                 try:
                     hstore = _host.HostStore(db_path, "mobile")
-                    updated = hstore.update_goal_phase(
-                        gid,
-                        expected_revision=exp_rev,
-                        phase="paused",
-                        blocked_code="manual_pause",
-                        blocked_message=reason,
-                    )
+                    updated = hstore.update_goal_phase(gid, expected_revision=exp_rev, phase="paused", blocked_code="manual_pause", blocked_message=reason)
                     self._send_json(200, {"ok": True, "goal": updated})
                 except NotFoundError as exc:
                     self._send_json(404, {"ok": False, "error": "not_found", "message": str(exc)})
@@ -670,12 +588,8 @@ def make_control_plane_server(
                 gid = parts[2]
                 try:
                     exp_rev = _parse_strict_int(body.get("expected_revision"), "expected_revision")
-                    add_total = _parse_bounded_float(
-                        body.get("add_total_budget_usd", 0.0), "add_total_budget_usd", max_value=max_bump
-                    )
-                    add_daily = _parse_bounded_float(
-                        body.get("add_daily_budget_usd", 0.0), "add_daily_budget_usd", max_value=max_bump
-                    )
+                    add_total = _parse_bounded_float(body.get("add_total_budget_usd", 0.0), "add_total_budget_usd", max_value=max_bump)
+                    add_daily = _parse_bounded_float(body.get("add_daily_budget_usd", 0.0), "add_daily_budget_usd", max_value=max_bump)
                     add_rounds = _parse_strict_int(body.get("add_max_rounds", 0), "add_max_rounds")
                     if add_rounds < 0 or add_rounds > 100:
                         raise ValueError("add_max_rounds must be between 0 and 100")

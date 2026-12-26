@@ -41,15 +41,7 @@ LOCK_REL = ".kapi/checks/.manifest.lock"
 VERIFY_TOML_REL = ".kapi/verify.toml"
 
 VALID_LAYERS = frozenset({"L1", "L2", "L3", "L4"})
-VALID_ENGINES = frozenset({
-    "typecheck",
-    "ast-grep",
-    "ruff",
-    "eslint",
-    "semgrep",
-    "invariant-test",
-    "regression-test",
-})
+VALID_ENGINES = frozenset({"typecheck", "ast-grep", "ruff", "eslint", "semgrep", "invariant-test", "regression-test"})
 VALID_PROOF_MODES = frozenset({"base_red", "fixture_red"})
 ALLOWED_CHECK_PREFIXES = (".kapi/checks/", "tests/", "scripts/check-")
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
@@ -274,22 +266,11 @@ def init_checks_scaffold(repo_root: Path) -> dict[str, Any]:
 
     sgconfig_path = repo / SGCONFIG_REL
     if not sgconfig_path.exists():
-        sg_yaml = (
-            "ruleDirs:\n"
-            "  - rules\n"
-            "testConfigs:\n"
-            "  - testDir: tests\n"
-        )
+        sg_yaml = ("ruleDirs:\n" "  - rules\n" "testConfigs:\n" "  - testDir: tests\n")
         _atomic_write_text(sgconfig_path, sg_yaml)
         created.append(SGCONFIG_REL)
 
-    return {
-        "ok": True,
-        "repo_root": str(repo),
-        "created": created,
-        "manifest": MANIFEST_REL,
-        "sgconfig": SGCONFIG_REL,
-    }
+    return {"ok": True, "repo_root": str(repo), "created": created, "manifest": MANIFEST_REL, "sgconfig": SGCONFIG_REL}
 
 
 # ============================================================
@@ -298,23 +279,14 @@ def init_checks_scaffold(repo_root: Path) -> dict[str, Any]:
 
 
 def _git_rev_parse(repo_root: Path, ref: str) -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-    )
+    proc = subprocess.run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repo_root, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RatchetError(f"git_ref_unreachable:{ref}")
     return proc.stdout.strip()
 
 
 def _git_show_bytes(repo_root: Path, ref: str, rel: str) -> bytes:
-    proc = subprocess.run(
-        ["git", "show", f"{ref}:{rel}"],
-        cwd=repo_root,
-        capture_output=True,
-    )
+    proc = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=repo_root, capture_output=True)
     if proc.returncode != 0:
         raise RatchetError(f"git_show_failed:{ref}:{rel}")
     return proc.stdout
@@ -322,10 +294,7 @@ def _git_show_bytes(repo_root: Path, ref: str, rel: str) -> bytes:
 
 def _check_ast_grep_fixture_controls(files_map: dict[str, bytes]) -> tuple[bool, str | None]:
     """校验 ast-grep 测试 YAML 至少包含 1 个 valid 与 1 个 invalid 样本。"""
-    test_files = [
-        (rel, raw) for rel, raw in files_map.items()
-        if rel.startswith(".kapi/checks/tests/") and rel.endswith((".yml", ".yaml"))
-    ]
+    test_files = [(rel, raw) for rel, raw in files_map.items() if rel.startswith(".kapi/checks/tests/") and rel.endswith((".yml", ".yaml"))]
     if not test_files:
         return False, "ast_grep_missing_test_fixture"
     for rel, raw in test_files:
@@ -353,10 +322,7 @@ def _verify_pytest_junit_red(
     if root.findall(".//error"):
         return False, "red_invalid_non_assertion_error"
 
-    target_modules = {
-        Path(f).with_suffix("").as_posix().replace("/", ".")
-        for f in check_files if f.endswith(".py")
-    }
+    target_modules = {Path(f).with_suffix("").as_posix().replace("/", ".") for f in check_files if f.endswith(".py")}
     target_paths = {Path(f).as_posix() for f in check_files if f.endswith(".py")}
     matched_target_failure = False
     for tc in root.findall(".//testcase"):
@@ -366,13 +332,7 @@ def _verify_pytest_junit_red(
         classname = (tc.attrib.get("classname") or "").strip()
         tc_file = (tc.attrib.get("file") or "").strip()
         if target_modules:
-            in_target = (
-                (tc_file and tc_file in target_paths)
-                or any(
-                    classname == mod or classname.startswith(f"{mod}.")
-                    for mod in target_modules
-                )
-            )
+            in_target = ((tc_file and tc_file in target_paths) or any(classname == mod or classname.startswith(f"{mod}.") for mod in target_modules))
             if not in_target:
                 continue
         ftype = (fail.attrib.get("type") or "").strip()
@@ -385,13 +345,7 @@ def _verify_pytest_junit_red(
                 break
             continue
         # 无 failure.type 时（pytest 默认 JUnit 格式），正向匹配断言/异常行
-        is_pytest_assert = (
-            expected_exception == "AssertionError"
-            and (
-                msg.startswith("assert ")
-                or bool(re.search(r"(?m)^E\s+assert\s+", body))
-            )
-        )
+        is_pytest_assert = (expected_exception == "AssertionError" and (msg.startswith("assert ") or bool(re.search(r"(?m)^E\s+assert\s+", body))))
         if (
             is_pytest_assert
             or msg.startswith(f"{expected_exception}:")
@@ -467,29 +421,13 @@ def prove_check(
         raise RatchetError("invalid_check_file_scope:empty")
 
     # ast-grep 强制始终执行 sg test（不允许自定义 test_command 绕过）
-    effective_test_command = (
-        [command[0], "test", "-c", SGCONFIG_REL, "--filter", f"^{check_id}$"]
-        if engine == "ast-grep"
-        else test_command
-    )
+    effective_test_command = ([command[0], "test", "-c", SGCONFIG_REL, "--filter", f"^{check_id}$"] if engine == "ast-grep" else test_command)
 
     # 二进制存在性 Fail-Closed
     if not _has_binary(command, which_fn):
-        return {
-            "ok": True,
-            "passed": False,
-            "infra_blocked": True,
-            "reason": f"infra_blocked:missing_bin:{command[0]}",
-            "check_id": check_id,
-        }
+        return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:missing_bin:{command[0]}", "check_id": check_id}
     if effective_test_command and not _has_binary(effective_test_command, which_fn):
-        return {
-            "ok": True,
-            "passed": False,
-            "infra_blocked": True,
-            "reason": f"infra_blocked:missing_bin:{effective_test_command[0]}",
-            "check_id": check_id,
-        }
+        return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:missing_bin:{effective_test_command[0]}", "check_id": check_id}
 
     base_sha = _git_rev_parse(repo, base_ref)
     head_sha = _git_rev_parse(repo, head_ref)
@@ -499,26 +437,14 @@ def prove_check(
     if engine == "ast-grep":
         ok_ctrl, ctrl_err = _check_ast_grep_fixture_controls(files_map)
         if not ok_ctrl:
-            return {
-                "ok": True,
-                "passed": False,
-                "infra_blocked": False,
-                "reason": ctrl_err,
-                "check_id": check_id,
-                "proof_mode": proof_mode,
-            }
+            return {"ok": True, "passed": False, "infra_blocked": False, "reason": ctrl_err, "check_id": check_id, "proof_mode": proof_mode}
 
     tmp_parent = Path(tempfile.mkdtemp(prefix="kapi-ratchet-prove-"))
     wt_base = tmp_parent / "base"
     wt_head = tmp_parent / "head"
     try:
         for wt_path, sha in ((wt_base, base_sha), (wt_head, head_sha)):
-            add_proc = subprocess.run(
-                ["git", "worktree", "add", "--detach", str(wt_path), sha],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-            )
+            add_proc = subprocess.run(["git", "worktree", "add", "--detach", str(wt_path), sha], cwd=repo, capture_output=True, text=True)
             if add_proc.returncode != 0:
                 raise RatchetError(f"git_worktree_add_failed:{add_proc.stderr.strip()[:200]}")
 
@@ -676,11 +602,7 @@ def prove_check(
     finally:
         for wt_path in (wt_base, wt_head):
             if wt_path.exists():
-                subprocess.run(
-                    ["git", "worktree", "remove", "--force", str(wt_path)],
-                    cwd=repo,
-                    capture_output=True,
-                )
+                subprocess.run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo, capture_output=True)
         shutil.rmtree(tmp_parent, ignore_errors=True)
 
 
@@ -769,14 +691,8 @@ def promote_check(
         verify_path = repo / VERIFY_TOML_REL
         journal_path = repo / JOURNAL_REL
 
-        manifest_prev = {
-            "existed": manifest_path.is_file(),
-            "content": manifest_path.read_text(encoding="utf-8") if manifest_path.is_file() else "",
-        }
-        verify_prev = {
-            "existed": verify_path.is_file(),
-            "content": verify_path.read_text(encoding="utf-8") if verify_path.is_file() else "",
-        }
+        manifest_prev = {"existed": manifest_path.is_file(), "content": manifest_path.read_text(encoding="utf-8") if manifest_path.is_file() else ""}
+        verify_prev = {"existed": verify_path.is_file(), "content": verify_path.read_text(encoding="utf-8") if verify_path.is_file() else ""}
 
         manifest = load_manifest(repo)
         if any(c.get("id") == check_id and c.get("status") == "active" for c in manifest["checks"]):
@@ -834,11 +750,7 @@ def promote_check(
             new_verify_text = existing_verify_text
 
         # 写前日志（WAL）
-        journal_payload = {
-            "check_id": check_id,
-            "manifest_prev": manifest_prev,
-            "verify_prev": verify_prev,
-        }
+        journal_payload = {"check_id": check_id, "manifest_prev": manifest_prev, "verify_prev": verify_prev}
         _atomic_write_text(journal_path, json.dumps(journal_payload, ensure_ascii=False, indent=2) + "\n")
 
         try:
@@ -851,13 +763,7 @@ def promote_check(
             raise
 
         journal_path.unlink(missing_ok=True)
-        return {
-            "ok": True,
-            "promoted": True,
-            "check_id": check_id,
-            "recipe_name": recipe_name,
-            "protected_paths": list(cfg.protected_paths),
-        }
+        return {"ok": True, "promoted": True, "check_id": check_id, "recipe_name": recipe_name, "protected_paths": list(cfg.protected_paths)}
     finally:
         _state.release_state_lock(lock_fh)
 
@@ -991,13 +897,7 @@ def retire_check(
         if superseded_by:
             target["superseded_by"] = superseded_by
         _atomic_write_text(repo / MANIFEST_REL, dump_manifest_toml(manifest))
-        return {
-            "ok": True,
-            "check_id": check_id,
-            "status": target["status"],
-            "reason": target["retired_reason"],
-            "superseded_by": superseded_by,
-        }
+        return {"ok": True, "check_id": check_id, "status": target["status"], "reason": target["retired_reason"], "superseded_by": superseded_by}
     finally:
         _state.release_state_lock(lock_fh)
 
@@ -1161,12 +1061,7 @@ def cli_retire(args) -> None:
 
     try:
         repo = _resolve_repo_for_cli(args)
-        out = retire_check(
-            repo,
-            check_id=args.check_id,
-            reason=args.reason,
-            superseded_by=args.superseded_by,
-        )
+        out = retire_check(repo, check_id=args.check_id, reason=args.reason, superseded_by=args.superseded_by)
         _telemetry.emit_event({
             "kind": "check.retired",
             "proj_key": repo.name,

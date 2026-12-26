@@ -37,9 +37,7 @@ _TASK_LINE_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*(.*)$")
 _DEPENDS_RE = re.compile(r"(?i)\bdepends[_-]on\s*:\s*(.+?)(?=\s*\bwrite[_-]scopes?\s*:|$)")
 _SCOPE_RE = re.compile(r"(?i)\bwrite[_-]scopes?\s*:\s*([^)\n]+?)(?=\s*\bdepends[_-]on\s*:|\)|$)")
 _TASK_ID_PREFIX_RE = re.compile(r"^(T?\d+(?:\.\d+)*)\b[:.)\-\s]*")
-_EXTERNAL_RUNTIME_KW_RE = re.compile(
-    r"(?i)\b(docker|docker-compose|testcontainers|postgres|postgresql|mysql|mariadb|minio|redis|kafka|mongodb|containers?)\b"
-)
+_EXTERNAL_RUNTIME_KW_RE = re.compile(r"(?i)\b(docker|docker-compose|testcontainers|postgres|postgresql|mysql|mariadb|minio|redis|kafka|mongodb|containers?)\b")
 _NO_DEPS_TOKENS = frozenset({"none", "null", "empty", "-"})
 
 DEFAULT_EFFECTIVENESS_TOTAL_USD = 200.0
@@ -51,6 +49,7 @@ def parse_spec_tasks_dag(
     *,
     change: str,
     section_barriers: bool = True,
+    batch_by_section: bool = False,
 ) -> list[dict[str, Any]]:
     """Two-pass deterministic `tasks.md` DAG compiler (pending items only).
 
@@ -207,7 +206,121 @@ def parse_spec_tasks_dag(
     except CycleError as exc:
         raise ValueError(f"from_spec_dependency_cycle:{exc}") from exc
     by_key = {t["task_key"]: t for t in tasks}
-    return [by_key[k] for k in topo_order]
+    ordered = [by_key[k] for k in topo_order]
+    if not batch_by_section:
+        return ordered
+    return _contract_dag_by_section(ordered, change=change)
+
+
+def _is_narrow_scoped(task: dict[str, Any]) -> bool:
+    scopes = list(task.get("write_scopes") or [])
+    if not scopes:
+        return False
+    return all(contracts.canonicalize_scope_rule(s)[1] != "repo_wildcard" for s in scopes)
+
+
+def _contract_dag_by_section(
+    ordered: list[dict[str, Any]], *, change: str
+) -> list[dict[str, Any]]:
+    """Contract tightly coupled tasks in the same markdown section into 1 macro hot-session task.
+
+    Zero-trust invariants (enforced fail-closed):
+    - Never merges explicitly narrow-scoped tasks with unscoped or wildcard (`.`/`*`) tasks.
+    - Guarantees acyclicity by splitting a section into cycle-free sub-batches whenever an
+      intermediate external node sits on a dependency path between two tasks in the same section.
+    - Remaps all external dependencies and re-validates acyclic DAG via TopologicalSorter.
+    """
+    # Maintain exact contracted-bucket ancestor sets so merging NEVER creates a cycle (even across interleaved sections)
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    bucket_idx_of: dict[str, int] = {}
+    bucket_ancestors: list[set[int]] = []
+    latest_bucket_idx: dict[tuple[str, bool], int] = {}
+    for t in ordered:
+        dep_buckets = {bucket_idx_of[d] for d in (t.get("depends_on") or []) if d in bucket_idx_of}
+        t_anc_buckets: set[int] = set(dep_buckets)
+        for db in dep_buckets:
+            t_anc_buckets.update(bucket_ancestors[db])
+        sec = str(t.get("section") or "").strip()
+        if not sec:
+            idx_new = len(groups)
+            groups.append((t["task_key"], [t]))
+            bucket_ancestors.append(t_anc_buckets)
+            bucket_idx_of[t["task_key"]] = idx_new
+            continue
+        narrow = _is_narrow_scoped(t)
+        gkey = (sec, narrow)
+        cand_idx = latest_bucket_idx.get(gkey)
+        can_merge = False
+        if cand_idx is not None:
+            # Merging t into cand_idx creates a cycle iff any dep bucket (other than cand_idx) already has cand_idx as an ancestor.
+            can_merge = not any(cand_idx in bucket_ancestors[db] for db in dep_buckets if db != cand_idx)
+        if can_merge and cand_idx is not None:
+            groups[cand_idx][1].append(t)
+            bucket_idx_of[t["task_key"]] = cand_idx
+            added_anc = t_anc_buckets - {cand_idx}
+            bucket_ancestors[cand_idx].update(added_anc)
+            for j in range(len(groups)):
+                if cand_idx in bucket_ancestors[j]:
+                    bucket_ancestors[j].update(added_anc)
+        else:
+            idx_new = len(groups)
+            groups.append((f"{sec}::{'scoped' if narrow else 'wide'}", [t]))
+            bucket_ancestors.append(t_anc_buckets)
+            latest_bucket_idx[gkey] = idx_new
+            bucket_idx_of[t["task_key"]] = idx_new
+
+    old_to_new: dict[str, str] = {}
+    contracted: list[dict[str, Any]] = []
+    seen_macro: set[str] = set()
+    for idx, (_glabel, members) in enumerate(groups, start=1):
+        if len(members) == 1:
+            m = dict(members[0])
+            old_to_new[m["task_key"]] = m["task_key"]
+            contracted.append(m)
+            continue
+        sec_name = members[0]["section"]
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", sec_name.lower()).strip("-")[:28] or f"sec-{idx}"
+        macro_key = f"s{idx:02d}-{slug}"
+        while macro_key in seen_macro:
+            macro_key = f"{macro_key}-{idx}"
+        seen_macro.add(macro_key)
+        for m in members:
+            old_to_new[m["task_key"]] = macro_key
+        merged_scopes = sorted({s for m in members for s in (m.get("write_scopes") or [])})
+        bullet_lines = [f"- [{m['task_key']}] {m['subject']}" for m in members]
+        desc = (
+            f"OpenSpec change `{change}` (batched hot-session section: {sec_name}, {len(members)} steps)\n"
+            + "\n".join(bullet_lines)
+        )
+        contracted.append({
+            "task_key": macro_key,
+            "subject": f"{sec_name} ({len(members)} steps)"[:120],
+            "description": desc,
+            "section": sec_name,
+            "depends_on": [d for m in members for d in (m.get("depends_on") or [])],
+            "write_scopes": merged_scopes,
+            "priority": min(int(m["priority"]) for m in members),
+            "batched_members": [m["task_key"] for m in members],
+        })
+
+    new_graph: dict[str, list[str]] = {}
+    for node in contracted:
+        nk = node["task_key"]
+        remapped: list[str] = []
+        for dep in node["depends_on"]:
+            tgt = old_to_new.get(dep)
+            if tgt is None:
+                raise ValueError(f"from_spec_batch_unresolved_dep:{nk}->{dep}")
+            if tgt != nk and tgt not in remapped:
+                remapped.append(tgt)
+        node["depends_on"] = remapped
+        new_graph[nk] = remapped
+    try:
+        new_order = list(TopologicalSorter(new_graph).static_order())
+    except CycleError as exc:
+        raise ValueError(f"from_spec_batch_dependency_cycle:{exc}") from exc
+    by_new = {n["task_key"]: n for n in contracted}
+    return [by_new[k] for k in new_order]
 
 
 def compute_parallel_waves(
@@ -217,13 +330,7 @@ def compute_parallel_waves(
 ) -> dict[str, Any]:
     """Summarize topological parallel waves and diagnose any serialization bottlenecks."""
     if not dag_tasks:
-        return {
-            "max_concurrency": max(1, int(max_concurrency or 1)),
-            "optimistic_wildcards": True,
-            "waves": [],
-            "max_wave_width": 0,
-            "serial_reasons": [],
-        }
+        return {"max_concurrency": max(1, int(max_concurrency or 1)), "optimistic_wildcards": True, "waves": [], "max_wave_width": 0, "serial_reasons": []}
 
     depth: dict[str, int] = {}
     for t in dag_tasks:
@@ -235,10 +342,7 @@ def compute_parallel_waves(
         w = depth[t["task_key"]]
         grouped.setdefault(w, []).append(t["task_key"])
 
-    waves = [
-        {"wave": w, "count": len(keys), "task_keys": keys}
-        for w, keys in sorted(grouped.items())
-    ]
+    waves = [{"wave": w, "count": len(keys), "task_keys": keys} for w, keys in sorted(grouped.items())]
     max_wave_width = max((w["count"] for w in waves), default=0)
     serial_reasons: list[str] = []
     cap = max(1, int(max_concurrency or 1))
@@ -247,18 +351,10 @@ def compute_parallel_waves(
     if len(dag_tasks) > 1 and max_wave_width == 1:
         sections = [t.get("section") or "" for t in dag_tasks]
         if len(set(sections)) == len(dag_tasks):
-            serial_reasons.append(
-                "each_task_in_separate_section_wave_barrier: group independent tasks under the same markdown heading to run them in parallel"
-            )
+            serial_reasons.append("each_task_in_separate_section_wave_barrier: group independent tasks under the same markdown heading to run them in parallel")
         else:
             serial_reasons.append("linear_depends_on_chain")
-    return {
-        "max_concurrency": cap,
-        "optimistic_wildcards": True,
-        "waves": waves,
-        "max_wave_width": max_wave_width,
-        "serial_reasons": serial_reasons,
-    }
+    return {"max_concurrency": cap, "optimistic_wildcards": True, "waves": waves, "max_wave_width": max_wave_width, "serial_reasons": serial_reasons}
 
 
 def _kw_covered_by_oracle(kw: str, oracle_haystack: str) -> bool:
@@ -266,9 +362,7 @@ def _kw_covered_by_oracle(kw: str, oracle_haystack: str) -> bool:
         return True
     if kw == "postgresql" and "postgres" in oracle_haystack:
         return True
-    if kw in ("container", "containers") and (
-        "docker" in oracle_haystack or "testcontainers" in oracle_haystack or "container" in oracle_haystack
-    ):
+    if kw in ("container", "containers") and ("docker" in oracle_haystack or "testcontainers" in oracle_haystack or "container" in oracle_haystack):
         return True
     return False
 
@@ -319,10 +413,7 @@ def detect_from_spec_warnings(
     if parallelism.get("serial_reasons"):
         reasons = list(parallelism["serial_reasons"])
         if any("section_wave_barrier" in r for r in reasons):
-            hint = (
-                "Pass `--no-section-barriers` or add `depends_on: none` on independent tasks "
-                "in `tasks.md` to unlock parallel waves."
-            )
+            hint = ("Pass `--no-section-barriers` or add `depends_on: none` on independent tasks " "in `tasks.md` to unlock parallel waves.")
         elif any("max_concurrency=1" in r for r in reasons):
             hint = "Pass `--max-concurrency 4` to allow parallel wave dispatch."
         else:
@@ -332,10 +423,7 @@ def detect_from_spec_warnings(
                 "code": "serialized_task_graph",
                 "severity": "info",
                 "serial_reasons": reasons,
-                "message": (
-                    "Task DAG currently serializes to max_wave_width="
-                    f"{parallelism.get('max_wave_width')} ({', '.join(reasons)})."
-                ),
+                "message": ("Task DAG currently serializes to max_wave_width=" f"{parallelism.get('max_wave_width')} ({', '.join(reasons)})."),
                 "hint": hint,
             }
         )
@@ -367,17 +455,9 @@ def resolve_verification_plan(
         disc_tokens = verify_recipes.tokenize_shell_for_discovery(test_cmd) if has_shell_ops else tokens
         discovered_scripts = verify_recipes.discover_referenced_scripts(disc_tokens, root, ".")
         chk = (
-            verify_recipes.VerifyCheck(
-                name="command-gate",
-                shell_cmd=test_cmd,
-                requires_bin=tuple(requires_bin or ()),
-            )
+            verify_recipes.VerifyCheck(name="command-gate", shell_cmd=test_cmd, requires_bin=tuple(requires_bin or ()))
             if has_shell_ops
-            else verify_recipes.VerifyCheck(
-                name="command-gate",
-                argv=tuple(tokens),
-                requires_bin=tuple(requires_bin or ()),
-            )
+            else verify_recipes.VerifyCheck(name="command-gate", argv=tuple(tokens), requires_bin=tuple(requires_bin or ()))
         )
         cfg = verify_recipes.VerifyConfig(
             version=1,
@@ -386,11 +466,7 @@ def resolve_verification_plan(
             preflight_requires_bin=tuple(requires_bin or ()),
             protected_paths=tuple(sorted(discovered_scripts | set(extra_protected))),
         )
-        oracle_cmd = oracle_adapter.build_adapter_command(
-            test_cmd=test_cmd,
-            requires_bin=requires_bin,
-            use_shell=has_shell_ops,
-        )
+        oracle_cmd = oracle_adapter.build_adapter_command(test_cmd=test_cmd, requires_bin=requires_bin, use_shell=has_shell_ops)
         prot = sorted(set(cfg.protected_paths))
         if not prot:
             for candidate in ("pyproject.toml", "go.mod", "package.json", "Makefile"):
@@ -401,47 +477,29 @@ def resolve_verification_plan(
     else:
         cfg = verify_recipes.detect_default_verify_config(root)
         if cfg is None:
-            raise ValueError(
-                "from_spec_no_verify_config: add `.kapi/verify.toml` or pass `--test-cmd`"
-            )
+            raise ValueError("from_spec_no_verify_config: add `.kapi/verify.toml` or pass `--test-cmd`")
         if cfg.source_path:
             oracle_cmd = oracle_adapter.build_adapter_command(verify_config=cfg.source_path)
             source = cfg.source_path
         elif len(cfg.checks) == 1 and cfg.checks[0].argv is not None:
             first_chk = cfg.checks[0]
             cmd_str = shlex.join(first_chk.argv)
-            oracle_cmd = oracle_adapter.build_adapter_command(
-                test_cmd=cmd_str,
-                requires_bin=list(first_chk.requires_bin),
-            )
+            oracle_cmd = oracle_adapter.build_adapter_command(test_cmd=cmd_str, requires_bin=list(first_chk.requires_bin))
             source = f"auto:{cfg.detected_stack or 'default'}"
         else:
             # Preserve ALL detected checks (e.g. Node typecheck + test + build)
-            oracle_cmd = oracle_adapter.build_adapter_command(
-                checks_json=verify_recipes.serialize_checks_spec(cfg)
-            )
+            oracle_cmd = oracle_adapter.build_adapter_command(checks_json=verify_recipes.serialize_checks_spec(cfg))
             source = f"auto:{cfg.detected_stack or 'default'}"
         prot = sorted(set(cfg.protected_paths) | set(extra_protected))
 
     if not prot:
         raise ValueError("from_spec_no_protected_paths: provide `--protected-path` or `.kapi/verify.toml`")
 
-    return {
-        "config": cfg,
-        "oracle_cmd": oracle_cmd,
-        "protected_paths": prot,
-        "source": source,
-        "coverage_mode": "command_gate",
-    }
+    return {"config": cfg, "oracle_cmd": oracle_cmd, "protected_paths": prot, "source": source, "coverage_mode": "command_gate"}
 
 
 def _detect_current_branch(repo_root: Path) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=False)
     if proc.returncode == 0:
         br = proc.stdout.strip()
         if br and br != "HEAD":
@@ -458,11 +516,7 @@ def _effective_profiles(
 ) -> tuple[str, str, dict[str, router.ModelProfile]]:
     profiles = router.load_goal_profiles(repo_root)
     if generator and verifier:
-        return (
-            router.resolve_profile(generator, profiles).name,
-            router.resolve_profile(verifier, profiles).name,
-            profiles,
-        )
+        return (router.resolve_profile(generator, profiles).name, router.resolve_profile(verifier, profiles).name, profiles)
     has_claude = bool(shutil.which("claude"))
     has_codex = bool(shutil.which("codex"))
 
@@ -525,6 +579,8 @@ def launch_from_spec(
     skip_preflight: bool = False,
     allow_kapi_source_edits: bool = False,
     section_barriers: bool = True,
+    batch_by_section: bool = False,
+    auto_deps: bool = False,
 ) -> dict[str, Any]:
     """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
     if not isinstance(change, str) or not contracts._NAME.fullmatch(change) or ".." in change:
@@ -552,37 +608,14 @@ def launch_from_spec(
                 tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kapi-from-spec-ref-"))).resolve()
                 clean = tmp_dir / "repo"
                 clone_proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(root),
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "clone",
-                        "--quiet",
-                        "--shared",
-                        "--no-checkout",
-                        "--",
-                        str(root),
-                        str(clean),
-                    ],
+                    ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "clone", "--quiet", "--shared", "--no-checkout", "--", str(root), str(clean)],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 if clone_proc.returncode == 0:
                     co_proc = subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            str(clean),
-                            "-c",
-                            "core.hooksPath=/dev/null",
-                            "checkout",
-                            "--quiet",
-                            "--detach",
-                            target_sha,
-                        ],
+                        ["git", "-C", str(clean), "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", target_sha],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -601,6 +634,7 @@ def launch_from_spec(
                 tasks_md.read_text(encoding="utf-8", errors="replace"),
                 change=change,
                 section_barriers=bool(section_barriers),
+                batch_by_section=bool(batch_by_section),
             )
         else:
             dag_tasks = []
@@ -624,38 +658,45 @@ def launch_from_spec(
             protected_paths=protected_paths,
             requires_bin=requires_bin,
         )
+        if auto_deps and vplan.get("config") is not None and vplan["config"].deps is None:
+            detected_deps = verify_recipes.detect_auto_deps(inspect_root)
+            if detected_deps is not None:
+                orig_cfg = vplan["config"]
+                new_cfg = verify_recipes.VerifyConfig(
+                    version=orig_cfg.version,
+                    source_path=orig_cfg.source_path,
+                    checks=orig_cfg.checks,
+                    preflight_requires_bin=orig_cfg.preflight_requires_bin,
+                    preflight_checks=orig_cfg.preflight_checks,
+                    protected_paths=orig_cfg.protected_paths,
+                    detected_stack=orig_cfg.detected_stack,
+                    deps=detected_deps,
+                )
+                vplan["config"] = new_cfg
+                if str(vplan["source"]).startswith("auto:") and all(c.argv is not None for c in new_cfg.checks):
+                    vplan["oracle_cmd"] = oracle_adapter.build_adapter_command(
+                        checks_json=verify_recipes.serialize_checks_spec(new_cfg),
+                        requires_bin=list(new_cfg.preflight_requires_bin) or None,
+                    )
+                else:
+                    parsed_a = oracle_adapter.parse_adapter_command_args(vplan["oracle_cmd"])
+                    if parsed_a is not None and not parsed_a.auto_deps:
+                        vplan["oracle_cmd"] = f"{vplan['oracle_cmd']} --auto-deps"
         preflight = (
             {"ok": True, "infra_blocked": False, "missing_bins": [], "failed_preflight": [], "warnings": []}
             if skip_preflight
             else verify_recipes.run_preflight(vplan["config"], inspect_root)
         )
         if preflight["infra_blocked"]:
-            return {
-                "ok": False,
-                "infra_blocked": True,
-                "error": "infra_blocked",
-                "message": preflight["rejection_reason"],
-                "preflight": preflight,
-            }
+            return {"ok": False, "infra_blocked": True, "error": "infra_blocked", "message": preflight["rejection_reason"], "preflight": preflight}
 
         env_probe = host.detect_environment()
         eff_rt = execution_runtime
         if eff_rt == "auto":
             eff_rt = "orca" if (env_probe["orca_terminal_present"] and env_probe["orca_cli_available"]) else "local"
         eff_conc = max_concurrency if max_concurrency is not None else 4
-        eff_gen, eff_ver, profiles = _effective_profiles(
-            inspect_root, generator=generator, verifier=verifier, execution_runtime=eff_rt
-        )
-        roles, readiness = host.routing(
-            eff_gen,
-            eff_ver,
-            None,
-            store_review_mode,
-            budget_policy,
-            profiles,
-            execution_runtime=eff_rt,
-            coverage_mode="command_gate",
-        )
+        eff_gen, eff_ver, profiles = _effective_profiles(inspect_root, generator=generator, verifier=verifier, execution_runtime=eff_rt)
+        roles, readiness = host.routing(eff_gen, eff_ver, None, store_review_mode, budget_policy, profiles, execution_runtime=eff_rt, coverage_mode="command_gate")
         resolved_caller = host.resolve_caller_host(caller_host)
         policy = {
             "title": change,
@@ -675,6 +716,8 @@ def launch_from_spec(
             "roles": roles,
             "repo_root": str(root),
             "verify_source": vplan["source"],
+            "batch_by_section": bool(batch_by_section),
+            "auto_deps": bool(auto_deps),
         }
         eff_write_scopes = ["."] if write_scopes is None else list(write_scopes)
         contract = contracts.compile_contract(
@@ -752,6 +795,24 @@ def launch_from_spec(
     }
 
     if not yes:
+        next_parts = ["kapi", "goal", "from-spec", "--change", shlex.quote(change)]
+        if verify_config_rel:
+            next_parts.extend(["--verify-config", shlex.quote(verify_config_rel)])
+        if test_cmd:
+            next_parts.extend(["--test-cmd", shlex.quote(test_cmd)])
+        if batch_by_section:
+            next_parts.append("--batch-by-section")
+        if auto_deps:
+            next_parts.append("--auto-deps")
+        if not section_barriers:
+            next_parts.append("--no-section-barriers")
+        if execution_runtime != "auto":
+            next_parts.extend(["--runtime", shlex.quote(execution_runtime)])
+        if max_concurrency is not None:
+            next_parts.extend(["--max-concurrency", str(int(max_concurrency))])
+        if eff_verifier_review != "final":
+            next_parts.extend(["--verifier-review", shlex.quote(eff_verifier_review)])
+        next_parts.append("--yes")
         return {
             "ok": True,
             "mode": "preview",
@@ -759,7 +820,7 @@ def launch_from_spec(
             "warnings": warnings,
             "readiness": readiness,
             "environment": env_probe,
-            "next_command": f"kapi goal from-spec --change {shlex.quote(change)} --yes",
+            "next_command": " ".join(next_parts),
         }
 
     store_path = Path(db_path) if db_path else default_db_path(root)
@@ -819,12 +880,7 @@ def launch_from_spec(
             created_tasks.append(created)
 
         plan_digest = store.plan_digest(goal_id)
-        goal = store.start(
-            goal_id,
-            plan_digest,
-            f"start-{req_id}",
-            resolved_caller,
-        )
+        goal = store.start(goal_id, plan_digest, f"start-{req_id}", resolved_caller)
 
     # Best-effort registration of real non-ephemeral local stores in ~/.kapi/hub.toml (never raises)
     try:

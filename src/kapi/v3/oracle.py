@@ -454,10 +454,15 @@ def validate_receipt(
     ):
         raise ValueError("oracle_receipt_binding_mismatch")
     cov_mode = contract.get("coverage_mode", "strict_v2")
+    expected_recipes = (
+        contract.get("stage_required_recipe_ids") or contract.get("required_recipe_ids")
+        if scope == "stage"
+        else contract.get("required_recipe_ids")
+    )
     _validate_result(
         payload, receipt.get("passed"), receipt.get("checks"), receipt.get("metric_value"),
         coverage_mode=cov_mode,
-        required_recipe_ids=contract.get("required_recipe_ids"),
+        required_recipe_ids=expected_recipes,
     )
     # Also detect damaged persisted results when independent review is off.
     if receipt.get("result_digest") != contracts.digest([
@@ -661,10 +666,15 @@ def run_oracle(
                         infra_blocked=True,
                     )
                 checks = _read_checks(root, data.get("checks"))
+                expected_recipes = (
+                    contract.get("stage_required_recipe_ids") or contract.get("required_recipe_ids")
+                    if scope == "stage"
+                    else contract.get("required_recipe_ids")
+                )
                 _validate_result(
                     payload, passed, checks, metric,
                     coverage_mode=cov_mode,
-                    required_recipe_ids=contract.get("required_recipe_ids"),
+                    required_recipe_ids=expected_recipes,
                 )
                 context["checks"] = checks
                 context["result_digest"] = contracts.digest([context["input_digest"], passed, metric, checks])

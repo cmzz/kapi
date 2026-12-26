@@ -27,38 +27,14 @@ from . import merge_queue_v3 as _mq
 from . import notifications as _notifications
 from . import oracle as _oracle
 from . import router as _router
-from .store import (
-    BudgetExceededError,
-    ConflictError,
-    KapiStore,
-    NotFoundError,
-)
+from .store import (BudgetExceededError, ConflictError, KapiStore, NotFoundError)
 
 
-_PROGRESS_ACTIONS: frozenset[str] = frozenset({
-    "promoted",
-    "verified",
-    "replanned",
-    "rejected",
-    "worker_failed",
-    "goal_verified",
-    "dispatched",
-})
+_PROGRESS_ACTIONS: frozenset[str] = frozenset({"promoted", "verified", "replanned", "rejected", "worker_failed", "goal_verified", "dispatched"})
 
-_RETRY_ACTIONS: frozenset[str] = frozenset({
-    "verification_deferred",
-    "branch_reconcile_retry",
-    "git_lookup_retry",
-    "baseline_retry",
-})
+_RETRY_ACTIONS: frozenset[str] = frozenset({"verification_deferred", "branch_reconcile_retry", "git_lookup_retry", "baseline_retry"})
 
-_BLOCKED_PHASES: frozenset[str] = frozenset({
-    "needs_human",
-    "paused",
-    "paused_budget",
-    "blocked",
-    "awaiting_coordinator",
-})
+_BLOCKED_PHASES: frozenset[str] = frozenset({"needs_human", "paused", "paused_budget", "blocked", "awaiting_coordinator"})
 
 
 def _create_scratch_dir(attempt_id: str) -> Path:
@@ -115,13 +91,7 @@ def _run_local_attempt_worker(
     lease = str(attempt["lease_token"])
     task_id = str(task["task_id"])
     snapshot_exposed = False
-    event: dict[str, Any] = {
-        "ok": False,
-        "goal_id": goal_id,
-        "task_id": task_id,
-        "attempt_id": aid,
-        "action": "worker_failed",
-    }
+    event: dict[str, Any] = {"ok": False, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed"}
 
     try:
         falsified = store.list_evidence(goal_id, kind="falsified_route", limit=8)
@@ -142,14 +112,7 @@ def _run_local_attempt_worker(
 
         if _daemon._has_wrapped_cycle(dispatch_fn):
             store.fail_attempt(attempt_id=aid, reason="cyclic_dispatch_wrapper", actual_usd=0.0)
-            event = {
-                "ok": False,
-                "goal_id": goal_id,
-                "task_id": task_id,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": "cyclic_dispatch_wrapper",
-            }
+            event = {"ok": False, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": "cyclic_dispatch_wrapper"}
             return event
 
         is_observe_goal = goal_snapshot.get("budget_policy") == "observe"
@@ -170,25 +133,11 @@ def _run_local_attempt_worker(
         caller_cap = _daemon._extract_bound_kw(dispatch_fn, "max_budget_usd")
         eff_attempt_cap = max(0.0, min(float(caller_cap), est_usd)) if caller_cap is not None else est_usd
 
-        if _daemon._dispatch_accepts_kw(dispatch_fn, "max_budget_usd") or _daemon._dispatch_accepts_kw(
-            dispatch_fn, "timeout_sec"
-        ):
+        if _daemon._dispatch_accepts_kw(dispatch_fn, "max_budget_usd") or _daemon._dispatch_accepts_kw(dispatch_fn, "timeout_sec"):
             remaining_lease = float(attempt["lease_expires_at"]) - time.time()
             if remaining_lease <= 2.0:
-                store.fail_attempt(
-                    attempt_id=aid,
-                    reason="lease_expired_before_dispatch",
-                    actual_usd=0.0,
-                    timed_out=True,
-                )
-                event = {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "task_id": task_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "error": "lease_expired_before_dispatch",
-                }
+                store.fail_attempt(attempt_id=aid, reason="lease_expired_before_dispatch", actual_usd=0.0, timed_out=True)
+                event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": "lease_expired_before_dispatch"}
                 return event
             if _daemon._dispatch_accepts_kw(dispatch_fn, "max_budget_usd"):
                 dispatch_kwargs["max_budget_usd"] = None if is_observe_goal else eff_attempt_cap
@@ -197,11 +146,7 @@ def _run_local_attempt_worker(
             if _daemon._dispatch_accepts_kw(dispatch_fn, "timeout_sec"):
                 lease_timeout = max(1, int(attempt["dispatch_deadline"] - time.time()) - 5)
                 caller_timeout = _daemon._extract_bound_kw(dispatch_fn, "timeout_sec")
-                dispatch_kwargs["timeout_sec"] = (
-                    max(1, min(int(caller_timeout), lease_timeout))
-                    if caller_timeout is not None
-                    else lease_timeout
-                )
+                dispatch_kwargs["timeout_sec"] = (max(1, min(int(caller_timeout), lease_timeout)) if caller_timeout is not None else lease_timeout)
 
         thread = _router._protocol(gen_profile) == "t3"
         if thread:
@@ -220,29 +165,12 @@ def _run_local_attempt_worker(
         try:
             store.mark_attempt_running(aid, lease)
         except ConflictError:
-            event = {
-                "ok": True,
-                "goal_id": goal_id,
-                "task_id": task_id,
-                "attempt_id": aid,
-                "action": "lease_expired_before_dispatch",
-            }
+            event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "lease_expired_before_dispatch"}
             return event
 
         if not store.dispatch_owned(aid, lease):
-            store.fail_attempt(
-                attempt_id=aid,
-                reason="lease_expired_before_dispatch",
-                actual_usd=0.0,
-                timed_out=True,
-            )
-            event = {
-                "ok": True,
-                "goal_id": goal_id,
-                "task_id": task_id,
-                "attempt_id": aid,
-                "action": "lease_expired_before_dispatch",
-            }
+            store.fail_attempt(attempt_id=aid, reason="lease_expired_before_dispatch", actual_usd=0.0, timed_out=True)
+            event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "lease_expired_before_dispatch"}
             return event
 
         scratch_cleaned = True
@@ -261,9 +189,7 @@ def _run_local_attempt_worker(
         )
         was_preflight_skip = not exec_res.dispatched
         settle_actual = exec_res.actual_usd
-        exec_usage_src = _router.resolve_exec_usage_source_for_store(
-            exec_res, actual_usd=0.0 if was_preflight_skip else settle_actual
-        )
+        exec_usage_src = _router.resolve_exec_usage_source_for_store(exec_res, actual_usd=0.0 if was_preflight_skip else settle_actual)
 
         if is_budget_violation:
             fail_reason = exec_res.error or f"budget cap exceeded ({settle_actual} > {eff_attempt_cap})"
@@ -276,14 +202,7 @@ def _run_local_attempt_worker(
                 output_tokens=exec_res.output_tokens if not was_preflight_skip else 0,
                 usage_source=exec_usage_src,
             )
-            event = {
-                "ok": True,
-                "goal_id": goal_id,
-                "task_id": task_id,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": fail_reason,
-            }
+            event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": fail_reason}
             return event
 
         if exec_res.error == "model_identity_drift":
@@ -295,19 +214,10 @@ def _run_local_attempt_worker(
                 output_tokens=exec_res.output_tokens,
                 usage_source=exec_usage_src,
             )
-            event = {
-                "ok": False,
-                "goal_id": goal_id,
-                "task_id": task_id,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": exec_res.error,
-            }
+            event = {"ok": False, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": exec_res.error}
             return event
 
-        if exec_res.dispatched and (
-            getattr(exec_res, "uncertain", False) or not store.dispatch_owned(aid, lease)
-        ):
+        if exec_res.dispatched and (getattr(exec_res, "uncertain", False) or not store.dispatch_owned(aid, lease)):
             unknown = bool(getattr(exec_res, "uncertain", False))
             reason = "external_result_unknown" if unknown else "worker_lease_lost"
             store.fail_attempt(
@@ -339,14 +249,7 @@ def _run_local_attempt_worker(
                 output_tokens=exec_res.output_tokens if not was_preflight_skip else 0,
                 usage_source=exec_usage_src,
             )
-            event = {
-                "ok": False,
-                "goal_id": goal_id,
-                "task_id": task_id,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": "scratch_cleanup_failed",
-            }
+            event = {"ok": False, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": "scratch_cleanup_failed"}
             return event
 
         # A T3 run needs a confirmed successful reply. A commit made before failure cannot substitute for it.
@@ -366,14 +269,7 @@ def _run_local_attempt_worker(
                 budget_violation=False,
                 usage_source="" if was_preflight_skip else exec_usage_src,
             )
-            event = {
-                "ok": True,
-                "goal_id": goal_id,
-                "task_id": task_id,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": fail_reason_str,
-            }
+            event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": fail_reason_str}
             return event
 
         store.record_attempt_usage(
@@ -390,20 +286,8 @@ def _run_local_attempt_worker(
             wt_ok, wt_err = _daemon._verify_isolated_worktree_gitdir(repo_root, wt_path, attempt_branch)
             if not wt_ok:
                 tamper_reason = f"worktree_gitdir_tampered:{wt_err}"
-                store.fail_attempt(
-                    attempt_id=aid,
-                    reason=tamper_reason,
-                    actual_usd=settle_actual,
-                    usage_source=exec_usage_src,
-                )
-                event = {
-                    "ok": False,
-                    "goal_id": goal_id,
-                    "task_id": task_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "error": tamper_reason,
-                }
+                store.fail_attempt(attempt_id=aid, reason=tamper_reason, actual_usd=settle_actual, usage_source=exec_usage_src)
+                event = {"ok": False, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": tamper_reason}
                 return event
 
             if snapshot_exposed and goal_snapshot.get("contract"):
@@ -411,28 +295,14 @@ def _run_local_attempt_worker(
                 try:
                     _contracts.verify_and_remove_exposed_snapshot(goal_snapshot["contract"], wt_path)
                 except (_contracts.SnapshotCleanupError, ValueError, OSError) as exc:
-                    store.fail_attempt(
-                        attempt_id=aid,
-                        reason=str(exc),
-                        actual_usd=settle_actual,
-                        usage_source=exec_usage_src,
-                    )
-                    event = {
-                        "ok": True,
-                        "goal_id": goal_id,
-                        "task_id": task_id,
-                        "attempt_id": aid,
-                        "action": "worker_failed",
-                        "error": str(exc),
-                    }
+                    store.fail_attempt(attempt_id=aid, reason=str(exc), actual_usd=settle_actual, usage_source=exec_usage_src)
+                    event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": str(exc)}
                     return event
 
             if goal_snapshot.get("contract") or task.get("write_scopes") or goal_snapshot.get("protected_paths"):
                 try:
                     if goal_snapshot.get("contract"):
-                        changed = _daemon._git(
-                            ["diff", "--no-renames", "--name-only", "-z", base_sha, "--"], wt_path
-                        )
+                        changed = _daemon._git(["diff", "--no-renames", "--name-only", "-z", base_sha, "--"], wt_path)
                         new = _daemon._git(["ls-files", "--others", "--exclude-standard", "-z"], wt_path)
                         if changed.returncode or new.returncode:
                             raise ValueError("scope_check_failed")
@@ -446,20 +316,8 @@ def _run_local_attempt_worker(
                             protected_paths=goal_snapshot.get("protected_paths"),
                         )
                 except (ValueError, RuntimeError, OSError) as exc:
-                    store.fail_attempt(
-                        attempt_id=aid,
-                        reason=str(exc),
-                        actual_usd=settle_actual,
-                        usage_source=exec_usage_src,
-                    )
-                    event = {
-                        "ok": True,
-                        "goal_id": goal_id,
-                        "task_id": task_id,
-                        "attempt_id": aid,
-                        "action": "worker_failed",
-                        "error": str(exc),
-                    }
+                    store.fail_attempt(attempt_id=aid, reason=str(exc), actual_usd=settle_actual, usage_source=exec_usage_src)
+                    event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": str(exc)}
                     return event
 
             head_proc = _daemon._git_hermetic_worktree(["rev-parse", "HEAD"], wt_path)
@@ -476,50 +334,21 @@ def _run_local_attempt_worker(
                     allow_kapi_source_edits=bool((goal_snapshot.get("contract") or {}).get("allow_kapi_source_edits")),
                 )
                 if seal_err:
-                    store.fail_attempt(
-                        attempt_id=aid,
-                        reason=seal_err,
-                        actual_usd=settle_actual,
-                        usage_source=exec_usage_src,
-                    )
-                    event = {
-                        "ok": True,
-                        "goal_id": goal_id,
-                        "task_id": task_id,
-                        "attempt_id": aid,
-                        "action": "worker_failed",
-                        "error": seal_err,
-                    }
+                    store.fail_attempt(attempt_id=aid, reason=seal_err, actual_usd=settle_actual, usage_source=exec_usage_src)
+                    event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": seal_err}
                     return event
                 if seal_git_err:
-                    event = {
-                        "ok": True,
-                        "goal_id": goal_id,
-                        "task_id": task_id,
-                        "attempt_id": aid,
-                        "action": "git_lookup_retry",
-                        "error": seal_git_err,
-                    }
+                    event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "git_lookup_retry", "error": seal_git_err}
                     return event
                 if sealed_sha:
                     raw_head = sealed_sha
 
             cand_commit = raw_head or (base_sha or "no-git-commit")
             has_new_commit = bool(base_sha and raw_head and raw_head != base_sha and raw_head != "no-git-commit")
-            tree_diff: bool | None = (
-                _daemon._has_real_tree_diff(wt_path, base_sha, raw_head)
-                if (has_new_commit and base_sha and raw_head)
-                else has_new_commit
-            )
+            tree_diff: bool | None = (_daemon._has_real_tree_diff(wt_path, base_sha, raw_head) if (has_new_commit and base_sha and raw_head) else has_new_commit)
             has_tree_change = tree_diff is True
             if base_sha and (raw_head is None or tree_diff is None):
-                event = {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "task_id": task_id,
-                    "attempt_id": aid,
-                    "action": "git_lookup_retry",
-                }
+                event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "git_lookup_retry"}
                 return event
 
             _daemon._record_warm_session(
@@ -540,10 +369,7 @@ def _run_local_attempt_worker(
                 fail_reason = exec_res.error or f"worker_failed:rc={exec_res.exit_code}"
                 from . import providers as _providers
 
-                _ul = _providers.classify_usage_limit(
-                    f"{fail_reason}\n{exec_res.output or ''}",
-                    payload=getattr(exec_res, "usage_limit_event", None),
-                )
+                _ul = _providers.classify_usage_limit(f"{fail_reason}\n{exec_res.output or ''}", payload=getattr(exec_res, "usage_limit_event", None))
                 if _ul.auto_resumable and _ul.reset_at is not None:
                     store.park_goal_quota_wait(
                         goal_id,
@@ -566,50 +392,21 @@ def _run_local_attempt_worker(
                         "reason": _ul.reason,
                     }
                     return event
-                store.fail_attempt(
-                    attempt_id=aid,
-                    reason=fail_reason,
-                    actual_usd=settle_actual,
-                    budget_violation=False,
-                    usage_source=exec_usage_src,
-                )
-                event = {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "task_id": task_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "error": fail_reason,
-                }
+                store.fail_attempt(attempt_id=aid, reason=fail_reason, actual_usd=settle_actual, budget_violation=False, usage_source=exec_usage_src)
+                event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": fail_reason}
                 return event
 
-            no_change = bool(
-                goal_snapshot.get("contract") and task.get("scenario_ids") and exec_res.ok and raw_head == base_sha
-            )
+            no_change = bool(goal_snapshot.get("contract") and task.get("scenario_ids") and exec_res.ok and raw_head == base_sha)
             if no_change:
                 with store._tx() as conn:
                     conn.execute("UPDATE attempts SET no_change = 1 WHERE attempt_id = ?", (aid,))
             if base_sha and not has_tree_change and not no_change:
                 fail_reason = "no_code_commit_produced" if cand_commit == base_sha else "no_code_diff_produced"
-                store.fail_attempt(
-                    attempt_id=aid,
-                    reason=fail_reason,
-                    actual_usd=settle_actual,
-                    usage_source=exec_usage_src,
-                )
-                event = {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "task_id": task_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "error": fail_reason,
-                }
+                store.fail_attempt(attempt_id=aid, reason=fail_reason, actual_usd=settle_actual, usage_source=exec_usage_src)
+                event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": fail_reason}
                 return event
 
-            art_hash = hashlib.sha256(
-                f"{cand_commit}:{exec_res.output}".encode("utf-8", errors="replace")
-            ).hexdigest()[:16]
+            art_hash = hashlib.sha256(f"{cand_commit}:{exec_res.output}".encode("utf-8", errors="replace")).hexdigest()[:16]
 
             try:
                 store.record_attempt_committed(
@@ -623,13 +420,7 @@ def _run_local_attempt_worker(
                     output_tokens=exec_res.output_tokens,
                 )
             except ConflictError:
-                event = {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "task_id": task_id,
-                    "attempt_id": aid,
-                    "action": "lease_expired_deferred",
-                }
+                event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "lease_expired_deferred"}
                 return event
 
         # Serial Merge Queue: rebase onto current goal_branch, run independent detached Oracle,
@@ -680,14 +471,7 @@ def _run_local_attempt_worker(
                 store.fail_attempt(attempt_id=aid, reason=err_msg, actual_usd=None)
         except Exception:
             pass
-        event = {
-            "ok": False,
-            "goal_id": goal_id,
-            "task_id": task_id,
-            "attempt_id": aid,
-            "action": "worker_exception",
-            "error": err_msg,
-        }
+        event = {"ok": False, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_exception", "error": err_msg}
         return event
     finally:
         # Always clean scratch dir & worktree (zero leaked directories!).
@@ -758,9 +542,7 @@ def dispatch_local_parallel_batch(
     repo_root = Path(goal["repo_root"])
     eff_profiles = profiles if profiles is not None else _router.load_goal_profiles(repo_root)
     try:
-        gen_profile, ver_profile = _router.assert_cross_vendor(
-            goal["generator_profile"], goal["verifier_profile"], profiles=eff_profiles
-        )
+        gen_profile, ver_profile = _router.assert_cross_vendor(goal["generator_profile"], goal["verifier_profile"], profiles=eff_profiles)
     except _router.RouterError:
         return []
 
@@ -783,9 +565,7 @@ def dispatch_local_parallel_batch(
         return []
 
     all_tasks = store.list_tasks(goal_id)
-    inflight_code = [
-        t for t in all_tasks if t["status"] == "in_progress" and t.get("kind", "code") == "code"
-    ]
+    inflight_code = [t for t in all_tasks if t["status"] == "in_progress" and t.get("kind", "code") == "code"]
     max_conc = max(1, int(goal.get("max_concurrency") or 1))
     selected = _mq.select_parallel_ready_tasks(ready, inflight_code, max_concurrency=max_conc)
     code_selected = [t for t in selected if t.get("kind", "code") == "code"]
@@ -809,9 +589,7 @@ def dispatch_local_parallel_batch(
             return []
 
     with _daemon._goal_git_lock(store, goal_id):
-        _daemon._ensure_goal_branch(
-            repo_root, goal.get("base_sha") or goal["base_branch"], goal["goal_branch"]
-        )
+        _daemon._ensure_goal_branch(repo_root, goal.get("base_sha") or goal["base_branch"], goal["goal_branch"])
 
     dispatched: list[dict[str, Any]] = []
     for task in code_selected:
@@ -827,16 +605,10 @@ def dispatch_local_parallel_batch(
                 continue
             if not _router.profile_allowed_for_budget_policy(task_gen, goal.get("budget_policy", "hard")):
                 continue
-            if _router.profile_is_paid(task_gen) and not _daemon._dispatch_accepts_kw(
-                eff_dispatch_fn, "max_budget_usd"
-            ):
+            if _router.profile_is_paid(task_gen) and not _daemon._dispatch_accepts_kw(eff_dispatch_fn, "max_budget_usd"):
                 continue
         est_usd = _router.estimate_max_reservation_usd(task_gen)
-        exp_hash = (
-            _router.profile_fingerprint(task_gen)
-            if (goal.get("profile_hash") or task.get("generator_profile_hash"))
-            else None
-        )
+        exp_hash = (_router.profile_fingerprint(task_gen) if (goal.get("profile_hash") or task.get("generator_profile_hash")) else None)
         try:
             attempt = store.reserve_attempt(
                 goal_id=goal_id,
@@ -850,12 +622,7 @@ def dispatch_local_parallel_batch(
                 expected_profile_hash=exp_hash,
             )
         except BudgetExceededError:
-            store.handle_budget_block(
-                goal_id=goal_id,
-                expected_revision=goal["revision"],
-                estimated_needed_usd=est_usd,
-                action_key=f"worker:{task['task_id']}",
-            )
+            store.handle_budget_block(goal_id=goal_id, expected_revision=goal["revision"], estimated_needed_usd=est_usd, action_key=f"worker:{task['task_id']}")
             break
         except ConflictError:
             continue
@@ -882,10 +649,7 @@ def dispatch_local_parallel_batch(
                 if actual_base_sha and actual_base_sha != base_sha:
                     base_sha = actual_base_sha
                     with store._tx() as conn:
-                        conn.execute(
-                            "UPDATE attempts SET base_commit = ? WHERE attempt_id = ?",
-                            (base_sha, aid),
-                        )
+                        conn.execute("UPDATE attempts SET base_commit = ? WHERE attempt_id = ?", (base_sha, aid))
             scratch_dir = _create_scratch_dir(aid)
         except Exception as setup_exc:
             if scratch_dir is not None:
@@ -897,11 +661,7 @@ def dispatch_local_parallel_batch(
                 except Exception:
                     pass
             try:
-                store.fail_attempt(
-                    attempt_id=aid,
-                    reason=f"worktree_setup_failed:{type(setup_exc).__name__}:{setup_exc}",
-                    actual_usd=0.0,
-                )
+                store.fail_attempt(attempt_id=aid, reason=f"worktree_setup_failed:{type(setup_exc).__name__}:{setup_exc}", actual_usd=0.0)
             except Exception:
                 pass
             continue
@@ -928,16 +688,7 @@ def dispatch_local_parallel_batch(
             on_complete=on_complete,
         )
         inflight_futures[future_key] = fut
-        dispatched.append(
-            {
-                "ok": True,
-                "goal_id": goal_id,
-                "task_id": task["task_id"],
-                "attempt_id": aid,
-                "action": "dispatched",
-                "future_key": future_key,
-            }
-        )
+        dispatched.append({"ok": True, "goal_id": goal_id, "task_id": task["task_id"], "attempt_id": aid, "action": "dispatched", "future_key": future_key})
 
     return dispatched
 
@@ -1036,10 +787,7 @@ def run_async_scheduler_loop(
             return
         try:
             if notify_config.has_channels():
-                kwargs: dict[str, Any] = {
-                    "limit": 100,
-                    "selective": bool(getattr(notify_config, "selective_interruption", True)),
-                }
+                kwargs: dict[str, Any] = {"limit": 100, "selective": bool(getattr(notify_config, "selective_interruption", True))}
                 if notify_opener is not None:
                     kwargs["opener"] = notify_opener
                 _notifications.drain_outbox(store, notify_config, **kwargs)
@@ -1049,9 +797,7 @@ def run_async_scheduler_loop(
             pass
 
     hb_monitor: _notifications.HeartbeatMonitor | None = None
-    if notify_config is not None and (
-        notify_config.has_channels() or bool(getattr(notify_config, "heartbeat_url", ""))
-    ):
+    if notify_config is not None and (notify_config.has_channels() or bool(getattr(notify_config, "heartbeat_url", ""))):
         if notify_opener is not None:
             hb_monitor = _notifications.HeartbeatMonitor(notify_config, opener=notify_opener)
         else:
@@ -1067,9 +813,7 @@ def run_async_scheduler_loop(
                     outbox_cond.wait(timeout=interval)
             _drain_outbox_once(hb_monitor)
 
-        outbox_thread = threading.Thread(
-            target=_outbox_pump_loop, name="kapi-outbox-pump", daemon=True
-        )
+        outbox_thread = threading.Thread(target=_outbox_pump_loop, name="kapi-outbox-pump", daemon=True)
         outbox_thread.start()
 
     # Schedule crash-state reconciliation per-goal asynchronously on worker threads
@@ -1116,27 +860,10 @@ def run_async_scheduler_loop(
 
     def _run_goal_prep(gid: str) -> dict[str, Any]:
         try:
-            rec = _daemon.reconcile_goal(
-                store,
-                gid,
-                oracle_runner=eff_oracle_fn,
-                profiles=profiles,
-                dispatch_fn=eff_dispatch_fn,
-            )
-            return {
-                "ok": True,
-                "goal_id": gid,
-                "action": "reconciled",
-                "reconciled": rec.get("actions", []),
-                "branch_clean": rec.get("branch_clean", True),
-            }
+            rec = _daemon.reconcile_goal(store, gid, oracle_runner=eff_oracle_fn, profiles=profiles, dispatch_fn=eff_dispatch_fn)
+            return {"ok": True, "goal_id": gid, "action": "reconciled", "reconciled": rec.get("actions", []), "branch_clean": rec.get("branch_clean", True)}
         except Exception as exc:
-            return {
-                "ok": False,
-                "goal_id": gid,
-                "action": "reconcile_exception",
-                "error": type(exc).__name__,
-            }
+            return {"ok": False, "goal_id": gid, "action": "reconcile_exception", "error": type(exc).__name__}
 
     def _reap_completed() -> tuple[int, bool, bool]:
         """Collect all finished futures. Returns (reaped_count, made_progress, has_retry)."""
@@ -1160,11 +887,7 @@ def run_async_scheduler_loop(
                 res = {
                     "ok": False,
                     "goal_id": gid_m,
-                    "action": (
-                        "reconcile_exception"
-                        if mkind == "prep"
-                        else ("tick_exception" if mkind == "tick" else "worker_exception")
-                    ),
+                    "action": ("reconcile_exception" if mkind == "prep" else ("tick_exception" if mkind == "tick" else "worker_exception")),
                     "error": type(exc).__name__,
                 }
             if mkind == "prep":
@@ -1194,15 +917,7 @@ def run_async_scheduler_loop(
     def _run_goal_tick(gid: str) -> dict[str, Any]:
         if tick_fn is not None:
             return tick_fn(store, gid)
-        return _daemon.run_tick(
-            store,
-            gid,
-            profiles=profiles,
-            worktree_base=worktree_base,
-            dispatch_fn=eff_dispatch_fn,
-            oracle_fn=eff_oracle_fn,
-            use_worktree=True,
-        )
+        return _daemon.run_tick(store, gid, profiles=profiles, worktree_base=worktree_base, dispatch_fn=eff_dispatch_fn, oracle_fn=eff_oracle_fn, use_worktree=True)
 
     def _wait_for_wake(timeout_sec: float, prev_seq: int) -> None:
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
@@ -1265,11 +980,7 @@ def run_async_scheduler_loop(
                             "results": list(results),
                         }
                         break
-                    if (
-                        exit_on_block
-                        and cur_goal["phase"] in _BLOCKED_PHASES
-                        and not cur_goal.get("wake_at")
-                    ):
+                    if (exit_on_block and cur_goal["phase"] in _BLOCKED_PHASES and not cur_goal.get("wake_at")):
                         blocked_result = {
                             "ok": False,
                             "goal_id": goal_id,
@@ -1321,9 +1032,7 @@ def run_async_scheduler_loop(
 
                 # 1. Submit per-goal async startup reconciliation futures bounded by free_slots.
                 if pending_reconcile and free_slots > 0:
-                    prep_order = [g for g in target_ids if g in pending_reconcile] + [
-                        g for g in sorted(pending_reconcile) if g not in target_ids
-                    ]
+                    prep_order = [g for g in target_ids if g in pending_reconcile] + [g for g in sorted(pending_reconcile) if g not in target_ids]
                     for gid in prep_order:
                         if free_slots <= 0:
                             break
@@ -1344,10 +1053,7 @@ def run_async_scheduler_loop(
                     rotated_targets = target_ids[rot:] + target_ids[:rot]
                     rr_cursor = (rot + 1) % len(target_ids)
                     # Least-loaded goals (0 inflight tasks) always admit before busier siblings.
-                    ordered_targets = sorted(
-                        rotated_targets,
-                        key=lambda g: task_counts.get(g, 0),
-                    )
+                    ordered_targets = sorted(rotated_targets, key=lambda g: task_counts.get(g, 0))
                     parallel_candidates: list[str] = []
 
                     # Pass 1: grant at most 1 slot per eligible goal so no sibling goal starves.
@@ -1420,9 +1126,7 @@ def run_async_scheduler_loop(
 
                     # Pass 2: fill any remaining executor capacity with intra-goal parallel code tasks.
                     if free_slots > 0 and tick_fn is None:
-                        fill_order = parallel_candidates + [
-                            gid for gid in ordered_targets if gid not in parallel_candidates
-                        ]
+                        fill_order = parallel_candidates + [gid for gid in ordered_targets if gid not in parallel_candidates]
                         for gid in fill_order:
                             if free_slots <= 0:
                                 break

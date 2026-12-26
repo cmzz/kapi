@@ -1,6 +1,6 @@
 {
   "name": "kapi",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Zero-trust Meta-Harness for Codex: dual-loop spec & code verification, durable goals, 7 first-class native coding clients (AGY/Codex/Claude/Cursor/Orca/T3Code/MiniMax Code), federated decision hub, and deterministic check ratchet.",
   "author": {
     "name": "Kapi Contributors"

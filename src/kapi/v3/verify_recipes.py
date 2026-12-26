@@ -47,6 +47,10 @@ class VerifyRecipeError(ValueError):
     """Raised when `.kapi/verify.toml` is malformed, unsafe, or escapes the repo."""
 
 
+_VALID_TIERS = frozenset({"stage", "final", "both"})
+_VALID_SCOPES = frozenset({"stage", "final", "baseline"})
+
+
 @dataclass(frozen=True)
 class VerifyCheck:
     name: str
@@ -58,9 +62,15 @@ class VerifyCheck:
     requires_bin: tuple[str, ...] = ()
     preflight_argv: tuple[str, ...] | None = None
     protect_paths: tuple[str, ...] = ()
+    tier: str = "both"  # "stage" | "final" | "both"
+
+    def applies_to_scope(self, scope: str | None) -> bool:
+        if scope == "stage":
+            return self.tier in ("stage", "both")
+        return True
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "name": self.name,
             "argv": list(self.argv) if self.argv is not None else None,
             "shell_cmd": self.shell_cmd,
@@ -71,6 +81,9 @@ class VerifyCheck:
             "preflight_argv": list(self.preflight_argv) if self.preflight_argv is not None else None,
             "protect_paths": list(self.protect_paths),
         }
+        if self.tier != "both":
+            out["tier"] = self.tier
+        return out
 
 
 @dataclass(frozen=True)
@@ -104,8 +117,8 @@ class VerifyConfig:
     detected_stack: str | None = None
     deps: DepsConfig | None = None
 
-    def required_recipe_ids(self) -> list[str]:
-        return sorted(f"recipe:{c.name}" for c in self.checks if c.required)
+    def required_recipe_ids(self, scope: str | None = None) -> list[str]:
+        return sorted(f"recipe:{c.name}" for c in self.checks if c.required and c.applies_to_scope(scope))
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -495,6 +508,9 @@ def _parse_check_table(
     if raw.get("preflight_argv") is not None:
         preflight_argv = _validate_argv(raw["preflight_argv"], f"{name}.preflight_argv")
     protect_paths = tuple(_clean_rel_path(p) for p in _validate_str_list(raw.get("protect_paths"), f"{name}.protect_paths"))
+    tier = str(raw.get("tier", "both")).strip().lower()
+    if tier not in _VALID_TIERS:
+        raise VerifyRecipeError(f"verify_invalid_tier:{name}:{tier!r}")
 
     return VerifyCheck(
         name=name,
@@ -506,6 +522,7 @@ def _parse_check_table(
         requires_bin=requires_bin,
         preflight_argv=preflight_argv,
         protect_paths=protect_paths,
+        tier=tier,
     )
 
 
@@ -547,6 +564,11 @@ def parse_verify_data(
 
     if not any(c.required for c in checks):
         raise VerifyRecipeError("verify_requires_at_least_one_required_check")
+    if any(c.tier != "both" for c in checks):
+        if not any(c.required and c.applies_to_scope("stage") for c in checks):
+            raise VerifyRecipeError("verify_tier_missing_required_stage_checks")
+        if not any(c.required and c.applies_to_scope("final") for c in checks):
+            raise VerifyRecipeError("verify_tier_missing_required_final_checks")
 
     protected: set[str] = set()
     if source_path:
@@ -618,10 +640,12 @@ def serialize_checks_spec(config: VerifyConfig) -> str:
                 "requires_bin": list(c.requires_bin),
                 "preflight_argv": list(c.preflight_argv) if c.preflight_argv else None,
                 "protect_paths": list(c.protect_paths),
+                **({"tier": c.tier} if c.tier != "both" else {}),
             }
             for c in config.checks
             if c.argv is not None
         ],
+        **({"deps": config.deps.to_dict()} if config.deps is not None else {}),
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
@@ -812,6 +836,7 @@ def run_preflight(
     which_fn: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     env: dict[str, str] | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """Fail-Closed preflight for required binaries (including preflight checks & argv[0]) and probes."""
     wt = Path(worktree).resolve()
@@ -819,6 +844,8 @@ def run_preflight(
     missing_bins: list[str] = []
     failed_preflight: list[dict[str, Any]] = []
     warnings: list[str] = []
+    active_preflight = [pf for pf in config.preflight_checks if pf.applies_to_scope(scope)]
+    active_checks = [c for c in config.checks if c.applies_to_scope(scope)]
 
     def _record_missing(b: str, required: bool, context: str) -> None:
         if required:
@@ -831,7 +858,7 @@ def run_preflight(
         if not _check_bin_exists(b, which_fn, cwd=wt):
             _record_missing(b, True, "preflight")
 
-    for pf in config.preflight_checks:
+    for pf in active_preflight:
         pf_cwd = _resolve_inside(wt, pf.cwd, allow_dot=True)
         for b in pf.requires_bin:
             if not _check_bin_exists(b, which_fn, cwd=pf_cwd):
@@ -839,7 +866,7 @@ def run_preflight(
         if pf.argv and not _check_bin_exists(pf.argv[0], which_fn, cwd=pf_cwd):
             _record_missing(pf.argv[0], pf.required, f"preflight:{pf.name}")
 
-    for chk in config.checks:
+    for chk in active_checks:
         chk_cwd = _resolve_inside(wt, chk.cwd, allow_dot=True)
         for b in chk.requires_bin:
             if not _check_bin_exists(b, which_fn, cwd=chk_cwd):
@@ -873,11 +900,11 @@ def run_preflight(
             else:
                 warnings.append(f"optional_preflight_failed:{name}:{detail}")
 
-    for pf in config.preflight_checks:
+    for pf in active_preflight:
         if pf.argv and not (pf.required and missing_bins):
             _run_probe(pf.name, pf.argv, pf.cwd, pf.timeout_sec, pf.required)
 
-    for chk in config.checks:
+    for chk in active_checks:
         if chk.preflight_argv and not (chk.required and missing_bins):
             _run_probe(f"{chk.name}:preflight", chk.preflight_argv, chk.cwd, chk.timeout_sec, chk.required)
 
@@ -1070,9 +1097,52 @@ def _copy_isolated_tree(src: Path, dst: Path, *, cow_only: bool) -> str:
         raise VerifyRecipeError(f"dep_copy_failed:{exc}") from exc
 
 
+def detect_auto_deps(repo_root: Path) -> DepsConfig | None:
+    """Detect unambiguous JS/TS lockfile for safe opt-in `--auto-deps` CoW caching (`--ignore-scripts`)."""
+    root = Path(repo_root).resolve()
+    pkg = root / "package.json"
+    if pkg.is_symlink() or not pkg.is_file():
+        return None
+    # Refuse if node_modules is tracked in Git
+    tr = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", "node_modules"],
+        capture_output=True, text=True, check=False,
+    )
+    if tr.returncode == 0:
+        return None
+    candidates: list[tuple[str, tuple[str, ...]]] = [
+        ("pnpm-lock.yaml", ("pnpm", "install", "--frozen-lockfile", "--prefer-offline", "--ignore-scripts")),
+        ("package-lock.json", ("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")),
+        ("yarn.lock", ("yarn", "install", "--frozen-lockfile", "--ignore-scripts")),
+        ("bun.lock", ("bun", "install", "--frozen-lockfile", "--ignore-scripts")),
+        ("bun.lockb", ("bun", "install", "--frozen-lockfile", "--ignore-scripts")),
+    ]
+    present = [(lf, argv, root / lf) for lf, argv in candidates if (root / lf).exists() or (root / lf).is_symlink()]
+    if len(present) != 1:
+        # Fail-closed on ambiguous multiple lockfiles or zero lockfiles
+        return None
+    lf, argv, lf_path = present[0]
+    if lf_path.is_symlink() or not lf_path.is_file():
+        return None
+    if shutil.which(argv[0]) is None:
+        return None
+    return DepsConfig(mode="cow_cache", paths=("node_modules",), lockfiles=(lf,), install_argv=argv, timeout_sec=300)
+
+
 def _compute_dep_cache_key(worktree: Path, deps: DepsConfig) -> str:
     h = hashlib.sha256()
-    h.update(f"platform={sys.platform}|arch={platform.machine()}|py={sys.version_info[:2]}\n".encode("utf-8"))
+    node_ver = ""
+    if (worktree / "package.json").is_file() and not (worktree / "package.json").is_symlink():
+        for rt_bin, rt_flag in (("node", "-v"), ("bun", "--version")):
+            if shutil.which(rt_bin):
+                try:
+                    nv = subprocess.run([rt_bin, rt_flag], capture_output=True, text=True, timeout=3, check=False)
+                    if nv.returncode == 0 and nv.stdout.strip():
+                        node_ver = f"{rt_bin}:{nv.stdout.strip()}"
+                        break
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+    h.update(f"platform={sys.platform}|arch={platform.machine()}|py={sys.version_info[:2]}|node={node_ver}\n".encode("utf-8"))
     h.update(f"paths={list(deps.paths)}|install={list(deps.install_argv or ())}\n".encode("utf-8"))
     hashed: set[str] = set()
     for lf in sorted(deps.lockfiles):
@@ -1273,9 +1343,19 @@ def run_verify_recipes(
     which_fn: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     extra_env: dict[str, str] | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    """Execute all configured recipes and emit per-check SHA-256 evidence files."""
+    """Execute configured recipes matching ``scope`` and emit per-check SHA-256 evidence files."""
     t0 = time.monotonic()
+    if scope is not None and scope not in _VALID_SCOPES:
+        return {
+            "passed": False,
+            "infra_blocked": True,
+            "rejection_reason": f"infra_blocked:verify_invalid_scope:{scope!r}",
+            "preflight": {"infra_blocked": True, "rejection_reason": f"infra_blocked:verify_invalid_scope:{scope!r}"},
+            "checks": [],
+            "duration_ms": 0,
+        }
     wt = Path(worktree).resolve()
     art = Path(artifacts_dir).resolve()
     art.mkdir(parents=True, exist_ok=True)
@@ -1301,7 +1381,7 @@ def run_verify_recipes(
 
     try:
         res = _run_verify_recipes_inner(
-            config, wt, art, run_env=run_env, which_fn=which_fn, runner=runner, t0=t0, deps_meta=deps_meta
+            config, wt, art, run_env=run_env, which_fn=which_fn, runner=runner, t0=t0, deps_meta=deps_meta, scope=scope
         )
     finally:
         if deps_cleanup is not None:
@@ -1329,9 +1409,10 @@ def _run_verify_recipes_inner(
     runner: Callable[..., subprocess.CompletedProcess[str]],
     t0: float,
     deps_meta: dict[str, Any] | None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
 
-    preflight = run_preflight(config, wt, which_fn=which_fn, runner=runner, env=run_env)
+    preflight = run_preflight(config, wt, which_fn=which_fn, runner=runner, env=run_env, scope=scope)
     if preflight["infra_blocked"]:
         return {
             "passed": False,
@@ -1346,7 +1427,9 @@ def _run_verify_recipes_inner(
     all_required_passed = True
     required_executed = 0
 
-    for idx, chk in enumerate(config.checks, start=1):
+    active_preflight = [pf for pf in config.preflight_checks if pf.applies_to_scope(scope)]
+    active_checks = [c for c in config.checks if c.applies_to_scope(scope)]
+    for idx, chk in enumerate(active_checks, start=1):
         evidence_name = _safe_filename(idx, chk.name)
         evidence_path = art / evidence_name
         c0 = time.monotonic()

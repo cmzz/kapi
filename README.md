@@ -2,15 +2,15 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.2
+# Kapi v2.3
 
-**Stop replacing your coding agent. Stand above all of them.**
+**Stop replacing your coding agent. Stand above all of them — at native velocity.**
 
-Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: blind-rubric specs, isolated worktrees, clean-checkout oracles, cross-vendor verification, serial merge queues, bidirectional IDE discovery (`kapi doctor --wire` + embedded `kapi mcp`), a federated human decision hub, and a 0-token check ratchet.
+Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: one-shot Fast-Track verification (`kapi gate`), two-tier stage/final clean-checkout oracles (`tier = "stage" | "final"` + CoW `--auto-deps`), hot-session section batching (`--batch-by-section`), blind-rubric specs, cross-vendor verification, serial merge queues, bidirectional IDE discovery (`kapi doctor --wire` + `kapi mcp`), and a 0-token check ratchet.
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/version-2.2.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.3.0"><img src="https://img.shields.io/badge/version-2.3.0-2563eb" alt="Version"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--41.1%25%20LOC-7c3aed" alt="-41.1% LOC"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
@@ -97,17 +97,23 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor*
 | **Long-horizon state & resilience** | Ephemeral per-session memory | Durable SQLite WAL truth, crash recovery, task-local blocking, Warm Retry, quota auto-parking |
 | **Human approvals & permanent guardrails** | Per-tab chat prompts | Unified `kapi hub` / `kapi inbox` across hosts & Mac Mini + 0-token `kapi checks` ratchet |
 
-### Three ways they work together in practice
+### Four ways they work together in practice
 
-1. **Control Inversion (`kapi task`) — Interactive sessions in Antigravity, Claude Code & Codex**
-   Your host agent stays in charge of the UI and spawns native parallel subagent/swarm cards. Kapi acts as the **warehouse manager & zero-trust referee**:
+1. **Fast-Track One-Shot Gate (`kapi gate`) — Daily Features & Fixes (`< 30 min`, Zero Cold-Start Tax)**
+   Code at 100% native speed inside one hot session (no multi-worktree waterfall, no SQLite ceremony), commit cleanly, and verify in ONE shot before merging:
+   ```bash
+   kapi gate --auto-deps --review codex --author-vendor anthropic
+   ```
+   Kapi fails closed on dirty trees, snapshots protected paths & `.kapi/v3-router.toml` strictly from the ancestor base commit, runs AST test-tampering checks, executes full `final`-tier checks on an isolated detached checkout with CoW dependency caching, runs optional OS-readonly cross-vendor audit, and cleans up every temporary worktree automatically.
+2. **Control Inversion (`kapi task`) — Interactive Multi-Stream Sessions in Antigravity, Claude Code & Codex**
+   Use `kapi goal from-spec --change <id> --batch-by-section --auto-deps --yes` to contract tightly-coupled checkboxes into macro hot-session tasks and skip heavy E2E checks during intermediate stage commits (`tier = "stage"` vs `tier = "final"` in `.kapi/verify.toml`), while your host drives native parallel subagent/swarm cards:
    - `kapi task next` shows DAG-ready tasks with disjoint `write_scopes`.
    - `kapi task checkout --host agy` atomically reserves a lease, provisions an isolated Git worktree + `$KAPI_SCRATCH_DIR` + read-only `.kapi-spec/`, and returns a lean worker prompt.
    - Your host runs its **own native subagents in parallel** — full native progress cards, tokens, and diffs in your UI.
    - `kapi task submit` destroys scratch fail-closed, runs the clean-checkout independent Oracle + cross-vendor review, and promotes via the serial Merge Queue.
-2. **Outer-Driven Async Parallelism (`kapi daemon` / `--runtime orca` / `kapi serve`) — Overnight, lid-closed & multi-harness**
-   When you close your laptop or want heterogeneous cross-vendor routing (e.g., Codex + Claude + `mcode` in parallel), Kapi drives the 6 native clients asynchronously via their native protocols (`--resume`, `--effort`, `--json-schema`, ACP, Codex App-Server, Orca CLI), parks automatically on account quota resets, isolates failures to individual tasks so sibling branches keep shipping, and routes human decisions to `kapi hub` / mobile notifications (`ntfy` / Lark / Webhook).
-3. **Cross-Host Relay on One SQLite Truth**
+3. **Outer-Driven Async Parallelism (`kapi daemon` / `--runtime orca` / `kapi serve`) — Overnight, lid-closed & multi-harness**
+   When you close your laptop or want heterogeneous cross-vendor routing (e.g., Codex + Claude + `mcode` in parallel), Kapi drives the 7 native clients asynchronously via their native protocols (`--resume`, `--effort`, `--json-schema`, ACP, Codex App-Server, Orca CLI), parks automatically on account quota resets, isolates failures to individual tasks so sibling branches keep shipping, and routes human decisions to `kapi hub` / mobile notifications (`ntfy` / Lark / Webhook).
+4. **Cross-Host Relay on One SQLite Truth**
    Start `/kapi-spec` in Claude Code → drive 4 parallel tasks with native cards in Antigravity via `kapi task` → hand the remaining overnight tasks to a Mac Mini (`kapi node`) or Orca → review and approve everything from one `kapi hub` pane. All hosts share the exact same SQLite state, `kapi goal constrain` ledger, and oracle receipts.
 
 ### When is it truly `1 + 1 > 2` (and when is it not)?

@@ -173,13 +173,7 @@ def scan_runs(task_log_dir: Path) -> list[dict]:
         if not RUN_TS_RE.fullmatch(run_ts):
             continue
         state_json = task_log_dir / f"{run_ts}-plan-state.json"
-        runs.append(
-            {
-                "run_ts": run_ts,
-                "status": _state_status(state_json),
-                "mtime_ms": _dir_mtime_ms(entry),
-            }
-        )
+        runs.append({"run_ts": run_ts, "status": _state_status(state_json), "mtime_ms": _dir_mtime_ms(entry)})
     return runs
 
 
@@ -294,10 +288,7 @@ def scan_kapi_worktrees(
             if isinstance(candidate_state, dict) and _owner.owner_alive(candidate_state):
                 in_progress_wts.append(entry)
                 continue
-            owner_dead_run_ts = (
-                (candidate_state.get("run_ts") if isinstance(candidate_state, dict) else None)
-                or state_file.name[: -len("-plan-state.json")]
-            )
+            owner_dead_run_ts = ((candidate_state.get("run_ts") if isinstance(candidate_state, dict) else None) or state_file.name[: -len("-plan-state.json")])
 
         # orphan 骨架检测：骨架已被 init 标记为 status=orphan（worktree 缺失/残破）。
         # orphan 状态意味着 init 已确认该 worktree 无法复用，直接列为孤儿回收。
@@ -413,11 +404,7 @@ def run(args: argparse.Namespace, runner=None) -> None:
         keep_days = DEFAULT_KEEP_DAYS
     # 安全：keep_days < 1 会把 cutoff 拉到 now，--yes 即刻删光所有终态 run。拒绝。
     if keep_days < 1:
-        _io.emit_error(
-            "invalid_args",
-            f"--keep-days 必须 >= 1（收到 {keep_days}）：太小会删掉刚跑完的 run",
-            exit_code=2,
-        )
+        _io.emit_error("invalid_args", f"--keep-days 必须 >= 1（收到 {keep_days}）：太小会删掉刚跑完的 run", exit_code=2)
         return
 
     yes = bool(getattr(args, "yes", False))
@@ -441,9 +428,7 @@ def run(args: argparse.Namespace, runner=None) -> None:
 
     if canonical_repo_root is not None:
         home = Path.home()
-        orphan_worktrees, skipped_worktrees = scan_kapi_worktrees(
-            canonical_repo_root, home, keep_days=keep_days, now_ms=now_ms, runner=runner
-        )
+        orphan_worktrees, skipped_worktrees = scan_kapi_worktrees(canonical_repo_root, home, keep_days=keep_days, now_ms=now_ms, runner=runner)
 
     if not yes:
         # dry-run：绝不删任何东西。
@@ -469,14 +454,7 @@ def run(args: argparse.Namespace, runner=None) -> None:
     worktree_actions: list[str] = []
     if canonical_repo_root is not None:
         for wt in orphan_worktrees:
-            worktree_actions.extend(
-                _remove_kapi_worktree(
-                    canonical_repo_root,
-                    Path(wt["path"]),
-                    wt["branch_name"],
-                    runner=runner,
-                )
-            )
+            worktree_actions.extend(_remove_kapi_worktree(canonical_repo_root, Path(wt["path"]), wt["branch_name"], runner=runner))
 
     _io.emit(
         {

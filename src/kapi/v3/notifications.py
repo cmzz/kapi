@@ -175,13 +175,7 @@ _IMMEDIATE_EVENT_KINDS: frozenset[str] = frozenset({
     "coordinator.disconnected",
 })
 
-_DIGEST_EVENT_KINDS: frozenset[str] = frozenset({
-    "goal.verified",
-    "checkpoint.verified",
-    "task.verified",
-    "goal.completed",
-    "milestone.verified",
-})
+_DIGEST_EVENT_KINDS: frozenset[str] = frozenset({"goal.verified", "checkpoint.verified", "task.verified", "goal.completed", "milestone.verified"})
 
 _SILENT_EVENT_KINDS: frozenset[str] = frozenset({
     "attempt.started",
@@ -253,28 +247,17 @@ def _format_event_message(store: KapiStore | None, event: dict[str, Any]) -> dic
         subject = f"[Kapi Approval] {safe_goal_title} ({apr_kind})"
         priority = "high"
         tags = "rotating_light,kapi"
-        lines = [
-            f"Goal: {safe_goal_title} ({gid})",
-            f"Phase: {phase or 'needs_human'} · rev={revision}",
-            f"Approval: {aid} [{apr_kind}]",
-            f"Action: {apr_title}",
-        ]
+        lines = [f"Goal: {safe_goal_title} ({gid})", f"Phase: {phase or 'needs_human'} · rev={revision}", f"Approval: {aid} [{apr_kind}]", f"Action: {apr_title}"]
     elif kind == "goal.verified":
         subject = f"[Kapi Verified] {safe_goal_title}"
         priority = "default"
         tags = "white_check_mark,kapi"
-        lines = [
-            f"Goal: {safe_goal_title} ({gid})",
-            f"Phase: verified · rev={revision}",
-        ]
+        lines = [f"Goal: {safe_goal_title} ({gid})", f"Phase: verified · rev={revision}"]
     else:
         subject = f"[Kapi {phase or kind}] {safe_goal_title}"
         priority = "high" if classify_interruption_tier(kind, payload) == "immediate" else "default"
         tags = "warning,kapi"
-        lines = [
-            f"Goal: {safe_goal_title} ({gid})",
-            f"Phase: {phase or kind} · rev={revision}",
-        ]
+        lines = [f"Goal: {safe_goal_title} ({gid})", f"Phase: {phase or kind} · rev={revision}"]
         if blocked_code:
             lines.append(f"Reason: {_redact_text(blocked_code, max_len=120)}")
 
@@ -326,12 +309,7 @@ def send_ntfy(
         headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
     if cfg.control_plane_url:
         headers["Click"] = cfg.control_plane_url
-    req = urllib.request.Request(
-        cfg.ntfy_url,
-        data=str(msg["body"]).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
+    req = urllib.request.Request(cfg.ntfy_url, data=str(msg["body"]).encode("utf-8"), headers=headers, method="POST")
     code, _ = opener(req, cfg.timeout_sec)
     if code < 200 or code >= 300:
         raise RuntimeError(f"ntfy_http_{code}")
@@ -347,45 +325,23 @@ def send_lark_webhook(
 ) -> dict[str, Any]:
     if not cfg.lark_webhook_url:
         raise ValueError("lark_webhook_url not configured")
-    header_template = "green" if msg.get("event_kind") in ("goal.verified", "digest.summary") else (
-        "red" if msg.get("priority") == "high" else "blue"
-    )
-    elements: list[dict[str, Any]] = [
-        {"tag": "markdown", "content": str(msg["body"])},
-    ]
+    header_template = "green" if msg.get("event_kind") in ("goal.verified", "digest.summary") else ("red" if msg.get("priority") == "high" else "blue")
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": str(msg["body"])}]
     if cfg.control_plane_url:
         elements.append({
             "tag": "action",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "Open Kapi Control Plane"},
-                    "type": "primary",
-                    "url": cfg.control_plane_url,
-                }
-            ],
+            "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "Open Kapi Control Plane"}, "type": "primary", "url": cfg.control_plane_url}],
         })
     body_obj: dict[str, Any] = {
         "msg_type": "interactive",
-        "card": {
-            "header": {
-                "title": {"tag": "plain_text", "content": str(msg["subject"])},
-                "template": header_template,
-            },
-            "elements": elements,
-        },
+        "card": {"header": {"title": {"tag": "plain_text", "content": str(msg["subject"])}, "template": header_template}, "elements": elements},
     }
     if cfg.lark_webhook_secret:
         ts_str = str(int(now_ts if now_ts is not None else time.time()))
         body_obj["timestamp"] = ts_str
         body_obj["sign"] = _lark_sign(ts_str, cfg.lark_webhook_secret)
     raw_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        cfg.lark_webhook_url,
-        data=raw_bytes,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
+    req = urllib.request.Request(cfg.lark_webhook_url, data=raw_bytes, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
     code, resp_text = opener(req, cfg.timeout_sec)
     if code < 200 or code >= 300:
         raise RuntimeError(f"lark_http_{code}")
@@ -422,10 +378,7 @@ def send_generic_webhook(
         "control_plane_url": cfg.control_plane_url or None,
     }
     raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    headers: dict[str, str] = {
-        "Content-Type": "application/json; charset=utf-8",
-        "X-Kapi-Event-Id": str(msg.get("outbox_id") or ""),
-    }
+    headers: dict[str, str] = {"Content-Type": "application/json; charset=utf-8", "X-Kapi-Event-Id": str(msg.get("outbox_id") or "")}
     if cfg.webhook_secret:
         sig = hmac.new(cfg.webhook_secret.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
         headers["X-Kapi-Signature-256"] = f"sha256={sig}"
@@ -560,26 +513,14 @@ def drain_outbox(
         }
     claimed = store.claim_due_notifications(limit=limit, now_ts=now_ts)
     if not claimed:
-        return {
-            "ok": True,
-            "claimed": 0,
-            "sent": 0,
-            "coalesced": 0,
-            "silenced": 0,
-            "digest_sent": 0,
-            "digest_items": 0,
-            "retried": 0,
-        }
+        return {"ok": True, "claimed": 0, "sent": 0, "coalesced": 0, "silenced": 0, "digest_sent": 0, "digest_items": 0, "retried": 0}
 
     use_selective = bool(selective)
 
     # Deliver approval rows BEFORE bare phase-change rows so redundant
     # goal.needs_human/goal.paused_budget notifications coalesce cleanly when the approval succeeds.
     _approval_kinds = {"approval.pending", "approval.requested", "human_approval"}
-    ordered = sorted(
-        claimed,
-        key=lambda r: (0 if str(r.get("event_kind") or "") in _approval_kinds else 1, float(r.get("created_at") or 0.0)),
-    )
+    ordered = sorted(claimed, key=lambda r: (0 if str(r.get("event_kind") or "") in _approval_kinds else 1, float(r.get("created_at") or 0.0)))
     delivered_approval_goals: set[str] = set()
     sent_count = 0
     retried_count = 0
@@ -690,11 +631,7 @@ def drain_outbox(
 
     # 3. Coalesce all digest events in the batch into ONE grouped delivery summary.
     if digest_rows:
-        digest_msg = (
-            _format_event_message(store, digest_rows[0])
-            if len(digest_rows) == 1
-            else _format_digest_message(store, digest_rows)
-        )
+        digest_msg = (_format_event_message(store, digest_rows[0]) if len(digest_rows) == 1 else _format_digest_message(store, digest_rows))
         ok, _res, err_summary = deliver_message(cfg, digest_msg, now_ts=now_ts, opener=opener)
         if ok:
             settled = 0
@@ -743,11 +680,7 @@ def send_heartbeat(
     """Ping external Dead Man's Switch monitor (Healthchecks / Uptime Kuma)."""
     if not cfg.heartbeat_url:
         return {"ok": True, "skipped": "no_heartbeat_url"}
-    req = urllib.request.Request(
-        cfg.heartbeat_url,
-        headers={"User-Agent": "kapi-daemon-heartbeat/1.3"},
-        method="GET",
-    )
+    req = urllib.request.Request(cfg.heartbeat_url, headers={"User-Agent": "kapi-daemon-heartbeat/1.3"}, method="GET")
     try:
         code, _ = opener(req, cfg.timeout_sec)
         return {"ok": 200 <= code < 300, "status": code}

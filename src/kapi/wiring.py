@@ -11,9 +11,11 @@ ALL_HOSTS = ("agy", "claude", "codex", "cursor", "t3", "orca", "kimi")
 ROUTING_BLOCK = f"""{MARKER_START}
 ## Kapi Meta-Harness Routing (Tier-0/1/2)
 - **Tier 0 (Awareness)**: When `.kapi/` has an active goal or pending inbox item, inspect read-only via `kapi_goal_status` / `kapi_inbox_list` (never auto-approve human decisions).
-- **Tier 1 (Suggest only)**: For frozen `openspec/changes/*`, overnight multi-task work (`>=3` tasks), or cross-repo verification, suggest `kapi goal from-spec --change <change-id>` (preview default) once and wait for confirmation.
+- **Tier 1 (Fast-Track vs Heavy Goal)**:
+  - For single-session features/fixes (`< 30 min`), work natively at full speed in the hot session and finish with one-shot `kapi gate [--auto-deps] [--review codex --author-vendor <vendor>]` (clean-checkout Oracle + anti-tamper + cross-vendor audit without multi-worktree cold-start tax).
+  - For frozen `openspec/changes/*` overnight/multi-stream parallel work (`>=3` independent streams) or cross-repo verification, suggest `kapi goal from-spec --change <change-id> --batch-by-section --auto-deps` (preview default) once and wait for confirmation.
 - **Tier 2 (Explicit)**: On `/kapi-goal`, `$kapi:kapi-goal`, or active goal continuation, follow the canonical Kapi workflow (`kapi task checkout/submit` or `kapi daemon run`).
-- **Exclusions**: NEVER invoke or suggest Kapi for quick single-file bugfixes, simple Q&A, or ad-hoc single-turn edits; NEVER run Kapi hooks/MCP inside Kapi-spawned Workers/Verifiers (`KAPI_INTERNAL_SUBPROCESS`).
+- **Exclusions**: NEVER invoke or suggest heavy `kapi goal` for quick single-file bugfixes, simple Q&A, or ad-hoc single-turn edits; NEVER run Kapi hooks/MCP inside Kapi-spawned Workers/Verifiers (`KAPI_INTERNAL_SUBPROCESS`).
 {MARKER_END}"""
 
 CURSOR_RULE_MDC = f"""---
