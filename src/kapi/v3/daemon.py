@@ -1964,6 +1964,16 @@ def reconcile_goal(
     return {"goal_id": goal_id, "actions": actions}
 
 
+def _load_constraints_tail(store: Any, goal_id: str) -> str:
+    """Load <=500-token Working-State constraints tail for any worker prompt caller."""
+    try:
+        from . import constraints as _constraints
+        with store._tx() as conn:
+            return str(_constraints.render_constraints_tail(conn, goal_id).get("text") or "")
+    except Exception:
+        return ""
+
+
 def _build_worker_prompt(
     goal: dict[str, Any],
     task: dict[str, Any],
@@ -3984,15 +3994,6 @@ def run_tick(
         except Exception:
             warm_retry_strategy = "cold_forced"
 
-        _constraints_tail = ""
-        try:
-            from . import constraints as _constraints
-
-            with store._tx() as _cconn:
-                _constraints_tail = _constraints.render_constraints_tail(_cconn, goal_id)["text"]
-        except Exception:
-            _constraints_tail = ""
-
         prompt = _build_worker_prompt(
             goal,
             task,
@@ -4000,7 +4001,7 @@ def run_tick(
             prior_attempts=prior_attempts,
             adapter=gen_profile.adapter,
             scratch_dir=scratch_dir,
-            constraints_tail=_constraints_tail,
+            constraints_tail=_load_constraints_tail(store, goal_id),
         )
 
         if _has_wrapped_cycle(dispatch_fn):

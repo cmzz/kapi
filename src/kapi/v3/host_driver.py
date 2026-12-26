@@ -542,7 +542,8 @@ def checkout_task(
     falsified = store.list_evidence(goal_id, kind="falsified_route")
     prior = [a for a in store.list_task_attempts(task["task_id"]) if a["attempt_id"] != aid]
     base_prompt = _daemon._build_worker_prompt(
-        goal, task, falsified, prior_attempts=prior, adapter="cli", scratch_dir=scratch_dir
+        goal, task, falsified, prior_attempts=prior, adapter="cli", scratch_dir=scratch_dir,
+        constraints_tail=_daemon._load_constraints_tail(store, goal_id),
     )
     subagent_prompt = (
         f"{base_prompt}\n"

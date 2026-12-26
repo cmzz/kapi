@@ -152,7 +152,10 @@ def export_handoff(
             if actual_base != base:
                 raise ConflictError("handoff base changed")
             snapshot = contracts.expose_snapshot(goal["contract"], tree)
-            prompt = daemon._build_worker_prompt(goal, task, [], adapter="handoff")
+            prompt = daemon._build_worker_prompt(
+                goal, task, [], adapter="handoff",
+                constraints_tail=daemon._load_constraints_tail(store, goal_id),
+            )
             prompt += (
                 f"\nUse the public OpenSpec snapshot at {snapshot.relative_to(tree)}/manifest.json."
                 f"\nOnly edit these paths: {task['write_scopes']}. Leave edits here for Kapi."

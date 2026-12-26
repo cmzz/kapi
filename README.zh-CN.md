@@ -218,7 +218,7 @@ kapi goal from-spec --change add-export
 kapi goal from-spec --change add-export --yes
 
 # 运行中动态追加全局边界约束（<= 500 Token 尾注入，不破坏 KV Prefix Cache）
-kapi goal constrain add --goal-id "$GOAL_ID" --text "严格遵循 RFC 4180 转义，不得改动 v1 schema"
+kapi goal constrain add --goal-id "$GOAL_ID" --body "严格遵循 RFC 4180 转义，不得改动 v1 schema"
 
 # 多仓虚拟项目（非 Git 父目录包含多个仓库）
 kapi workspace init

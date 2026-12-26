@@ -400,6 +400,7 @@ def _build_orca_spec(
         falsified,
         prior_attempts=prior_attempts,
         adapter="cli",
+        constraints_tail=daemon._load_constraints_tail(store, goal["goal_id"]),
     )
     upstream = _upstream_commits_context(store, task)
     lines = [

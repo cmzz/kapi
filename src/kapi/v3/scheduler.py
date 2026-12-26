@@ -137,6 +137,7 @@ def _run_local_attempt_worker(
             prior_attempts=prior_attempts,
             adapter=gen_profile.adapter,
             scratch_dir=scratch_dir,
+            constraints_tail=_daemon._load_constraints_tail(store, goal_id),
         )
 
         if _daemon._has_wrapped_cycle(dispatch_fn):

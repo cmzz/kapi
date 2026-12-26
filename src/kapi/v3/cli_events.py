@@ -246,16 +246,32 @@ _CODEX_WARNING_ALLOWED_KEYS: frozenset[str] = frozenset({"type", "message", "thr
 
 
 def _is_codex_nonfatal_config_warning(protocol: str, kind: str | None, event: dict[str, Any]) -> bool:
-    """Return True ONLY for pure codex-cli startup config-deprecation warnings wrapped as `type: 'error'`.
+    """Return True ONLY for pure codex-cli startup config-deprecation warnings wrapped as `type: 'error'`
+    or `type: 'item.completed'` with `item.type == 'error'` (codex-cli 0.179+).
 
     Rejects any event carrying structured error/status/result/billing fields, duplicate keys,
     provider failure signatures, or non-matching leading text so real errors always fail closed.
     """
-    if protocol != "codex" or kind != "error":
+    if protocol != "codex":
         return False
     if event.get("_json_dup_conflict") or event.get("_json_dup_keys"):
         return False
-    if not set(event.keys()).issubset(_CODEX_WARNING_ALLOWED_KEYS):
+    target = event
+    if kind == "item.completed":
+        if not set(event.keys()).issubset({"type", "item", "thread_id", "session_id", "timestamp"}):
+            return False
+        item = event.get("item")
+        if not isinstance(item, dict) or item.get("_json_dup_conflict") or item.get("_json_dup_keys"):
+            return False
+        if item.get("type") != "error" or not set(item.keys()).issubset({"id", "type", "message", "severity"}):
+            return False
+        if "severity" in item and str(item.get("severity") or "").strip().lower() != "warning":
+            return False
+        target = item
+    elif kind == "error":
+        if not set(event.keys()).issubset(_CODEX_WARNING_ALLOWED_KEYS):
+            return False
+    else:
         return False
     for sk in ("type", "thread_id", "session_id"):
         if sk in event and not isinstance(event[sk], str):
@@ -266,7 +282,7 @@ def _is_codex_nonfatal_config_warning(protocol: str, kind: str | None, event: di
             return False
     if event_carries_billing_fields(event) or _record_has_http_failure_status(event):
         return False
-    msg = event.get("message")
+    msg = target.get("message")
     if not isinstance(msg, str) or not msg.strip():
         return False
     if classify_provider_failure_text(msg):

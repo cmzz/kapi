@@ -218,7 +218,7 @@ kapi goal from-spec --change add-export
 kapi goal from-spec --change add-export --yes
 
 # Add a working-state constraint mid-goal (tail-injected, <= 500 tokens, zero prefix-cache bust)
-kapi goal constrain add --goal-id "$GOAL_ID" --text "Keep CSV escaping strictly RFC 4180; never touch v1 schema"
+kapi goal constrain add --goal-id "$GOAL_ID" --body "Keep CSV escaping strictly RFC 4180; never touch v1 schema"
 
 # Multi-repo virtual project (non-Git parent folder containing multiple repos)
 kapi workspace init

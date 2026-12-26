@@ -553,4 +553,45 @@ def test_codex_round2_final_3_p1_regressions(tmp_path: Path) -> None:
     assert res2.actual_usd is None and res2.usage_source == "unknown"
 
 
+def test_live_e2e_caught_regressions_codex_0179_warning_and_host_driver_constraints(tmp_path: Path) -> None:
+    """Regressions caught by real live E2E testing:
+    1) codex-cli 0.179+ wraps startup config-deprecation warnings inside item.completed(item.type='error')
+       while real item.completed error frames MUST still fail closed.
+    2) host_driver (kapi task checkout) MUST inject active Working-State constraints into subagent_prompt.
+    """
+    from kapi.v3 import cli_events as _ce
+    from kapi.v3 import host_driver as _hd
+
+    # 1a. Non-fatal codex 0.179 config deprecation warning inside item.completed must NOT fail decode
+    ok_stream = "\n".join([
+        json.dumps({"type": "thread.started", "thread_id": "t-1"}),
+        json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error", "severity": "warning", "message": "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (~/.codex/config.toml): `disable_response_storage` is ignored."}}),
+        json.dumps({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "OK"}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 5}}),
+    ])
+    dec_ok = _ce.decode("codex", ok_stream)
+    assert not dec_ok.failure and dec_ok.output == "OK"
+
+    # 1b. Real error inside item.completed MUST still fail closed!
+    bad_stream = "\n".join([
+        json.dumps({"type": "thread.started", "thread_id": "t-2"}),
+        json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": "API request failed: model overloaded"}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 5}}),
+    ])
+    dec_bad = _ce.decode("codex", bad_stream)
+    assert bool(dec_bad.failure)
+
+    # 2. host_driver checkout injects active constraints into subagent_prompt
+    st, goal, _ = _setup_goal(tmp_path)
+    gid = goal["goal_id"]
+    st.add_task(gid, subject="T1", description="Task 1", write_scopes=["a.py"])
+    with st._tx() as conn:
+        conn.execute("UPDATE goals SET contract_json = '{}', start_key = 'sk-hd' WHERE goal_id = ?", (gid,))
+    st.add_constraint(gid, body="Live-E2E-Constraint-Rule-42")
+    chk = _hd.checkout_task(st, gid, caller_host="agy")
+    assert chk["ok"] is True
+    assert "Live-E2E-Constraint-Rule-42" in chk["subagent_prompt"]
+
+
+
 
