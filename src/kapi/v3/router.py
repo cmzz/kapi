@@ -940,6 +940,8 @@ def dispatch_profile(
     attempt_id: str = "",
     session_path: Path | None = None,
     scratch_dir: Path | None = None,
+    resume_session_id: str | None = None,
+    retry_strategy: str | None = None,
 ) -> ExecutionResult:
     """Execute a prompt against either a CLI coding tool or an OpenAI-compatible HTTP endpoint."""
     role = "worker" if enable_tools else "planner"
@@ -964,6 +966,8 @@ def dispatch_profile(
             runner=runner,
             max_budget_usd=max_budget_usd,
             scratch_dir=scratch_dir,
+            resume_session_id=resume_session_id,
+            retry_strategy=retry_strategy,
         )
     if profile.adapter == "openai_compat":
         return _dispatch_openai_compat(
@@ -1202,6 +1206,8 @@ def _dispatch_cli(
     progress_callback: Callable[[], bool] | None = None,
     max_budget_usd: float | None = None,
     scratch_dir: Path | None = None,
+    resume_session_id: str | None = None,
+    retry_strategy: str | None = None,
 ) -> ExecutionResult:
     if not profile.cli_bin:
         raise RouterError(f"profile {profile.name!r} missing cli_bin")
@@ -1210,6 +1216,14 @@ def _dispatch_cli(
     if protocol in _HELP_REQUIRED and protocol != "dsh" and not _model_args(profile.cli_args):
         offset = 2 if protocol in ("codex", "opencode") else 1
         cmd[offset:offset] = ["--model", profile.model]
+    if resume_session_id and retry_strategy == "warm_resume":
+        if protocol == "claude" and "--resume" not in cmd:
+            cmd[1:1] = ["--resume", resume_session_id]
+        elif protocol == "codex" and len(cmd) >= 2 and cmd[1] == "exec" and "resume" not in cmd[2:4]:
+            cmd[2:2] = ["resume", resume_session_id]
+        elif protocol in ("agy", "mcode") and "--resume" not in cmd:
+            idx = cmd.index("--print") if "--print" in cmd else 1
+            cmd[idx:idx] = ["--resume", resume_session_id]
     if protocol == "codex":
         from ..engines import codex_disable_mcp_args
 

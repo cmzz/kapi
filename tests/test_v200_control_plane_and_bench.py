@@ -457,3 +457,100 @@ def test_codex_audit_p1_regressions_quota_reserve_requeue_pagination_and_rpc(
             assert any(t.startswith(f"writer32_{aux_tbl}_") for t in trigs), f"missing writer32 triggers on {aux_tbl}"
 
 
+def test_codex_round2_final_3_p1_regressions(tmp_path: Path) -> None:
+    """Verify P1-03 (sibling renew/commit), P1-06 (dispatch_profile warm resume & no self-parent), P1-07 (contradictory 429 usage)."""
+    import hashlib
+    import io
+    import urllib.error
+    from kapi.v3 import router as _r
+    from kapi.v3 import tool_free as _tf
+    from kapi.v3 import providers as _prov
+
+    # --- P1-03: Sibling renew_lease & external record_attempt_committed survive task-scoped approval on another task ---
+    st, goal, _ = _setup_goal(tmp_path)
+    gid = goal["goal_id"]
+    t_a = st.add_task(gid, subject="T-A", description="A", write_scopes=["a.py"])["task_id"]
+    t_b = st.add_task(gid, subject="T-B", description="B", write_scopes=["b.py"])["task_id"]
+    with st._tx() as conn:
+        conn.execute("UPDATE goals SET contract_json = '{}', start_key = 'sk-p103' WHERE goal_id = ?", (gid,))
+    att_b = st.reserve_attempt(goal_id=gid, task_id=t_b, provider="codex", model="m", estimated_max_usd=0.1, lease_ttl_sec=60.0)
+    st.mark_attempt_running(att_b["attempt_id"], att_b["lease_token"])
+    with st._tx() as conn:
+        conn.execute("UPDATE attempts SET external_kind='orca', dispatch_deadline=lease_expires_at+600 WHERE attempt_id=?", (att_b["attempt_id"],))
+    st.block_task_locally(gid, t_a, kind="task_decision", title="Clarify T-A")
+    # Sibling t_b can renew lease AND commit external attempt despite t_a pending task approval
+    prog = hashlib.sha256(b"progress-1").hexdigest()
+    renewed = st.renew_lease(att_b["attempt_id"], att_b["lease_token"], extend_sec=300.0, progress_digest=prog)
+    assert renewed["attempt_id"] == att_b["attempt_id"]
+    committed = st.record_attempt_committed(
+        attempt_id=att_b["attempt_id"],
+        lease_token=att_b["lease_token"],
+        candidate_commit="a" * 40,
+        artifact_hash="b" * 64,
+        actual_usd=0.05,
+        usage_source="reported",
+    )
+    assert committed["status"] == "committed"
+
+    # --- P1-06: default dispatch_profile forwards warm resume flags & Attempt 1 has no self-parenting ---
+    seen_cmds: list[list[str]] = []
+    def _fake_runner(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, '{"type":"result","result":"ok"}\n', "")
+    p_claude = _r.ModelProfile(name="claude", vendor="anthropic", tier="standard", input_usd_per_1m=3.0, output_usd_per_1m=15.0, adapter="cli", model="sonnet", cli_bin="claude", cli_args=("-p",))
+    _r.dispatch_profile(
+        p_claude, prompt="hi", cwd=tmp_path, runner=_fake_runner,
+        resume_session_id="sess-xyz", retry_strategy="warm_resume",
+    )
+    assert seen_cmds and "--resume" in seen_cmds[0] and "sess-xyz" in seen_cmds[0]
+
+    p_codex = _r.ModelProfile(name="codex", vendor="openai", tier="standard", input_usd_per_1m=2.0, output_usd_per_1m=8.0, adapter="cli", model="gpt-5", cli_bin="codex", cli_args=("exec", "-c", 'model_reasoning_effort="high"', "-"))
+    _r.dispatch_profile(
+        p_codex, prompt="hi", cwd=tmp_path, runner=_fake_runner,
+        resume_session_id="thr-999", retry_strategy="warm_resume",
+    )
+    assert len(seen_cmds) == 2 and seen_cmds[1][1:4] == ["exec", "resume", "thr-999"]
+
+    with st._tx() as conn:
+        _prov.record_provider_session(
+            conn, goal_id=gid, task_id=t_a, attempt_id="att-init",
+            provider="claude", provider_instance="inst1", native_session_id="s1",
+            native_turn_id="t1", parent_attempt_id="", goal_revision=1,
+            base_commit="abc", worktree_identity=f"{gid}:{t_a}",
+            permission_fingerprint="auto", model_identity="claude:sonnet",
+        )
+        prior = _prov.latest_provider_session(conn, goal_id=gid, task_id=t_a)
+    assert prior is not None and prior["parent_attempt_id"] == ""
+    dec = _prov.evaluate_warm_retry_eligibility(
+        prior,
+        current_context={
+            "provider_instance": "inst1", "parent_attempt_id": "att-init",
+            "goal_revision": 1, "base_commit": "abc",
+            "worktree_identity": f"{gid}:{t_a}", "permission_fingerprint": "auto",
+            "model_identity": "claude:sonnet",
+        },
+    )
+    assert dec.eligible and dec.strategy == "warm_resume"
+
+    # --- P1-07: HTTP 429 with contradictory/zero-cost non-empty usage never settles $0.00 ---
+    p_http = _r.ModelProfile(
+        name="deepseek", vendor="deepseek", tier="standard", adapter="openai_compat", model="deepseek-chat",
+        base_url="https://api.example.com/v1", api_key_env="",
+        input_usd_per_1m=1.0, output_usd_per_1m=2.0, cached_input_usd_per_1m=0.5,
+    )
+    def _opener_contradictory(req, timeout=30):
+        body = json.dumps({"error": "rate_limit", "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 1000}}).encode()
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+    res1 = _tf.dispatch_tool_free_openai_compat(p_http, prompt="hi", cwd=tmp_path, timeout_sec=10, http_opener=_opener_contradictory)
+    assert not res1.pre_inference_auth_failure
+    assert res1.actual_usd is None or res1.actual_usd > 0.0
+
+    def _opener_zero_nonempty(req, timeout=30):
+        body = json.dumps({"error": "rate_limit", "usage": {"prompt_tokens": 0, "completion_tokens": 0}}).encode()
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+    res2 = _tf.dispatch_tool_free_openai_compat(p_http, prompt="hi", cwd=tmp_path, timeout_sec=10, http_opener=_opener_zero_nonempty)
+    assert not res2.pre_inference_auth_failure
+    assert res2.actual_usd is None and res2.usage_source == "unknown"
+
+
+

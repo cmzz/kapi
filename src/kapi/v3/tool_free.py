@@ -67,6 +67,9 @@ def _parse_usage(
     )
 
     if prompt_tok is not None and comp_tok is not None:
+        if cached_tok > prompt_tok:
+            floor_usd = round(((max(prompt_tok, cached_tok) + comp_tok) / 1_000_000.0) * max_rate, 6)
+            return prompt_tok, comp_tok, cached_tok, None, floor_usd
         cached_clamped = min(cached_tok, prompt_tok)
         base_usd = estimate_cost_usd(
             profile, prompt_tok, comp_tok, cached_input_tokens=cached_clamped
@@ -294,6 +297,8 @@ def dispatch_tool_free_openai_compat(
                         profile, raw_usage, estimate_cost_usd=_r.estimate_cost_usd
                     )
                     err_cost = exact_u if exact_u is not None else (err_floor if err_floor > 0 else None)
+                    if err_has_any_usage and (err_cost is None or err_cost <= 0.0):
+                        err_cost = None
         except Exception:
             pass
         err_text = err_bytes.decode("utf-8", errors="replace")

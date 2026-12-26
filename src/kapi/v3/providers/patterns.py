@@ -306,7 +306,7 @@ def evaluate_warm_retry_eligibility(
 
     mismatches: list[str] = []
     # Required non-empty identity fields on prior session
-    for req_field in ("provider_instance", "native_session_id", "native_turn_id", "parent_attempt_id"):
+    for req_field in ("provider_instance", "native_session_id", "native_turn_id", "attempt_id"):
         if not str(prior.get(req_field) or "").strip():
             mismatches.append(f"missing_prior:{req_field}")
 
@@ -326,7 +326,7 @@ def evaluate_warm_retry_eligibility(
 
     expected_parent = str(current_context.get("parent_attempt_id") or "").strip()
     prior_attempt = str(prior.get("attempt_id") or "").strip()
-    if expected_parent and prior_attempt and expected_parent != prior_attempt:
+    if not expected_parent or (prior_attempt and expected_parent != prior_attempt):
         mismatches.append("parent_attempt_id")
 
     if mismatches:

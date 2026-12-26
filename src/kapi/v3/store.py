@@ -2093,6 +2093,12 @@ class KapiStore:
             raise ValueError("invalid lease extension")
         with self._tx() as conn:
             now = _utc_now()
+            existing = conn.execute(
+                "SELECT goal_id, task_id FROM attempts WHERE attempt_id=? AND lease_token=?",
+                (attempt_id, lease_token),
+            ).fetchone()
+            if existing is None or self._pending_approval(conn, existing["goal_id"], task_id=existing["task_id"]):
+                raise ConflictError(f"lease stale, unchanged progress, or deadline reached: {attempt_id}")
             cur = conn.execute(
                 """
                 UPDATE attempts
@@ -2102,8 +2108,6 @@ class KapiStore:
                   AND progress_digest IS NOT ?
                   AND EXISTS (SELECT 1 FROM goals WHERE goal_id=attempts.goal_id
                      AND revision=attempts.goal_revision AND phase='active' AND wait_id IS NULL)
-                  AND NOT EXISTS (SELECT 1 FROM human_approvals
-                     WHERE goal_id=attempts.goal_id AND status='pending')
                 """,
                 (now + extend_sec, progress_digest, now, attempt_id, lease_token,
                  now, now + extend_sec, progress_digest),
@@ -2133,6 +2137,12 @@ class KapiStore:
             raise ValueError("invalid lease extension (must be in (0, 86400])")
         with self._tx() as conn:
             now = _utc_now()
+            existing = conn.execute(
+                "SELECT goal_id, task_id FROM attempts WHERE attempt_id=? AND lease_token=?",
+                (attempt_id, lease_token),
+            ).fetchone()
+            if existing is None or self._pending_approval(conn, existing["goal_id"], task_id=existing["task_id"]):
+                raise ConflictError(f"host_native lease cannot be reclaimed for {attempt_id}")
             new_exp = now + float(extend_sec)
             new_dl = now + max(float(extend_sec) * 2.0, float(extend_sec) + 600.0)
             cur = conn.execute(
@@ -2156,10 +2166,6 @@ class KapiStore:
                       WHERE task_id = attempts.task_id
                         AND status = 'in_progress'
                         AND owner_attempt_id = attempts.attempt_id
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM human_approvals
-                      WHERE goal_id = attempts.goal_id AND status = 'pending'
                   )
                 """,
                 (new_exp, new_dl, now, attempt_id, lease_token),
@@ -2267,12 +2273,13 @@ class KapiStore:
 
             from . import external_backend as _ext_backend
 
-            if _ext_backend.is_external_kind(row["external_kind"]) and not conn.execute(
-                """SELECT 1 FROM goals WHERE goal_id=? AND phase='active' AND revision=?
-                   AND wait_kind IS NULL AND NOT EXISTS (SELECT 1 FROM human_approvals
-                       WHERE goal_id=? AND status='pending')""",
-                (row["goal_id"], row["goal_revision"], row["goal_id"]),
-            ).fetchone():
+            if _ext_backend.is_external_kind(row["external_kind"]) and (
+                not conn.execute(
+                    "SELECT 1 FROM goals WHERE goal_id=? AND phase='active' AND revision=? AND wait_kind IS NULL",
+                    (row["goal_id"], row["goal_revision"]),
+                ).fetchone()
+                or self._pending_approval(conn, row["goal_id"], task_id=row["task_id"])
+            ):
                 raise ConflictError(f"external dispatch revoked for {attempt_id}")
             if allow_expired_recovery:
                 if row["actual_usd"] is not None:

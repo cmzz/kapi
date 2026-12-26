@@ -4060,10 +4060,14 @@ def run_tick(
         if thread:
             from . import external
             dispatch_kwargs.update(attempt_id=aid,session_path=external.session_path(store,aid))
+        executed_retry_strategy = "cold_control" if warm_retry_strategy == "cold_control" else "cold_forced"
         if warm_native_session_id and _dispatch_accepts_kw(dispatch_fn, "resume_session_id"):
-            dispatch_kwargs["resume_session_id"] = warm_native_session_id
+            _proto_supports_warm = gen_profile.adapter == "cli" and _router._protocol(gen_profile) in ("claude", "codex", "agy", "mcode")
+            if _proto_supports_warm or getattr(dispatch_fn, "func", dispatch_fn) is not _router.dispatch_profile:
+                dispatch_kwargs["resume_session_id"] = warm_native_session_id
+                executed_retry_strategy = warm_retry_strategy
         if _dispatch_accepts_kw(dispatch_fn, "retry_strategy"):
-            dispatch_kwargs["retry_strategy"] = warm_retry_strategy
+            dispatch_kwargs["retry_strategy"] = executed_retry_strategy
         if can_observe and base_sha:
             dispatch_kwargs["progress_callback"] = _progress_callback(
                 store, attempt, exec_cwd, base_sha, window
@@ -4375,13 +4379,13 @@ def run_tick(
                         provider_instance=_router.profile_fingerprint(gen_profile)[:16],
                         native_session_id=str(exec_res.session_id),
                         native_turn_id=f"turn-{aid}",
-                        parent_attempt_id=warm_parent_attempt_id or str(aid),
+                        parent_attempt_id=warm_parent_attempt_id,
                         goal_revision=int(goal.get("revision") or 1),
                         base_commit=str(base_sha),
                         worktree_identity=task_worktree_identity,
                         permission_fingerprint=str(gen_profile.tool_mode),
                         model_identity=_router.canonical_profile_identity(gen_profile),
-                        retry_strategy=warm_retry_strategy,
+                        retry_strategy=executed_retry_strategy,
                         status="failed",
                     )
 
