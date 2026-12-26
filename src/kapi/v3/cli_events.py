@@ -461,16 +461,20 @@ def _extract_structured_error_text(*records: Any, include_result_fields: bool = 
 _RESET_KEYS = ("resetAt", "reset_at", "resetsAt", "resets_at", "quota_reset_at")
 
 
-def _valid_reset_ts(rec: Any) -> float | None:
+def _valid_reset_ts(rec: Any, *, in_window_only: bool = False) -> float | None:
     if not isinstance(rec, dict):
         return None
-    from .providers.patterns import _parse_reset_timestamp
+    from .providers.patterns import MAX_AUTO_QUOTA_WAIT_SEC, _parse_reset_timestamp
+    now = time.time()
+    fallback: float | None = None
     for c in (rec, rec.get("error"), rec.get("item"), rec.get("data")):
         if isinstance(c, dict):
             for k in _RESET_KEYS:
                 if k in c and (ts := _parse_reset_timestamp(c[k])) is not None:
-                    return ts
-    return None
+                    if 0 < ts - now <= MAX_AUTO_QUOTA_WAIT_SEC:
+                        return ts
+                    fallback = fallback or ts
+    return None if in_window_only else fallback
 
 
 def _has_quota_code(rec: Any) -> bool:
@@ -481,14 +485,15 @@ def _has_quota_code(rec: Any) -> bool:
 
 
 def _extract_usage_limit_payload(*records: Any) -> dict[str, Any] | None:
-    """Preserve complete structured quota/resetAt envelopes, preferring one with a valid reset timestamp."""
+    """Preserve complete structured quota/resetAt envelopes, preferring one with an eligible reset timestamp."""
     _KEYS = (*_RESET_KEYS, "usage_limit", "usage_limit_reached", "retry_after")
     best: dict[str, Any] | None = None
     for rec in records:
         if isinstance(rec, dict) and (_has_quota_code(rec) or any(isinstance(c, dict) and any(k in c for k in _KEYS) for c in (rec, rec.get("error"), rec.get("item"), rec.get("data")))):
-            if _valid_reset_ts(rec) is not None:
+            if _valid_reset_ts(rec, in_window_only=True) is not None:
                 return dict(rec)
-            best = best or dict(rec)
+            if best is None or (_valid_reset_ts(best) is None and _valid_reset_ts(rec) is not None):
+                best = dict(rec)
     return best
 
 
@@ -500,8 +505,9 @@ def _assign_reply_failure(reply: Reply, *records: Any, include_result_fields: bo
             reply.usage_limit_event = ul_ev
         else:
             base = ul_ev if (not _has_quota_code(prev) and _has_quota_code(ul_ev)) else prev
-            ts = _valid_reset_ts(base) or _valid_reset_ts(prev) or _valid_reset_ts(ul_ev)
-            reply.usage_limit_event = {**base, "resetAt": ts} if (ts is not None and _valid_reset_ts(base) is None) else dict(base)
+            in_win = _valid_reset_ts(base, in_window_only=True) or _valid_reset_ts(prev, in_window_only=True) or _valid_reset_ts(ul_ev, in_window_only=True)
+            ts = in_win if in_win is not None else (_valid_reset_ts(base) or _valid_reset_ts(prev) or _valid_reset_ts(ul_ev))
+            reply.usage_limit_event = {**base, "resetAt": ts} if (ts is not None and _valid_reset_ts(base, in_window_only=True) is None) else dict(base)
     classified = classify_provider_failure_text(
         _extract_structured_error_text(*records, include_result_fields=include_result_fields)
     )

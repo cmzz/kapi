@@ -774,6 +774,17 @@ def test_pass2_self_review_regressions_warm_retry_turn_id_quota_and_atomic_swap(
     assert dec_ra.usage_limit_event is not None
     ul_ra = _prov.classify_usage_limit(dec_ra.failure, payload=dec_ra.usage_limit_event)
     assert ul_ra.auto_resumable is True and ul_ra.reset_at == float(future_reset)
+    # Unquoted numeric overflow, scientific overflow, and expired first resetAt followed by valid in-window resetAt
+    for raw_ev1 in (
+        f'{{"type":"error","error":{{"code":"usage_limit_reached","resetAt":{"9"*320}}}}}',
+        '{"type":"error","error":{"code":"usage_limit_reached","resetAt":1e500}}',
+        f'{{"type":"error","error":{{"code":"usage_limit_reached","resetAt":{int(time.time()) - 60}}}}}',
+    ):
+        ov_stream = raw_ev1 + "\n" + json.dumps({"type": "turn.failed", "data": {"resetAt": future_reset}}) + "\n"
+        dec_ov = _ce.decode("codex", ov_stream)
+        ul_ov = _prov.classify_usage_limit(dec_ov.failure, payload=dec_ov.usage_limit_event)
+        assert ul_ov.auto_resumable is True and ul_ov.reset_at == float(future_reset), (raw_ev1[:60], ul_ov)
+
     assert _prov.classify_usage_limit("err", payload={"code": "usage_limit_reached", "resetAt": float("inf")}).auto_resumable is False
 
     # 2b. CodexWorker.build_fork_argv preserves --sandbox workspace-write BEFORE fork
