@@ -4265,6 +4265,8 @@ def run_tick(
         # A T3 run needs a confirmed successful reply. A commit made before
         # failure cannot substitute for it, even when that commit passes Oracle.
         if was_preflight_skip or (thread and not exec_res.ok):
+            if thread and not was_preflight_skip:
+                _record_warm_session(store, goal, task, aid, gen_profile, str(base_sha), task_worktree_identity, warm_parent_attempt_id, getattr(exec_res, "actual_retry_strategy", "") or executed_retry_strategy, exec_res, "failed")
             reason = "preflight_skipped" if was_preflight_skip else "thread_failed"
             fail_reason_str = (
                 f"preflight_skipped:{exec_res.error}"

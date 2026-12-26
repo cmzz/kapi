@@ -502,6 +502,22 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     assert _wiring.wire_hosts(home=dup_home, repo_root=dup_repo, hosts=["t3", "t3"], apply=True, undo=True)["ok"] is True
     assert not (dup_repo / "AGENTS.md").exists()
 
+    # Symlinked root, FIFO target, and post-apply customized kapi MCP entry MUST all fail preflight with zero writes!
+    real_root = tmp_path / "real_root"
+    real_root.mkdir()
+    sym_root = tmp_path / "sym_root"
+    sym_root.symlink_to(real_root)
+    assert _wiring.wire_hosts(home=sym_root, hosts=["t3"], apply=True)["ok"] is False
+    fifo_home = tmp_path / "fifo_home"
+    (fifo_home / ".cursor").mkdir(parents=True)
+    os.mkfifo(fifo_home / ".cursor" / "mcp.json")
+    assert _wiring.wire_hosts(home=fifo_home, hosts=["cursor"], apply=True)["ok"] is False
+    cust_home = tmp_path / "cust_home"
+    assert _wiring.wire_hosts(home=cust_home, hosts=["cursor"], apply=True)["ok"] is True
+    (cust_home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {"kapi": {"command": "/my/custom/kapi"}}}), encoding="utf-8")
+    assert _wiring.wire_hosts(home=cust_home, hosts=["cursor"], apply=True)["ok"] is False
+    assert json.loads((cust_home / ".cursor" / "mcp.json").read_text())["mcpServers"]["kapi"]["command"] == "/my/custom/kapi"
+
     # Apply -> delete target -> reapply -> undo MUST NOT resurrect deleted pre-existing file!
     del_home = tmp_path / "del_home"
     del_repo = tmp_path / "del_repo"

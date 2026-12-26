@@ -351,6 +351,8 @@ def _run_local_attempt_worker(
 
         # A T3 run needs a confirmed successful reply. A commit made before failure cannot substitute for it.
         if was_preflight_skip or (thread and not exec_res.ok):
+            if thread and not was_preflight_skip:
+                _daemon._record_warm_session(store, goal_snapshot, task, aid, gen_profile, str(base_sha), wt_id, warm_parent, getattr(exec_res, "actual_retry_strategy", "") or exec_strategy, exec_res, "failed")
             reason_tag = "preflight_skipped" if was_preflight_skip else "thread_failed"
             fail_reason_str = (
                 f"preflight_skipped:{exec_res.error}"

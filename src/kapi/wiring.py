@@ -1,17 +1,6 @@
-"""Explicit, opt-in, ownership-tracked, byte-exact reversible IDE discovery wiring (`kapi doctor --wire`).
-
-Defaults to dry-run; `--apply` is idempotent and refuses to clobber unmanaged user assets;
-`--undo` restores exact prior bytes when unmodified after apply, and strips ONLY Kapi's
-managed block/entry/files while preserving any post-apply user edits or additions.
-"""
-
+"""Explicit, opt-in, ownership-tracked, byte-exact reversible IDE discovery wiring (`kapi doctor --wire`)."""
 from __future__ import annotations
-
-import base64
-import hashlib
-import json
-import os
-import shutil
+import base64, hashlib, json, os, shutil, stat as _stat
 from pathlib import Path
 from typing import Any, Callable
 
@@ -78,6 +67,13 @@ def _strip_block_only(text: str) -> str:
     return (before + "\n\n" + after) if (before and after) else ((before + after + "\n") if (before or after) else "")
 
 
+def _is_non_regular_existing(p: Path) -> bool:
+    try:
+        return not _stat.S_ISREG(p.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def _bad_dir_chain(root: Path, leaf_dir: Path) -> str:
     cur, chain = leaf_dir, []
     while True:
@@ -85,13 +81,13 @@ def _bad_dir_chain(root: Path, leaf_dir: Path) -> str:
         if cur == root or cur.parent == cur: break
         cur = cur.parent
     for p in reversed(chain):
-        if p != root and (p.is_symlink() or (p.exists() and not p.is_dir())):
+        if p.is_symlink() or (p.exists() and not p.is_dir()):
             return "conflict_invalid_parent_directory"
     return ""
 
 
 def _bad_file_target(path: Path, *, root: Path | None = None) -> str:
-    if path.is_symlink() or path.is_dir():
+    if _is_non_regular_existing(path):
         return "conflict_non_regular_file_target"
     return _bad_dir_chain(root, path.parent) if root is not None else ("conflict_non_directory_parent" if (path.parent.is_symlink() or (path.parent.exists() and not path.parent.is_dir())) else "")
 
@@ -202,7 +198,7 @@ def _merge_cursor_mcp(mcp_path: Path, state: dict[str, Any], *, apply: bool, und
         data["mcpServers"] = servers
     if not isinstance(servers, dict):
         return {"path": key, "action": "upsert_cursor_mcp", "changed": False, "error": "invalid_mcpServers"}
-    if "kapi" in servers and servers["kapi"] != desired and key not in state.get("cursor_mcp", {}):
+    if "kapi" in servers and servers["kapi"] != desired:
         return {"path": key, "action": "upsert_cursor_mcp", "changed": False, "error": "conflict_unmanaged_kapi_mcp_entry"}
     changed = (not existed) or (servers.get("kapi") != desired)
     if changed and apply:
@@ -240,7 +236,7 @@ def _sync_cursor_skills(
         bad_tree = (
             dst.is_symlink() or (dst.exists() and not dst.is_dir())
             or (dst / "references").is_symlink() or ((dst / "references").exists() and not (dst / "references").is_dir())
-            or any((dst / r).is_symlink() or (dst / r).is_dir() for r in req_keys)
+            or any(_is_non_regular_existing(dst / r) for r in req_keys)
         )
         if undo:
             rec = state.get("cursor_skills", {}).get(key)
@@ -304,29 +300,16 @@ def _sync_cursor_skills(
 
 
 def _has_global_mcp_entry(path: Path, key: str = "kapi") -> bool:
-    if not path.is_file():
-        return False
+    if not path.is_file(): return False
     try:
         raw = path.read_text(encoding="utf-8")
-        if path.suffix == ".toml":
-            return f"[mcp_servers.{key}]" in raw or f'[mcp_servers."{key}"]' in raw
+        if path.suffix == ".toml": return f"[mcp_servers.{key}]" in raw or f'[mcp_servers."{key}"]' in raw
         data = json.loads(raw)
-        servers = data.get("mcpServers") if isinstance(data, dict) else None
-        return isinstance(servers, dict) and key in servers
+        return isinstance(data, dict) and isinstance(data.get("mcpServers"), dict) and key in data["mcpServers"]
     except Exception:
         return False
 
-
-def wire_hosts(
-    *,
-    home: Path,
-    repo_root: Path | None = None,
-    hosts: list[str] | None = None,
-    apply: bool = False,
-    undo: bool = False,
-    which: Callable[[str], str | None] = shutil.which,
-    plugin_root: Path | None = None,
-) -> dict[str, Any]:
+def wire_hosts(*, home: Path, repo_root: Path | None = None, hosts: list[str] | None = None, apply: bool = False, undo: bool = False, which: Callable[[str], str | None] = shutil.which, plugin_root: Path | None = None) -> dict[str, Any]:
     """Plan, apply, or undo bidirectional Kapi discovery across selected hosts."""
     selected = list(dict.fromkeys(h.strip().lower() for h in (hosts or list(ALL_HOSTS)) if h.strip()))
     unknown = [h for h in selected if h not in ALL_HOSTS]
