@@ -1,7 +1,7 @@
 {
   "name": "kapi",
-  "version": "1.5.1",
-  "description": "Zero-trust agent harness for Kimi Code: dual-loop spec & code verification, 6-stage durable goals, Orca multi-harness parallelism, and evidence-gated self-evolution.",
+  "version": "2.0.0",
+  "description": "Zero-trust Meta-Harness for Kimi Code: dual-loop spec & code verification, durable goals, 6 first-class native coding clients, federated decision hub, and deterministic check ratchet.",
   "author": {
     "name": "Kapi Contributors"
   },
@@ -10,8 +10,8 @@
   "license": "MIT",
   "interface": {
     "displayName": "Kapi",
-    "shortDescription": "Zero-trust agent harness & independent verification in Kimi Code",
-    "longDescription": "Dual-loop spec and code verification, 6-stage durable goals, isolated worktrees, Orca multi-harness parallelism, and evidence-gated self-evolution natively in Kimi Code. Kimi-generated code and specs are reviewed independently.",
+    "shortDescription": "Zero-trust Meta-Harness & independent verification in Kimi Code",
+    "longDescription": "Dual-loop spec and code verification, durable goals, isolated worktrees, 6 native coding client providers, federated human decision hub, and deterministic check ratchet natively in Kimi Code. Kimi-generated code and specs are reviewed independently.",
     "developerName": "Kapi Contributors"
   },
   "skills": "./skills/",

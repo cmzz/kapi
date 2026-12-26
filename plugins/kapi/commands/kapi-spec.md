@@ -1,6 +1,6 @@
 ---
 name: kapi-spec
-description: 独立的 openspec change 生成入口。把一句话目标拆成一个完整的 openspec change（proposal/design/tasks/specs），并跑一道强制的独立语义评审 + 固定轮次上限的 fix 循环。不接管 /kapi-run 的 Step 2B；产出的 change 可被 /kapi-run <change-name> 直接消费。
+description: 独立的 openspec change 生成入口。把一句话目标拆成一个完整的 openspec change（proposal/design/tasks/specs），并跑一道强制的独立语义评审 + 固定轮次上限的 fix 循环。产出的 change 可直接被 `/kapi-goal`（`kapi goal from-spec --change <change-id>`）消费。
 category: Workflow
 tags: [harness, openspec, spec-review, autonomous]
 ---
@@ -9,15 +9,15 @@ tags: [harness, openspec, spec-review, autonomous]
 
 **输入（`/kapi-spec` 后的参数）**：一句话目标（如 `给认证模块加限流`），或一个已存在但需要补全/修复的 change-id。
 
-**模式标志（与 `/kapi-run` 同构）**：参数含 `--auto` → 全自主档；否则 → 交互档（关键闸口调用 `AskUserQuestion` 问用户）。判断逻辑与 `plugins/kapi/commands/kapi-run.md` 完全一致——参数含 `--auto` → 全自主档，否则 → 交互档，两处保持字面一致，用户不必记两套心智模型。
+**模式标志**：参数含 `--auto` → 全自主档；否则 → 交互档（关键闸口调用 `AskUserQuestion` 问用户）。
 
 **`--auto` 的硬规则**：auto 档下你**绝不调用 `AskUserQuestion`**，也**绝不调用 `kapi spec interrogate decide`**——即便模式盘问产出的开放问题数 `.open_questions > 0`，也跳过用户裁决步骤，直接进入 write 轮（write 轮读到未裁决的开放问题后按指令原样序列化进 design.md）。
 
 ---
 
-## 与 `/kapi-run` 的关系（非目标边界）
+## 与 `/kapi-goal` 的关系（非目标边界）
 
-本命令**不接管** `/kapi-run` Step 2B（自由目标拆解仍由 `/kapi-run` 主 session 自己完成）。`/kapi-spec` 是独立入口：跑完后产出一个通过语义评审的 openspec change，可直接喂给 `/kapi-run <change-name>` 走 implement→review→fix→archive。两条流水线的 findings/rubric 全程互不可见（见 `docs/principles.md` 不变量 1）。
+`/kapi-spec` 是独立规格前置入口：跑完后产出一个通过语义评审的 openspec change，可直接喂给 `/kapi-goal`（`kapi goal from-spec --change <change-id>`）进入隔离工作树与独立 Oracle 实施闭环。两条流水线的 findings/rubric 全程互不可见（见 `docs/principles.md` 不变量 1）。
 
 ---
 
@@ -185,8 +185,8 @@ done
 
 跑完后按最终状态分三种情况报告给用户，并附上 `openspec/changes/<id>/` 路径：
 
-- **`clean`**（`.ok == true` 且 `.blocking == 0`）：通过独立语义评审，可交给用户决定何时 `/kapi-run <change-id>`。
+- **`clean`**（`.ok == true` 且 `.blocking == 0`）：通过独立语义评审，可交给用户决定何时运行 `/kapi-goal`（`kapi goal from-spec --change <change-id>`）。
 - **`needs-user-decision`**（达 `max_rounds` 仍有 blocking）：附上尚存的 blocking findings 摘要。
 - **评审未完成**（`.ok == false` 且无 `gate_failed`，或 `gate_failed` 非空）：附上 `.error`/`.detail`/`.gate_failed`，说明这是环境/配置问题或 artifact 结构性硬伤，而非语义评审给出的结论——不要暗示 change 已"通过"或"未通过"评审。
 
-**不要**自动继续跑 `/kapi-run <change-id>`——由用户显式决定何时开始实施。
+**不要**自动继续跑 `/kapi-goal`——由用户显式决定何时开始实施。

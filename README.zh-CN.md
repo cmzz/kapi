@@ -6,11 +6,11 @@
 
 **把目标交给编程 Agent，用独立验收证明它真的做完了。**
 
-Kapi 是面向 AI 编程 Agent 的开源控制面与执行底座：写代码前先审规格，写代码时隔离工作树，交付前在干净检出上独立验收，只有经 A/B/C 试验证明有效的经验才进入自我进化。
+Kapi 是面向 AI 编程 Agent 的开源**零信任 Meta-Harness（外层工程质量控制面）**：内层编码完全放权给原生客户端（Antigravity、Codex、Claude Code、Orca、T3Code、MiniMax Code），外层由 Kapi 牢牢把住盲评规格、隔离工作树、干净检出独立验收、串行 Merge Queue、联邦人工决策中心与 0-Token 确定性检查棘轮。
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/version-1.5.1-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-2.0.0-2563eb" alt="Version"></a>
   <a href="#完整原生支持-orca"><img src="https://img.shields.io/badge/Orca-完整支持-0ea5e9" alt="Orca Support"></a>
   <a href="#双模式执行宿主原生-subagent--247-常驻抗合盖"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="Always-On 0 依赖"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -23,7 +23,7 @@ Kapi 是面向 AI 编程 Agent 的开源控制面与执行底座：写代码前�
   <a href="#完整原生支持-orca">Orca 支持</a> &nbsp;&nbsp;
   <a href="#自动探测-6-类环境与适配路线">6 类环境适配</a> &nbsp;&nbsp;
   <a href="#嵌套双层循环与-7-阶段闭环">系统架构</a> &nbsp;&nbsp;
-  <a href="#带对照组的自我进化">棘轮检查与进化</a> &nbsp;&nbsp;
+  <a href="#确定性检查棘轮">确定性检查棘轮</a> &nbsp;&nbsp;
   <a href="README.md">English</a>
 </p>
 
@@ -48,8 +48,8 @@ Kapi 是面向 AI 编程 Agent 的开源控制面与执行底座：写代码前�
       <sub>仓库外 <code>$KAPI_SCRATCH_DIR</code> + localhost 回环验完自动销毁；默认 <code>observe</code> 只记账预算不卡订阅干活。</sub>
     </td>
     <td align="left" width="25%" valign="top">
-      <b>确定性棘轮 + A/B/C</b><br>
-      <sub><code>kapi checks</code> 将每次 Review 缺陷沉淀为 0-Token 机械检查，外加可选 A/B/C 对照技能进化。</sub>
+      <b>6 大原生客户端 × 7 模式</b><br>
+      <sub>一等原生接入 AGY / Codex / Claude / Orca / T3Code / MiniMax Code（<code>mcode</code>），内置 Warm Retry、Git Checkpoint 与 0-Token <code>kapi checks</code>。</sub>
     </td>
   </tr>
 </table>
@@ -69,7 +69,7 @@ Kapi 是面向 AI 编程 Agent 的开源控制面与执行底座：写代码前�
 | **关窗崩溃丢状态** | 关掉终端或换宿主，进度全丢 | 内存态任务图一崩清零 | 目标、任务、租约、预算与回执全落本地 SQLite，单写者守护进程跨重启、跨宿主续跑。 |
 | **多端并行互相覆盖** | 手工来回切分支解冲突 | 并发写者静默引入回归 | 不相交 `write_scopes` 在独立工作树并行；合入段串行 rebase、复测并 CAS 晋升，冲突自动驱逐。 |
 | **费用失控 vs 订阅误卡** | 跑到限流且无消费账本 | 派发前无记账与对账 | 三档预算策略：默认 **`observe`**（只记录 token/费用、绝不阻断 coding plan 订阅干活）、**`soft`**（事后结算）与 **`hard`**（事前硬封顶）。 |
-| **玄学自我进化** | 把原始日志塞进 Prompt 碰运气 | 未验证记忆注入导致退化 | **项目检查棘轮（`kapi checks`）**把缺陷沉淀为 0-Token Red-Before-Green 机械检查；可选 `kapi learn` 经 A/B/C 对照放量 `SKILL.md` + `tool.json`。 |
+| **玄学自我进化** | 把原始日志塞进 Prompt 碰运气 | 未验证记忆注入导致退化 | **项目检查棘轮（`kapi checks`）**把缺陷沉淀为 0-Token Red-Before-Green 机械检查；**Working-State 约束账本（`kapi goal constrain`）**尾注入 `<= 500` token 规则且不破坏 KV Prefix Cache。 |
 
 Kapi 不是又一个编程 Agent，而是套在你现有工具外面的控制面与执行底座：Claude Code、Codex、OpenCode、Antigravity、Kimi Code、Qwen Code、Aider、Ollama 与 Orca 都能接入。
 
@@ -119,10 +119,10 @@ kapi goal env
 
 | 宿主 | 安装命令 | 入口 |
 | --- | --- | --- |
-| **Claude Code** | `claude plugin marketplace add "$(pwd)"` && `claude plugin install kapi@kapi --scope user` | `/kapi-goal`、`/kapi-run`、`/kapi-spec`、`/kapi-analyze` |
-| **Codex** | `codex plugin marketplace add "$(pwd)"` && `codex plugin add kapi@kapi` | `$kapi:kapi-goal`、`$kapi:kapi-run`、`$kapi:kapi-spec` |
+| **Claude Code** | `claude plugin marketplace add "$(pwd)"` && `claude plugin install kapi@kapi --scope user` | `/kapi-goal`、`/kapi-spec`、`/kapi-analyze` |
+| **Codex** | `codex plugin marketplace add "$(pwd)"` && `codex plugin add kapi@kapi` | `$kapi:kapi-goal`、`$kapi:kapi-spec`、`$kapi:kapi-analyze` |
 | **Antigravity** | `python3 scripts/build_goal_plugin.py --out "$DIR" && agy plugin install "$DIR"` | `kapi-goal` 技能 + Host-Native `kapi task` 原生并发子 Agent |
-| **Kimi Code** | `/plugins` -> 选择 `plugins/kapi` | `kapi-goal`、`kapi-run`、`kapi-spec` |
+| **Kimi Code** | `/plugins` -> 选择 `plugins/kapi` | `kapi-goal`、`kapi-spec`、`kapi-analyze` |
 | **Orca** | `kapi goal from-spec --change <id> --yes`（自动激活 `orca` + `observe`） | 多 Harness 可视化工作台与 `kapi goal attach --host orca` |
 | **手机 / Mac Mini** | `kapi serve --bind <Tailscale_IP> --port 8765 --init-token` | 认证移动控制面 + `kapi service install` 常驻守护 |
 
@@ -201,6 +201,7 @@ kapi task submit --goal-id "$GOAL_ID" --attempt-id "$ATTEMPT_ID" --lease-token "
 - **联邦人工决策中心（`kapi hub` / `kapi inbox`）**：聚合显式注册的本地库（`~/.kapi/hub.toml`，自动过滤 `/tmp` 与 `pytest-` 临时库）及远端节点（`~/.kapi/nodes.toml`），统一呈现 `NEEDS YOU` / `DELIVERED` / `RUNNING`。坚持**联邦只读、写回真源（Owner-Routed CAS）**：强校验 `expected_revision`、`facts_digest` 与 SQLite 事务级持久化 `command_digest` 幂等键，远端离线一律 Fail-Closed（`remote_node_offline`），彻底杜绝脑裂。
 - **本地真异步并发与热路径提速（`v1.5.0`）**：`kapi daemon run` 默认启用有界异步线程池（`--max-goal-workers 4`，保留 `--sync` 回退），采用最小负载公平轮转、任务完成 `Condition` 毫秒级即时唤醒、启动 `reconcile` 异步准备，以及独立 Outbox 通知泵线程与选择性打扰策略（`immediate` / `digest` / `silent`）。`from-spec` 默认 `verifier_review="final"`（每步仅跑确定性 Oracle，最终终验跑一次跨厂商 LLM 复审）；Worker Prompt 固定不可变前缀以稳定 KV Prefix Cache；可选自进化钩子默认移出热路径（设置 `KAPI_ENABLE_SELF_EVOLUTION=1` 显式开启）。
 - **超薄零依赖 Stdio MCP（`kapi mcp`）**：纯 Python stdlib JSON-RPC 2.0 MCP 服务，严格仅暴露 **5 个** 低税只读/提议工具（`kapi_inbox_list`、`kapi_decision_inspect`、`kapi_goal_status`、`kapi_task_next`、`kapi_task_submit`），返回严格截断 `<= 12k` 字符，**绝不暴露任何静默审批工具**（审批必须由人类在 `kapi hub` 或 `kapi inbox decide` 确认）。
+- **Kapi `v2.0.0` Meta-Harness 架构转型与永久瘦身 41%**：彻底删除历史单终端流水线、内置 HTTP 编码工具循环、`series` 与实验性 A/B/C 自进化模块（核心源码 `101.7k -> 59.9k` LOC，由 `R-KAPI-4` 棘轮永久锁死）。完整落地 **6 大一等原生客户端**（`antigravity`、`codex`、`claude`、`orca`、`t3`、`mcode`）、**7 大三仓交叉验证模式**（被动版本化 `kapi router probe`、Warm Retry 9 字段门禁 + 冷启动对照组、纯 stdlib ACP stdio 与 Codex App-Server JSON-RPC 传输层、结构化 `usage_limit` 账号配额自动恢复、可打断 TurnLifecycle + 优先级 Outbox 通道、attempt 级隐藏 Git Checkpoint `refs/kapi/checkpoints/...` 与 RunawayGuard），以及 **MiniMax T1 控制面**（单任务局部阻断不冻死 DAG 兄弟分支、`<= 500` token `kapi goal constrain` 尾注入约束账本、CAS 保护的 `kapi hub` Shared DAG Workbench、单快照增量 `kapi goal digest --since` 与 `kapi bench run`）。
 - **实战稳定性与可诊断性修复（`v1.5.1`）**：彻底消除 `readonly_review_blocking_findings` 黑盒拒审，在 `kapi task submit`、`kapi goal show`、`kapi goal digest`、`kapi mcp` 与重试 Prompt 中完整透出 `file:line` + `issue` + `fix`；修复 `command_gate` 多任务每 8 轮必误报 `stagnation_limit`；支持本地 `host_native` 租约无损续租（`heartbeat`/`submit` 自动重申）与超时/中止自动归档 WIP `.patch` 且不扣重试额度；`from-spec` 新增外部容器/Oracle 失配预检（`infra-oracle-gap`）以及 `depends_on: none` / `--no-section-barriers` 解锁跨节并行波次。
 - **认证移动控制面（`kapi serve`）与常驻服务（`kapi service`）**：零 CDN 移动端 UI + JSON API，恒定时间 Bearer 鉴权、`X-Kapi-Action: 1` CSRF 防护、回环/RFC1918/Tailscale 绑定校验、事务 Outbox（`ntfy`/飞书/通用 HMAC）、`DaemonLock` 与无明文密钥 `launchd` / `systemd` 安装模板。
 
@@ -268,12 +269,12 @@ Kapi 把**外层交付控制面**与**内层编码执行环**彻底解耦，各�
 
 ## 接入任意 Agent Harness
 
-Kapi 内置 **20 个执行端配置**，覆盖主流编程 CLI、托管桌面端、直连模型 API 与本地推理，并在经典 `/kapi-run` 与 Orca 路由中由代码强校验成本分层与跨厂商隔离（便宜模型负责执行，强模型负责编排与验收）。
+Kapi 内置 **20+ 执行端配置**，覆盖 6 大一等原生编程客户端、主流编程 CLI、直连无工具复审 API 与本地推理，并在所有目标与 Orca 路由中由代码强校验跨厂商隔离（`Transport ⊥ Vendor`）。
 
-| 类型 | 内置配置（`kapi router list`） |
+| 类型 | 内置配置（`kapi router list` / `kapi router probe`） |
 | --- | --- |
-| **编程 Agent CLI** | `claude`（`cc`）、`codex`、`opencode`、`agy`、`qwen-code`、`kimi-code`、`qoder`、`aider`、`dsh` |
-| **托管与桌面运行时** | `t3code`、`zcode`（另可通过 `--runtime orca` 异步并行编排上述 CLI Harness） |
+| **一等原生编程客户端** | `agy`（Antigravity）、`codex`、`claude`（`cc`）、`orca`、`t3code`、`mcode`（MiniMax Code） |
+| **更多编程 Agent CLI** | `opencode`、`qwen-code`、`kimi-code`、`qoder`、`aider`、`dsh`、`zcode` |
 | **直连模型 API** | `deepseek`、`deepseek-r1`、`qwen`、`kimi`、`glm`、`minimax`、`mimo`、`gpt`（任意 OpenAI 兼容端点） |
 | **本地推理** | `ollama`（零费用本地硬预算执行） |
 
@@ -296,27 +297,16 @@ write_scope    = ["src/export"]
 
 ---
 
-## 带对照组的自我进化
+## 确定性检查棘轮
 
-Kapi 提供**双轨自进化引擎**，分别解决「单项目确定性防线」与「跨任务工作方法」两类问题：
+把每次 Code Review 揪出的真实工程缺陷直接固化为永久的 0-Token 本地机械检查，替代高噪声的玄学 Prompt 经验拼接：
 
-### 轨道 A · 项目检查棘轮（`kapi checks`，0-Token 确定性防线）
-把每次 Code Review 揪出的真实工程缺陷立刻变成永久的 0-Token 本地机械检查（AST 不变量、`ast-grep`、类型检查、回归测试），犯过的错永不再犯：
-- `kapi checks init`：在仓库内脚手架化 `.kapi/checks/manifest.toml` 与 `sgconfig.yml`。
-- `kapi checks prove`：在隔离 detached worktree 中执行 **Red-Before-Green** 正向机械证伪（拦截恒绿假检查、`ImportError`/`SyntaxError` 假红、多次波动与耗时超预算），签发带 SHA-256 的 `prove-receipt.json`。
-- `kapi checks promote`：核验凭据 SHA-256 与跨厂商复审通过后，经 WAL 事务原子追加至 `.kapi/checks/manifest.toml` 与 `.kapi/verify.toml` 的 `protect_paths`（失败自动回滚）。
-- `kapi checks run` / `retire` / `audit`：0-Token 批量运行全仓检查，配合 Check-Tampering Gate v2 防止静默弱化规则，支持显式退役与健康审计。
-
-### 轨道 B · `Remember + Improve`（`kapi learn`，可选 A/B/C 技能对照试验）
-大多数“自我进化”只是把历史对话塞回 Prompt 碰运气。Kapi 坚持一条底线：**没经过对照试验证明有效的经验，绝不进正式调度。**
-
-`Remember + Improve`（`kapi learn`，默认关闭、按需开启）：
-1. **结构化记忆**：每个终态目标留下项目私有记忆（目标、路径、失败尝试、有效修复、验收证据、费用），原始不可信日志绝不进技能正文。
-2. **成对合成**：多个独立已验任务共同支持同一方法时，起草成对的 `SKILL.md` 与确定性 `tool.json` 检查规则。
-3. **A/B/C 三组对照（`kapi learn evaluate`）**：同模型同预算对比基线、基线加技能、基线加等长无关文本，排除安慰剂效应。
-4. **灰度放量与退步降级（`kapi learn rollout`）**：胜出者走 `shadow -> canary (10% / 25% / 50%) -> active`，出现回归或来源撤回立即自动降级。
-
-> **如实说明**：目前首次真实试验尚未测出统计显著增益。团队长期使用 Kapi 是否更快、更省、更稳，我们用公开、可复现的试验数据来回答。详见 [docs/learning.md](docs/learning.md) 与 [docs/skill-trial.md](docs/skill-trial.md)。
+- **`kapi checks init`**：在仓库内脚手架化 `.kapi/checks/manifest.toml` 与 `sgconfig.yml`。
+- **`kapi checks prove`**：在隔离 detached worktree 中执行 **Red-Before-Green** 正向机械证伪（拦截恒绿假检查、`ImportError`/`SyntaxError` 假红、多次波动与耗时超预算），签发带 SHA-256 的 `prove-receipt.json`。
+- **`kapi checks promote`**：核验凭据 SHA-256 与跨厂商复审通过后，经 WAL 事务原子追加至 `.kapi/checks/manifest.toml` 与 `.kapi/verify.toml` 的 `protect_paths`（失败自动回滚）。
+- **`kapi checks run` / `retire` / `audit`**：0-Token 批量运行全仓检查，配合 Check-Tampering Gate v2 防止静默弱化规则，支持显式退役与健康审计。
+- **`kapi goal constrain add|close|list`**：维护 `<= 500` token 的 Working-State 约束账本，尾注入至不可变前缀之后（零 KV Prefix Cache 失效），具备 CAS revision 保护。
+- **`kapi bench run`**：一键运行双速 Meta-Harness 诊断基准（CLI 冷启动延迟、DAG 调度、干净检出 Oracle、约束账本与永久瘦身不变量），输出纯单行 JSON 报告。
 
 ### 受控协作对照（`kapi collaboration`）
 
@@ -348,7 +338,7 @@ Kapi 提供**双轨自进化引擎**，分别解决「单项目确定性防线�
 | **多仓虚拟工作区（`kapi workspace`）** | 稳定 | 非 Git 目录协同多仓 Goal、跨仓只读契约联审与 Composite Checkpoint |
 | **Orca 异构多 Harness 并行与 v3 Merge Queue** | 稳定 | Orca 终端自动激活（`observe` + 2 并发）、不相交写范围并行、串行 rebase/Oracle 队列、断线 `attach` |
 | **项目检查棘轮（`kapi checks`）** | 稳定 | 0-Token Red-Before-Green 机械证伪、WAL 原子晋升进 `.kapi/verify.toml`、防弱化门禁 v2 |
-| **Remember + Improve（A/B/C 自我进化）** | 按需开启 | 默认关闭；A/B/C 与灰度机制完备，真实项目收益持续实证中 |
+| **6 大原生客户端、7 模式与 MiniMax T1 控制面** | 稳定（`v2.0.0`） | 一等接入 AGY/Codex/Claude/Orca/T3Code/MiniMax Code，内置 Warm Retry、Git Checkpoint、单任务局部阻断、`goal constrain`、Shared DAG Workbench 与 `kapi bench run` |
 | **只读协作对照（`solo / relay / swarm`）** | 协议探针 | 支持本机 `local-probe` 与 Codex/AGY 事件审计；真模型派发待停止与计费证据补齐 |
 
 ---
@@ -366,7 +356,7 @@ Kapi 提供**双轨自进化引擎**，分别解决「单项目确定性防线�
 | 自我进化与对照试验 | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
 | 经典运行流与 CLI 契约 | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
-| 发布说明与路线图 | [GitHub Releases (v1.5.1)](https://github.com/cmzz/kapi/releases/tag/v1.5.1) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v2.0.0)](https://github.com/cmzz/kapi/releases/tag/v2.0.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 

@@ -1,111 +1,100 @@
-# 经典工作流（`/kapi-run`）的三层配置
+# Kapi v2.0 三层配置与实战上手指南
 
-Kapi 1.0+ 的新安装和更新请先参阅[安装指南](../INSTALL.md)（[中文版](../INSTALL.zh-CN.md)）。持久目标与 Orca 多 Harness 并行编排见 [architecture.md](architecture.md) 与 [kapi-goal](../plugins/kapi/commands/kapi-goal.md)。下文介绍会话内逐项变更工作流。
+Kapi `v2.0.0` 已彻底转型为外层 **Zero-Trust Meta-Harness**（工程质量与持久交付控制面），完全放权内层编码循环给各原生客户端（Antigravity、Codex、Claude Code、Orca、T3Code、MiniMax Code）。完整安装与迁移见 [INSTALL.md](../INSTALL.md)（[中文版](../INSTALL.zh-CN.md)），持久目标手册见 [kapi-goal](../plugins/kapi/commands/kapi-goal.md)。
 
-`kapi` 单独可用，但要发挥它作为**自主 harness 底座**的最大价值，需 **CLI + plugin + CLAUDE.md 三层一起配**。本文给出可直接照做的完整步骤。
+要发挥 Kapi 的最大价值，推荐 **CLI + 宿主 Plugin + 项目 `CLAUDE.md`/`.kapi/`** 三层配合。
 
 ---
 
-## 层 1：装 `kapi` CLI（机器级，所有 Claude Code / Codex session 共享）
-
-`kapi` 内置在本仓库（`src/kapi`），直接从仓库根安装：
+## 层 1：安装 `kapi` CLI（机器级，所有宿主共享）
 
 ```bash
-uv tool install --force --from . kapi              # 从仓库根（内置 src/kapi）装 CLI
-kapi --version          # 应输出当前版本（见 pyproject.toml）
+uv tool install --reinstall --from . kapi
+kapi --version          # kapi 2.0.0
+kapi doctor             # 检查 git / openspec / agent CLIs
+kapi router probe       # 被动探测本机 6 大原生客户端能力快照
+kapi bench run          # 运行双速 Meta-Harness 自检基准
 ```
 
-首次在某工程内 `kapi init` 时会自举 `~/task_log/.new-plan-review-schema.json` 与 `~/.local/bin/portable-timeout`。
-
-外部依赖：`git`（必需）、`openspec`（archive + 目标拆解）、`codex`（默认 review 引擎）、`jq`（推荐）。
+外部依赖：`git`（必需）、`openspec`（规格校验）、至少一个编程 Agent CLI（`claude` / `codex` / `agy` / `orca` / `mcode`）。
 
 ---
 
-## 层 2：装 harness plugin（用户级，所有 project 共享）
+## 层 2：安装宿主 Plugin（用户级，跨项目共享）
 
-```text
-# 在 Claude Code 中：
-/plugin marketplace add cmzz/kapi
-/plugin install kapi@kapi
+### Claude Code
+```bash
+claude plugin marketplace add "$(pwd)"
+claude plugin install kapi@kapi --scope user
 ```
+入口：`/kapi-goal`、`/kapi-spec`、`/kapi-analyze`（内置 `kapi-spec-writer` 子代理）。升级 CLI 后同步执行 `claude plugin update kapi@kapi`。
 
-命令包括 `/kapi-goal`、`/kapi-run`、`/kapi-spec` 和 `/kapi-analyze`，另有 `kapi-coder`、`kapi-spec-writer` 两个子代理。
-
-> CLI 与 plugin 版本应保持一致；升级 CLI（`uv tool install --force --from . kapi`，tool 名是 kapi）后建议同步 `/plugin update kapi@kapi`。
-
-Codex 使用同一个 plugin root 的原生 manifest/skills：
-
+### Codex
 ```bash
 codex plugin marketplace add "$(pwd)"
 codex plugin add kapi@kapi
 codex --add-dir "$HOME/.kapi/worktrees" --add-dir "$HOME/task_log"
 ```
+入口：`$kapi:kapi-goal`、`$kapi:kapi-spec`、`$kapi:kapi-analyze`。Codex 作为生成者时，跨厂商独立审查由异源模型执行。
 
-对应入口为 `$kapi:kapi-goal`、`$kapi:kapi-run`、`$kapi:kapi-spec`、`$kapi:kapi-analyze`。Codex 作为生成者时，代码与 spec 的 LLM review 强制由 Claude 执行；缺少 Claude CLI 时流程停止，不同源降级。
-
-Kimi Code也复用同一个 plugin root 的原生 manifest/skills（`.kimi-plugin/plugin.json`），但 Kimi **没有** `codex plugin add` 那种 shell 级插件安装命令——需要在 Kimi 会话内用 `/plugins install <绝对路径>`（会弹出第三方插件信任确认，选 **Trust and install**），并授予与 Codex 相同的两个外置目录访问权限：
-
-```text
-# 在 Kimi Code 会话内，用 /plugins 启用本地插件源（Kimi 无对应 shell 命令）：
-/plugins
-# 按 Kimi 的插件管理界面添加本地路径 <仓库绝对路径>
-```
-
+### Antigravity (AGY)
 ```bash
-# Kimi 进程仍需能写这两个外置目录（与 Codex 相同）：
+bundle=$(mktemp -d)
+python3 scripts/build_goal_plugin.py --out "$bundle"
+agy plugin install "$bundle"
+```
+会话内用 `kapi task next` / `kapi task checkout` / `kapi task submit` 驱动 AGY 原生并发子 Agent 卡片。
+
+### Kimi Code
+在 Kimi Code 会话内打开 `/plugins`，选择本地 `plugins/kapi` 目录并授权 `$HOME/.kapi/worktrees` 与 `$HOME/task_log`：
+```bash
 kimi --add-dir "$HOME/.kapi/worktrees" --add-dir "$HOME/task_log"
 ```
 
-Kimi 作为生成者时，代码与 spec 的 LLM review 同样强制由 Claude 执行（`kapi init --runtime-host kimi`）；缺少 Claude CLI 或 Claude review 执行失败时流程停止，不会静默降级为 Codex/Kimi 自审。插件本身不会自动修改用户全局 Kimi 配置或凭据。
-
 ---
 
-## 层 3：CLAUDE.md 片段（项目级，让主 session 知道何时该用 harness）
+## 层 3：项目配置（`CLAUDE.md` + `.kapi/verify.toml`）
 
-把下面这段粘到目标工程的 `CLAUDE.md`（或 `~/.claude/CLAUDE.md` 全局）：
+在目标仓库的 `CLAUDE.md` 中加入约定：
 
 ```markdown
-## 自主 harness（kapi）
+## Kapi Meta-Harness
 
-当用户要"实现一批 openspec change"、"把某目标自主跑完"、"长时无人值守地 plan→implement→review→archive"时，
-用 `/kapi-run`，不要手工逐步操作：
-
-- `/kapi-run <目标>` —— 自由目标，harness 自动拆解成 change 再跑（交互档）
-- `/kapi-run <change名…>` —— 已有 openspec change，直接跑
-- `/kapi-run <…> --auto` —— 全自主档，fire-and-forget
-
-规则：
-- 主 session 只调度与决策；实现/修复一律 spawn `kapi-coder` subagent。
-- 确定性动作（状态/事件/模板/review/archive）一律走 `kapi` 子命令，看一行 JSON 做分支。
-- 不在 context 里搬运 prompt 模板 / review.json / summary.md 原文。
-- 跑过几个 run 后，用 `/kapi-analyze` 读跨 run 指标迭代 harness 自身。
+- 规格前置：复杂需求先走 `/kapi-spec`，确认 `openspec validate --strict` 与异源语义评审通过。
+- 持久交付：已冻结的 OpenSpec 变更统一走 `kapi goal from-spec --change <id> --yes`。
+- 会话内并行：在 AGY / Codex / Claude Code 中通过 `kapi task checkout` 签出隔离 worktree 并用原生并发子 Agent 推进，完成后走 `kapi task submit` 独立验收与串行 Merge Queue。
+- 约束与审批：运行中动态补充的边界规则写进 `kapi goal constrain add`，所有人工审批在 `kapi hub` / `kapi inbox` 集中处理。
 ```
 
 ---
 
-## 端到端：第一次跑
+## 端到端闭环示例
 
-```text
-# 在一个带 openspec/ 的 git 工程内
-/kapi-run 给认证模块加请求限流和审计日志 --auto
+```bash
+# 1. 规格审查（或直接基于已有 openspec/changes/<id>）
+# 在宿主内运行 /kapi-spec "为支付模块增加幂等键校验"
+
+# 2. 预览并启动持久目标（默认 --budget-policy observe，不阻断订阅干活）
+kapi goal from-spec --change add-idempotency
+kapi goal from-spec --change add-idempotency --yes
+
+# 3. 方式 A：前台交互模式（宿主原生并发子 Agent 卡片）
+kapi task next --goal-id "$GOAL_ID"
+kapi task checkout --goal-id "$GOAL_ID" --host agy
+# ... 宿主原生子 Agent 在隔离 worktree 内完成开发 ...
+kapi task submit --goal-id "$GOAL_ID" --attempt-id "$ATTEMPT_ID" --lease-token "$LEASE_TOKEN"
+
+# 3. 方式 B：无人值守后台异步并发守护 + 联邦人类决策中心
+kapi daemon run --goal-id "$GOAL_ID" --exit-on-block
+kapi hub --bind 127.0.0.1 --port 8765 --init-token --all-nodes
+kapi goal digest --goal-id "$GOAL_ID" --since 0 --format markdown
 ```
 
-harness 会：
+## 确定性检查棘轮（0-Token 防回归）
 
-1. `kapi init` 落 run.json + active.json，检测是否需续跑。
-2. 把目标拆成若干 openspec change（如 `add-rate-limit`、`add-audit-log`），排 plan_order。
-3. 逐个 change：spawn `kapi-coder` 实现 → `kapi review run` 多轮 codex review → 有 blocking 就 spawn coder 修 → 干净后 `kapi archive run`。
-4. 决策点（review 卡死 / archive 失败）：auto 档由 `kapi auto-decide` 判定，交互档问你。
-5. 收尾：`finalize` + `summary render` + `index append`，汇报结果与轨迹路径。
+把每次复盘揪出的真实缺陷沉淀为永久机械检查，无需耗费 Token 反复叮嘱：
 
-全程轨迹在 `~/task_log/<PROJ_KEY>/`，跨 run 指标在 `~/task_log/_telemetry/`。
-
----
-
-## 续跑
-
-中断后再次 `/kapi-run`（同工程）会自动检测 `needs_resume` 并从断点（next_seq / next_phase）接着跑，不会重复已 archived 的 change。
-
-## 切 review 引擎到 claude（或自定义后端）
-
-见 [plugins/kapi/README.md](../plugins/kapi/README.md) 与 [docs/architecture.md](architecture.md)。常见：用 `.kapi/config.toml` 把 `engine` 切到 `claude`，`bin` + `extra_args` 路由到经 `--settings` 配置的 qwen / deepseek 后端。
+```bash
+kapi checks init
+kapi checks run
+```
