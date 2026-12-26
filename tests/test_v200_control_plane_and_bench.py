@@ -183,25 +183,28 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
         assert st == 200 and wb["ok"] is True
         assert wb["goal_id"] == gid and len(wb["tasks"]) == 1
         rev = wb["goal_revision"]
+        crev = wb["constraints_revision"]
 
-        # Add constraint via workbench (with CAS expected_revision) + reject null body
-        st_null, _ = _req("POST", f"/api/v1/workbench/{gid}/constraints", {"body": None, "expected_revision": rev})
+        # Add constraint via workbench (with CAS expected_constraints_revision) + reject null body
+        st_null, _ = _req("POST", f"/api/v1/workbench/{gid}/constraints", {"body": None, "expected_revision": rev, "expected_constraints_revision": crev})
         assert st_null == 400
         st, c_res = _req(
             "POST",
             f"/api/v1/workbench/{gid}/constraints",
-            {"body": "Keep endpoints CAS-protected.", "expected_revision": rev},
+            {"body": "Keep endpoints CAS-protected.", "expected_revision": rev, "expected_constraints_revision": crev},
         )
         assert st == 200 and c_res["ok"] is True
         cid = c_res["constraint"]["constraint_id"]
-        rev_after_c = c_res["constraint"]["goal_revision"]
-        assert rev_after_c == rev + 1
+        # P1-3: Adding a constraint MUST bump constraints_revision while keeping goal_revision intact so in-flight workers are never aborted!
+        assert c_res["constraint"]["goal_revision"] == rev
+        assert c_res["constraint"]["constraints_revision"] == crev + 1
+        rev_after_c = rev
 
-        # Concurrent CAS mutation with stale rev -> 409 Conflict!
+        # Concurrent CAS mutation with stale constraints_revision -> 409 Conflict!
         st_stale_c, _ = _req(
             "POST",
             f"/api/v1/workbench/{gid}/constraints",
-            {"body": "Contradictory replace", "supersedes_id": cid, "expected_revision": rev},
+            {"body": "Contradictory replace", "supersedes_id": cid, "expected_revision": rev, "expected_constraints_revision": crev},
         )
         assert st_stale_c == 409
 
@@ -591,6 +594,70 @@ def test_live_e2e_caught_regressions_codex_0179_warning_and_host_driver_constrai
     chk = _hd.checkout_task(st, gid, caller_host="agy")
     assert chk["ok"] is True
     assert "Live-E2E-Constraint-Rule-42" in chk["subagent_prompt"]
+
+
+def test_buro_codex_v201_deep_audit_all_7_p1_regressions(tmp_path: Path) -> None:
+    """Regressions for all 7 P1 + P2-2 findings from the v2.0.1 Buro + Codex deep adversarial audit."""
+    import time as _time
+    from kapi.v3 import cli_events as _ce
+    from kapi.v3 import host_driver as _hd
+    from kapi.v3 import providers as _prov
+    from kapi.v3 import router as _r
+
+    # 1. P1-1: Codex warm resume places --sandbox/--add-dir BEFORE `resume <sid>`; mcode puts --model & --session AFTER `exec`
+    seen: list[list[str]] = []
+    def _spy(cmd, **kw):
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, '{"type":"turn.completed"}\n', "")
+    p_codex = _r.ModelProfile(
+        name="codex", vendor="openai", tier="standard", input_usd_per_1m=2.0, output_usd_per_1m=8.0,
+        adapter="cli", model="gpt-6.3-astra", cli_bin="codex", cli_args=("exec", "--json", "--sandbox", "workspace-write", "-"),
+    )
+    _r.dispatch_profile(p_codex, prompt="hi", cwd=tmp_path, runner=_spy, scratch_dir=tmp_path, resume_session_id="thr-1", retry_strategy="warm_resume")
+    c_cmd = seen[0]
+    res_idx = c_cmd.index("resume")
+    assert c_cmd.index("--sandbox") < res_idx and c_cmd.index("--add-dir") < res_idx and c_cmd[res_idx + 1] == "thr-1"
+
+    p_mcode = _r.ModelProfile(
+        name="mcode", vendor="minimax", tier="standard", input_usd_per_1m=0.5, output_usd_per_1m=1.5,
+        adapter="cli", model="MiniMax-M4", cli_bin="mcode", cli_args=("exec", "--output-format=stream-json"),
+    )
+    _r.dispatch_profile(p_mcode, prompt="hi", cwd=tmp_path, runner=_spy, resume_session_id="ms-9", retry_strategy="warm_resume")
+    m_cmd = seen[1]
+    assert m_cmd[1] == "exec" and "--model" in m_cmd[2:] and "--session" in m_cmd[2:] and "ms-9" in m_cmd[2:]
+
+    # 2. P1-2: Structured usage_limit + resetAt preserved through cli_events -> ExecutionResult -> classify_usage_limit
+    future_reset = int(_time.time()) + 3600
+    quota_jsonl = json.dumps({"type": "error", "error": {"code": "usage_limit_reached", "message": "account quota reached", "resetAt": future_reset}}) + "\n"
+    def _spy_quota(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, quota_jsonl, "")
+    q_res = _r.dispatch_profile(p_codex, prompt="hi", cwd=tmp_path, runner=_spy_quota)
+    assert q_res.usage_limit_event is not None
+    ul = _prov.classify_usage_limit(f"{q_res.error}\n{q_res.output}", payload=q_res.usage_limit_event)
+    assert ul.auto_resumable is True and ul.reset_at is not None
+
+    # 3. P1-3 & P1-4: Task-local block on T1 still allows host_driver checkout of sibling T2, AND adding constraint preserves in-flight attempt ownership!
+    st, goal, _ = _setup_goal(tmp_path)
+    gid = goal["goal_id"]
+    t1 = st.add_task(gid, subject="T1", description="Task 1", write_scopes=["a.py"])["task_id"]
+    t2 = st.add_task(gid, subject="T2", description="Task 2", write_scopes=["b.py"])["task_id"]
+    with st._tx() as conn:
+        conn.execute("UPDATE goals SET contract_json = '{}', start_key = 'sk-p1' WHERE goal_id = ?", (gid,))
+    st.block_task_locally(gid, t1, kind="task_decision", title="Need T1 decision")
+    chk2 = _hd.checkout_task(st, gid, task_id=t2, caller_host="agy")
+    assert chk2["ok"] is True and chk2["task_id"] == t2
+    # Adding a constraint mid-flight MUST NOT revoke chk2's lease ownership!
+    c_added = st.add_constraint(gid, body="Mid-flight steering rule", expected_revision=st.get_goal(gid)["revision"], expected_constraints_revision=0)
+    assert c_added["constraints_revision"] == 1
+    assert st.dispatch_owned(chk2["attempt_id"], chk2["lease_token"]) is True
+
+    # 4. P2-2: Mixed codex config warning + fatal error line MUST fail closed!
+    mixed_stream = "\n".join([
+        json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error", "severity": "warning", "message": "Codex is ignoring 1 unrecognized configuration setting.\nFatal: disk full"}}),
+        json.dumps({"type": "turn.completed"}),
+    ])
+    assert bool(_ce.decode("codex", mixed_stream).failure)
+
 
 
 

@@ -15,27 +15,22 @@ from __future__ import annotations
 
 from .. import _legacy
 
-import contextvars
 import hashlib
-import http.client
 import json
 import math
 import os
 import re
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
 import tomllib
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
@@ -49,20 +44,6 @@ _INTERNAL_ENV_PREFIXES = (_legacy.ENV_PREFIX, _legacy.LEGACY_INTERNAL_ENV_PREFIX
 
 class RouterError(Exception):
     """Base error for routing / adapter execution."""
-
-
-_STRICT_HTTP_TOOL_SCHEMA: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "_STRICT_HTTP_TOOL_SCHEMA", default=False
-)
-
-
-@contextmanager
-def strict_http_tool_schema(enabled: bool = True):
-    token = _STRICT_HTTP_TOOL_SCHEMA.set(bool(enabled))
-    try:
-        yield
-    finally:
-        _STRICT_HTTP_TOOL_SCHEMA.reset(token)
 
 
 class CrossVendorViolationError(RouterError):
@@ -186,6 +167,7 @@ class ExecutionResult:
     known_usd: float | None = None
     provider_failure_code: str = ""
     pre_inference_auth_failure: bool = False
+    usage_limit_event: dict[str, Any] | None = None
     _usage_source_explicit_empty: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -664,41 +646,11 @@ def assert_cross_vendor(
     return gen, ver
 
 
-def _min_input_usd_per_1m(profile: ModelProfile) -> float:
-    base = float(profile.input_usd_per_1m)
-    if (
-        profile.cached_input_usd_per_1m is not None
-        and math.isfinite(profile.cached_input_usd_per_1m)
-        and profile.cached_input_usd_per_1m >= 0.0
-    ):
-        return min(base, float(profile.cached_input_usd_per_1m))
-    return base
-
-
-def _min_positive_paid_rate(profile: ModelProfile) -> float:
-    pos_rates = [
-        float(r)
-        for r in (profile.input_usd_per_1m, profile.output_usd_per_1m, profile.cached_input_usd_per_1m)
-        if r is not None and math.isfinite(r) and float(r) > 0.0
-    ]
-    return min(pos_rates) if pos_rates else 0.0
-
-
 _MAX_SAFE_TOKEN_INT = 10**15
 
 
-def _is_safe_nonneg_tok_int(v: Any) -> bool:
-    return type(v) is int and 0 <= v <= _MAX_SAFE_TOKEN_INT
-
-
-def _is_oversized_pos_tok_num(v: Any) -> bool:
-    return cli_events.is_oversized_pos_token_num(v)
-
-
 def _clamp_nonneg_tok_int(v: int) -> int:
-    if v < 0:
-        return 0
-    return _MAX_SAFE_TOKEN_INT if v > _MAX_SAFE_TOKEN_INT else v
+    return 0 if v < 0 else (_MAX_SAFE_TOKEN_INT if v > _MAX_SAFE_TOKEN_INT else v)
 
 
 def estimate_cost_usd(
@@ -1214,16 +1166,16 @@ def _dispatch_cli(
     cmd = [profile.cli_bin, *profile.cli_args]
     protocol = _protocol(profile)
     if protocol in _HELP_REQUIRED and protocol != "dsh" and not _model_args(profile.cli_args):
-        offset = 2 if protocol in ("codex", "opencode") else 1
+        offset = 2 if protocol in ("codex", "opencode", "mcode") else 1
         cmd[offset:offset] = ["--model", profile.model]
-    if resume_session_id and retry_strategy == "warm_resume":
-        if protocol == "claude" and "--resume" not in cmd:
-            cmd[1:1] = ["--resume", resume_session_id]
-        elif protocol == "codex" and len(cmd) >= 2 and cmd[1] == "exec" and "resume" not in cmd[2:4]:
-            cmd[2:2] = ["resume", resume_session_id]
-        elif protocol in ("agy", "mcode") and "--resume" not in cmd:
-            idx = cmd.index("--print") if "--print" in cmd else 1
-            cmd[idx:idx] = ["--resume", resume_session_id]
+    codex_warm = bool(
+        protocol == "codex"
+        and resume_session_id
+        and retry_strategy == "warm_resume"
+        and len(cmd) >= 2
+        and cmd[1] == "exec"
+        and "resume" not in cmd[2:4]
+    )
     if protocol == "codex":
         from ..engines import codex_disable_mcp_args
 
@@ -1234,6 +1186,34 @@ def _dispatch_cli(
         if scratch_dir is not None:
             pos = cmd.index("-") if "-" in cmd else len(cmd)
             cmd[pos:pos] = ["--add-dir", str(scratch_dir.resolve())]
+        if codex_warm:
+            # codex-cli 0.179+: --sandbox and --add-dir belong on parent `codex exec`, BEFORE `resume <sid>`
+            parent_flags: list[str] = []
+            resume_flags: list[str] = []
+            i = 2
+            while i < len(cmd):
+                tok = cmd[i]
+                if tok in ("--sandbox", "-s", "--add-dir") and i + 1 < len(cmd):
+                    parent_flags.extend([tok, cmd[i + 1]])
+                    i += 2
+                elif tok.startswith(("--sandbox=", "--add-dir=")):
+                    parent_flags.append(tok)
+                    i += 1
+                elif tok in ("--subagents", "--no-subagents"):
+                    i += 1
+                else:
+                    resume_flags.append(tok)
+                    i += 1
+            cmd = [cmd[0], cmd[1], *parent_flags, "resume", str(resume_session_id), *resume_flags]
+    elif resume_session_id and retry_strategy == "warm_resume":
+        if protocol == "claude" and "--resume" not in cmd:
+            cmd[1:1] = ["--resume", resume_session_id]
+        elif protocol == "agy" and "--resume" not in cmd:
+            idx = cmd.index("--print") if "--print" in cmd else 1
+            cmd[idx:idx] = ["--resume", resume_session_id]
+        elif protocol == "mcode" and "--session" not in cmd:
+            idx = 2 if (len(cmd) >= 2 and cmd[1] == "exec") else 1
+            cmd[idx:idx] = ["--session", resume_session_id]
     elif protocol in ("claude", "agy") and scratch_dir is not None and "--add-dir" not in cmd:
         if "--" in cmd:
             opt_end_ad = cmd.index("--")
@@ -1434,6 +1414,8 @@ def _dispatch_cli(
             ok=False,
             output=partial_out,
             usage_source="reserved",
+            session_id=partial.session,
+            usage_limit_event=partial.usage_limit_event,
             exit_code=124,
             provider=profile.name,
             model=profile.model,
@@ -1620,6 +1602,7 @@ def _dispatch_cli(
         ),
         provider_failure_code=cli_auth_code,
         pre_inference_auth_failure=pre_inf_auth,
+        usage_limit_event=decoded.usage_limit_event,
         error="" if ok else (budget_err or safe_failure or decoded.failure or f"exit_code={proc.returncode}"),
     )
 

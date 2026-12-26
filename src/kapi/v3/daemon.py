@@ -1965,13 +1965,67 @@ def reconcile_goal(
 
 
 def _load_constraints_tail(store: Any, goal_id: str) -> str:
-    """Load <=500-token Working-State constraints tail for any worker prompt caller."""
+    """Load <=500-token Working-State constraints tail via pure read-only connection (zero write locks/DDL)."""
     try:
         from . import constraints as _constraints
-        with store._tx() as conn:
+        with store._ro() as conn:
             return str(_constraints.render_constraints_tail(conn, goal_id).get("text") or "")
-    except Exception:
+    except Exception as exc:
+        print(f"[kapi:warn] constraints tail load failed for {goal_id}: {exc}", file=sys.stderr)
         return ""
+
+
+def _eval_warm_retry(
+    store: Any, goal: dict[str, Any], task: dict[str, Any], prior_attempts: list[dict[str, Any]],
+    gen_profile: Any, base_sha: str, exec_cwd: Path,
+) -> tuple[str, str, str, str]:
+    """Evaluate 9-field Warm Retry gate using independent attempt lineage & real worktree identity."""
+    wt_id = str(Path(exec_cwd).resolve())
+    expected_parent = str(prior_attempts[0].get("attempt_id") or "") if prior_attempts else ""
+    try:
+        from . import providers as _providers
+        with store._ro() as conn:
+            prior_sess = _providers.latest_provider_session(conn, goal_id=goal["goal_id"], task_id=task["task_id"])
+        if prior_sess is not None and expected_parent:
+            dec = _providers.evaluate_warm_retry_eligibility(
+                prior_sess,
+                current_context={
+                    "provider_instance": _router.profile_fingerprint(gen_profile)[:16],
+                    "parent_attempt_id": expected_parent,
+                    "goal_revision": int(goal.get("revision") or 1),
+                    "base_commit": str(base_sha),
+                    "worktree_identity": wt_id,
+                    "permission_fingerprint": str(gen_profile.tool_mode),
+                    "model_identity": _router.canonical_profile_identity(gen_profile),
+                },
+            )
+            return dec.strategy, expected_parent, (dec.native_session_id if dec.eligible else ""), wt_id
+    except Exception:
+        pass
+    return "cold_forced", expected_parent, "", wt_id
+
+
+def _record_warm_session(
+    store: Any, goal: dict[str, Any], task: dict[str, Any], aid: str, gen_profile: Any,
+    base_sha: str, wt_id: str, parent_aid: str, strategy: str, exec_res: Any, status: str,
+) -> None:
+    sid = str(getattr(exec_res, "session_id", "") or "").strip()
+    if not sid:
+        return
+    try:
+        from . import providers as _providers
+        with store._tx() as conn:
+            _providers.record_provider_session(
+                conn, goal_id=goal["goal_id"], task_id=task["task_id"], attempt_id=aid,
+                provider=gen_profile.name, provider_instance=_router.profile_fingerprint(gen_profile)[:16],
+                native_session_id=sid, native_turn_id=f"turn-{aid}", parent_attempt_id=parent_aid,
+                goal_revision=int(goal.get("revision") or 1), base_commit=str(base_sha),
+                worktree_identity=wt_id, permission_fingerprint=str(gen_profile.tool_mode),
+                model_identity=_router.canonical_profile_identity(gen_profile),
+                retry_strategy=strategy, status=status,
+            )
+    except Exception:
+        pass
 
 
 def _build_worker_prompt(
@@ -3962,37 +4016,10 @@ def run_tick(
             snapshot_exposed = True
         scratch_dir = Path(tempfile.mkdtemp(prefix=f"kapi-scratch-{aid}-")).resolve()
 
-        # Pattern 2 (v2.0): Evaluate 9-field Warm Retry eligibility against prior session lineage
-        warm_retry_strategy = "cold_forced"
-        warm_parent_attempt_id = ""
-        warm_native_session_id = ""
-        task_worktree_identity = f"{goal_id}:{task['task_id']}"
-        try:
-            from . import providers as _providers
-
-            with store._tx() as _wconn:
-                _prior_sess = _providers.latest_provider_session(
-                    _wconn, goal_id=goal_id, task_id=task["task_id"]
-                )
-            if _prior_sess is not None:
-                warm_parent_attempt_id = str(_prior_sess.get("attempt_id") or "")
-                _wdec = _providers.evaluate_warm_retry_eligibility(
-                    _prior_sess,
-                    current_context={
-                        "provider_instance": _router.profile_fingerprint(gen_profile)[:16],
-                        "parent_attempt_id": warm_parent_attempt_id,
-                        "goal_revision": int(goal.get("revision") or 1),
-                        "base_commit": str(base_sha),
-                        "worktree_identity": task_worktree_identity,
-                        "permission_fingerprint": str(gen_profile.tool_mode),
-                        "model_identity": _router.canonical_profile_identity(gen_profile),
-                    },
-                )
-                warm_retry_strategy = _wdec.strategy
-                if _wdec.eligible:
-                    warm_native_session_id = _wdec.native_session_id
-        except Exception:
-            warm_retry_strategy = "cold_forced"
+        # Pattern 2 (v2.0): Evaluate 9-field Warm Retry eligibility against independent attempt lineage & real worktree
+        warm_retry_strategy, warm_parent_attempt_id, warm_native_session_id, task_worktree_identity = _eval_warm_retry(
+            store, goal, task, prior_attempts, gen_profile, str(base_sha), exec_cwd
+        )
 
         prompt = _build_worker_prompt(
             goal,
@@ -4343,6 +4370,18 @@ def run_tick(
                 "action": "git_lookup_retry",
             }
 
+        # Pattern 2 & 6 (v2.0): Persist native session lineage & pre-judgment hidden Git checkpoint for ALL attempts
+        _record_warm_session(
+            store, goal, task, aid, gen_profile, str(base_sha), task_worktree_identity,
+            warm_parent_attempt_id, executed_retry_strategy, exec_res, "completed" if exec_res.ok else "failed",
+        )
+        if wt_path is not None and wt_path.exists() and (has_tree_change or not exec_res.ok):
+            try:
+                from . import providers as _providers
+                _providers.create_attempt_checkpoint(wt_path, goal_id=goal_id, attempt_id=aid, message=f"kapi attempt checkpoint {aid}")
+            except Exception:
+                pass
+
         if not exec_res.ok and not has_tree_change:
             fail_reason = exec_res.error or f"worker_failed:rc={exec_res.exit_code}"
             auth_codes = ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable")
@@ -4352,49 +4391,13 @@ def run_tick(
                 if adapter_code in auth_codes
                 else (fail_reason if fail_reason in auth_codes else "")
             )
-            # Pattern 6 (v2.0): Best-effort attempt-level hidden Git checkpoint on failure for recovery/forensics ONLY
-            if wt_path is not None and wt_path.exists():
-                try:
-                    from . import providers as _providers
-
-                    _providers.create_attempt_checkpoint(
-                        wt_path,
-                        goal_id=goal_id,
-                        attempt_id=aid,
-                        message=f"kapi failed attempt checkpoint {aid}",
-                    )
-                except Exception:
-                    pass
-
-            # Pattern 2 (v2.0): Persist native session lineage when returned for 9-field Warm Retry evaluation
-            if getattr(exec_res, "session_id", ""):
-                from . import providers as _providers
-
-                with store._tx() as _sconn:
-                    _providers.record_provider_session(
-                        _sconn,
-                        goal_id=goal_id,
-                        task_id=task["task_id"],
-                        attempt_id=aid,
-                        provider=gen_profile.name,
-                        provider_instance=_router.profile_fingerprint(gen_profile)[:16],
-                        native_session_id=str(exec_res.session_id),
-                        native_turn_id=f"turn-{aid}",
-                        parent_attempt_id=warm_parent_attempt_id,
-                        goal_revision=int(goal.get("revision") or 1),
-                        base_commit=str(base_sha),
-                        worktree_identity=task_worktree_identity,
-                        permission_fingerprint=str(gen_profile.tool_mode),
-                        model_identity=_router.canonical_profile_identity(gen_profile),
-                        retry_strategy=executed_retry_strategy,
-                        status="failed",
-                    )
 
             # Pattern 4 (v2.0): Structured provider_quota with valid future resetAt (<= 8d) parks goal without burning retry
             from . import providers as _providers
 
             _ul = _providers.classify_usage_limit(
-                f"{fail_reason}\n{exec_res.output or ''}"
+                f"{fail_reason}\n{exec_res.output or ''}",
+                payload=getattr(exec_res, "usage_limit_event", None),
             )
             if _ul.auto_resumable and _ul.reset_at is not None:
                 store.park_goal_quota_wait(

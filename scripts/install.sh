@@ -75,8 +75,8 @@ if [ "$SKIP_PLUGINS" -eq 0 ]; then
   if command -v agy >/dev/null 2>&1; then
     echo "==> Antigravity (agy) detected — building & installing goal plugin..."
     AGY_DIR="${HOME}/.kapi/plugins/agy-kapi-goal"
-    run mkdir -p "$AGY_DIR"
-    run python3 "$SRC_DIR/scripts/build_goal_plugin.py" --out "$AGY_DIR"
+    run mkdir -p "${HOME}/.kapi/plugins"
+    run python3 "$SRC_DIR/scripts/build_goal_plugin.py" --out "$AGY_DIR" --force
     run agy plugin install "$AGY_DIR" || true
   fi
 fi

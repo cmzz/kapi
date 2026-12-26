@@ -1292,7 +1292,7 @@ def cmd_goal_constrain_add(args: argparse.Namespace) -> None:
             supersedes_id=getattr(args, "supersedes_id", "") or "",
         )
         _io.emit({"ok": True, "constraint": rec})
-    except (NotFoundError, KeyError, ValueError) as exc:
+    except (NotFoundError, ConflictError, KeyError, ValueError) as exc:
         _io.emit_error("constrain_add_failed", str(exc), exit_code=1)
 
 
@@ -1301,7 +1301,7 @@ def cmd_goal_constrain_close(args: argparse.Namespace) -> None:
         store = _store_from_args(args)
         rec = store.close_constraint(args.goal_id, args.constraint_id, reason=args.reason)
         _io.emit({"ok": True, "constraint": rec})
-    except (NotFoundError, KeyError) as exc:
+    except (NotFoundError, ConflictError, KeyError, ValueError) as exc:
         _io.emit_error("constrain_close_failed", str(exc), exit_code=1)
 
 
@@ -1311,7 +1311,7 @@ def cmd_goal_constrain_list(args: argparse.Namespace) -> None:
     try:
         store = _store_from_args(args)
         items = store.list_constraints(args.goal_id, active_only=not getattr(args, "include_all", False))
-        with store._tx() as conn:
+        with store._ro() as conn:
             rendered = _constraints.render_constraints_tail(conn, args.goal_id)
         _io.emit({"ok": True, "goal_id": args.goal_id, "constraints": items, "tail": rendered})
     except NotFoundError as exc:

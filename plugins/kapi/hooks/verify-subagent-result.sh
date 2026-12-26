@@ -73,9 +73,12 @@ except Exception:
     print('')
 " 2>/dev/null || true)"
     fi
-    # Only apply validation if the message looks like it came from kapi-coder
-    # (contains a RESULT: pattern). Unknown agents without RESULT → release.
+    # Only apply validation if the message looks like a legacy coder RESULT line.
+    # Release spec-writer RESULT lines (`change=...`) immediately so Kimi kapi-spec is never false-blocked.
     if ! echo "$LAST_MSG" | grep -qE '^RESULT:[[:space:]]'; then
+        exit 0
+    fi
+    if echo "$LAST_MSG" | grep -qE '^RESULT:[[:space:]].*\bchange='; then
         exit 0
     fi
     # Treat as kapi-coder

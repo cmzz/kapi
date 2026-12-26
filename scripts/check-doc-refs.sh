@@ -20,7 +20,7 @@ if [ -z "$help_out" ]; then
   err "kapi CLI 不可用（~/.local/bin/kapi）"
 else
   # shellcheck disable=SC2086
-  for sub in $(grep -hoE '`?kapi ([a-z][a-z-]+)`?' $DOCS docs/cli.md 2>/dev/null \
+  for sub in $(grep -hoE '`?kapi ([a-z][a-z-]+)`?' $DOCS docs/cli.md plugins/kapi/commands/*.md plugins/kapi/skills/*/SKILL.md 2>/dev/null \
                | sed -E 's/`//g; s/^kapi //' | sort -u); do
     echo "$help_out" | grep -qE "^    ${sub}( |$)" \
       || err "文档提到的 kapi 子命令不在 kapi --help 中: kapi $sub"

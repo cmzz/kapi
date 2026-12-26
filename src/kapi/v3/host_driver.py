@@ -416,8 +416,11 @@ def checkout_task(
         raise ConflictError(f"goal {goal_id} is not active (phase={goal['phase']})")
     if goal.get("wait_kind"):
         raise ConflictError(f"goal {goal_id} is in wait state ({goal['wait_kind']})")
-    if store.list_approvals(goal_id, status="pending"):
-        raise ConflictError(f"goal {goal_id} has pending human approvals")
+    if task_id is not None and store.has_blocking_approval(goal_id, task_id=task_id):
+        raise ConflictError(f"goal {goal_id} has pending human approvals for task {task_id}")
+    if task_id is None and store.has_blocking_approval(goal_id):
+        if not [t for t in store.list_ready_tasks(goal_id) if not store.has_blocking_approval(goal_id, task_id=t["task_id"])]:
+            raise ConflictError(f"goal {goal_id} has pending human approvals")
 
     if goal.get("contract"):
         contracts.validate_contract(goal["contract"])
@@ -852,7 +855,7 @@ def abort_attempt(
             and fresh_goal["phase"] == "active"
             and fresh_goal.get("wait_id") is None
             and int(fresh_goal["revision"]) == int(fresh["goal_revision"])
-            and not store.list_approvals(goal_id, status="pending")
+            and not store.has_blocking_approval(goal_id, task_id=fresh["task_id"])
             and task_owned
         )
         if not (owned and task_owned) and not expired_matching:

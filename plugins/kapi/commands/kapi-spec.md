@@ -44,7 +44,7 @@ WORKTREE_ROOT=$(printf '%s' "$INIT" | jq -r '.worktree_root // empty')
 if [ -n "$WORKTREE_ROOT" ]; then cd "$WORKTREE_ROOT"; fi
 ```
 
-本命令**后续所有步骤**（Step 2 判断 change-id 是否已存在 / `kapi plan new-change` 建脚手架 / `kapi spec write|review|fix run` / `kapi-spec-writer` spawn）**必须**在此目录（`WORKTREE_ROOT`，若为空则原 checkout）下进行，不得散落在两处——否则脚手架文件会落在原 checkout 而未提交，`kapi spec ...` 系列命令实际执行的 worktree 里看不到它们（round 4 finding F2：free-goal 分支曾在 `kapi init` 之前就跑 `kapi plan new-change`，脚手架建在了错误的 repo root）。
+本命令**后续所有步骤**（Step 2 判断 change-id 是否已存在 / 创建 `openspec/changes/$CHANGE_ID/` 目录 / `kapi spec interrogate|write|review|fix run` / `kapi-spec-writer` spawn）**必须**在此目录（`WORKTREE_ROOT`，若为空则原 checkout）下进行，不得散落在两处——否则脚手架文件会落在原 checkout 而未提交，`kapi spec ...` 系列命令实际执行的 worktree 里看不到它们。
 
 ## Step 2 — 判断输入类型，确定 `CHANGE_ID` 与 `GOAL`
 
@@ -53,7 +53,7 @@ if [ -n "$WORKTREE_ROOT" ]; then cd "$WORKTREE_ROOT"; fi
 - **分支 A：一句话自由目标**（如 `给认证模块加限流`）——参数不是一个已存在的 change-id。
   - `GOAL` = 用户输入的原文，**一字不改、不摘要**（下游要原文传给 `kapi-spec-writer`，语义丢失在这一步发生，不能靠后面补）。
   - 由你自己从 `GOAL` 的语义提炼一个简短、描述性的 kebab-case `CHANGE_ID`（如 `auth-rate-limit`）；提炼时不得引入本次评审的 rubric/category 措辞（不变量 1）。
-  - 若 `openspec/changes/$CHANGE_ID/` 不存在：在当前 cwd（`WORKTREE_ROOT`）下 `kapi plan new-change --change "$CHANGE_ID" --description "$GOAL"` 建脚手架——`--description` 会把 `GOAL` 原文落盘到脚手架 `README.md`，作为磁盘层面的第二道留痕（与 Step 3 传给 writer prompt 的路径互为冗余，不互相替代）。
+  - 若 `openspec/changes/$CHANGE_ID/` 不存在：在当前 cwd（`WORKTREE_ROOT`）下执行 `mkdir -p "openspec/changes/$CHANGE_ID"` 创建目录（并可把 `GOAL` 原文写入 `openspec/changes/$CHANGE_ID/proposal.md` 草稿或直接作为 `--goal` 透传给 Step 3/4）。
   - 若目录已存在（同名 change 已有人起过头）：不重新建脚手架，`GOAL` 仍保留，进入 Step 3。
 - **分支 B：已存在 change-id 需要补全/修复**——参数本身就是（当前 cwd 下）`openspec/changes/<id>/` 已存在的目录名。
   - `CHANGE_ID` = 该参数原文。
@@ -72,7 +72,7 @@ fi
 ```
 
 - `.ok == false` 且含 `spec_routing_violation` → 停止，把 `violations` 报告用户（同 write 轮的路由处理，路由真相源唯一）。
-- `.ok == true`：`.deferred == true` 恒成立。取 `.spawn_prompt` 与 `.prompt_file`，用 `Agent` 工具以 `kapi-spec-writer` 身份 spawn 一次撰写 `pattern-interrogation.md`。超时预算复用既有四件套：`kapi agent timeout-budget --change "$CHANGE_ID" --phase spec_interrogate`（超时则 `kapi agent record-timeout --change "$CHANGE_ID" --phase spec_interrogate` 后重试，直到 `.exhausted`）。
+- `.ok == true`：`.deferred == true` 恒成立。取 `.spawn_prompt` 与 `.prompt_file`，用宿主原生 Subagent 工具以 `kapi-spec-writer` 身份 spawn 一次撰写 `pattern-interrogation.md`（建议单次超时 15–30 分钟）。
 
 subagent 结束后拿其 RESULT 行装订，并读出独立解析的开放问题数：
 
@@ -106,12 +106,7 @@ fi
 - `.ok == false` 且含 `spec_routing_violation` → 停止，把 `violations` 里的 `rule`/`detail` 告诉用户（配置问题，不是你能决定的）。
 - `.ok == true`：`.deferred == true` 恒成立（v1 只支持 in-session）。取 `.spawn_prompt` 与 `.prompt_file`，用 Claude 的 `Agent` 工具以 `kapi-spec-writer` 身份 spawn 一次，`prompt` 字段传 `.spawn_prompt`。
 
-取超时预算并在 spawn 前后配合使用：
-
-```bash
-TB=$(kapi agent timeout-budget --change "$CHANGE_ID" --phase spec_write)
-# 用 .timeout_sec 作为本次 Agent 调用的 wall-clock 超时；超时则 kapi agent record-timeout --change "$CHANGE_ID" --phase spec_write 后重试，直到 .exhausted
-```
+用宿主原生 Subagent 工具（单次建议超时 15–30 分钟）以 `kapi-spec-writer` 身份执行 `.spawn_prompt`。
 
 subagent 结束后拿到其最后一条消息的 RESULT 行，装订：
 

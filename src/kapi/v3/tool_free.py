@@ -349,41 +349,14 @@ def dispatch_tool_free_openai_compat(
             error=f"dispatch timeout exceeded ({timeout_sec}s)",
         )
     except Exception as exc:
-        return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source="unknown",
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            actual_usd=None,
-            error=f"http_request_error: {exc}",
-        )
+        return _r.ExecutionResult(ok=False, output="", usage_source="unknown", exit_code=1, provider=profile.name, model=profile.model, actual_usd=None, error=f"http_request_error: {exc}")
 
     try:
         body = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
-        return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source="unknown",
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            actual_usd=None,
-            error=f"invalid_json_response: {exc}",
-        )
+        return _r.ExecutionResult(ok=False, output="", usage_source="unknown", exit_code=1, provider=profile.name, model=profile.model, actual_usd=None, error=f"invalid_json_response: {exc}")
     if not isinstance(body, dict):
-        return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source="unknown",
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            actual_usd=None,
-            error="invalid_response_schema: root must be object",
-        )
+        return _r.ExecutionResult(ok=False, output="", usage_source="unknown", exit_code=1, provider=profile.name, model=profile.model, actual_usd=None, error="invalid_response_schema: root must be object")
 
     in_tok, out_tok, cached_tok, exact_usd, floor_usd = _parse_usage(
         profile, body.get("usage"), estimate_cost_usd=_r.estimate_cost_usd
@@ -391,135 +364,41 @@ def dispatch_tool_free_openai_compat(
     usage_source = "chat_usage" if exact_usd is not None else "unknown"
     effective_usd = exact_usd if exact_usd is not None else (floor_usd if floor_usd > 0 else None)
 
-    reported_model = body.get("model")
-    if isinstance(reported_model, str) and reported_model.strip():
-        if not _r._model_matches(profile, reported_model.strip()):
-            return _r.ExecutionResult(
-                ok=False,
-                output="",
-                usage_source=usage_source,
-                exit_code=1,
-                provider=profile.name,
-                model=profile.model,
-                identity_drift=True,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                cached_input_tokens=cached_tok,
-                actual_usd=effective_usd,
-                known_usd=floor_usd if floor_usd > 0 else effective_usd,
-                error="model_identity_drift",
-            )
-
-    if truncated_200:
+    def _fail_body(error: str, *, identity_drift: bool = False, actual_override: float | None = None) -> Any:
+        act = actual_override if actual_override is not None else effective_usd
         return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source=usage_source,
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cached_input_tokens=cached_tok,
-            actual_usd=effective_usd,
-            known_usd=floor_usd if floor_usd > 0 else effective_usd,
-            error="http_incomplete_read",
+            ok=False, output="", usage_source=usage_source, exit_code=1,
+            provider=profile.name, model=profile.model, identity_drift=identity_drift,
+            input_tokens=in_tok, output_tokens=out_tok, cached_input_tokens=cached_tok,
+            actual_usd=act, known_usd=floor_usd if floor_usd > 0 else act, error=error,
         )
 
+    reported_model = body.get("model")
+    if isinstance(reported_model, str) and reported_model.strip() and not _r._model_matches(profile, reported_model.strip()):
+        return _fail_body("model_identity_drift", identity_drift=True)
+    if truncated_200:
+        return _fail_body("http_incomplete_read")
     if _r.profile_is_paid(profile) and budget_cap >= 0:
         check_usd = exact_usd if exact_usd is not None else floor_usd
         if check_usd > budget_cap + 1e-9:
-            return _r.ExecutionResult(
-                ok=False,
-                output="",
-                usage_source=usage_source,
-                exit_code=1,
-                provider=profile.name,
-                model=profile.model,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                cached_input_tokens=cached_tok,
-                actual_usd=check_usd,
-                known_usd=floor_usd if floor_usd > 0 else check_usd,
-                error=f"budget cap exceeded ({check_usd:.6f} > {budget_cap:.6f} USD)",
-            )
-
+            return _fail_body(f"budget cap exceeded ({check_usd:.6f} > {budget_cap:.6f} USD)", actual_override=check_usd)
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source=usage_source,
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cached_input_tokens=cached_tok,
-            actual_usd=effective_usd,
-            known_usd=floor_usd if floor_usd > 0 else effective_usd,
-            error="invalid_response_schema: missing choices[0]",
-        )
+        return _fail_body("invalid_response_schema: missing choices[0]")
     msg = choices[0].get("message")
     if not isinstance(msg, dict):
-        return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source=usage_source,
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cached_input_tokens=cached_tok,
-            actual_usd=effective_usd,
-            known_usd=floor_usd if floor_usd > 0 else effective_usd,
-            error="invalid_response_schema: missing message",
-        )
+        return _fail_body("invalid_response_schema: missing message")
     if msg.get("tool_calls"):
-        return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source=usage_source,
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cached_input_tokens=cached_tok,
-            actual_usd=effective_usd,
-            known_usd=floor_usd if floor_usd > 0 else effective_usd,
-            error=(
-                "http_coding_loop_removed: openai_compat is ToolFreeInference only; "
-                "use a NativeWorker CLI/ACP provider (agy/codex/claude/orca/t3/mcode) for coding"
-            ),
+        return _fail_body(
+            "http_coding_loop_removed: openai_compat is ToolFreeInference only; "
+            "use a NativeWorker CLI/ACP provider (agy/codex/claude/orca/t3/mcode) for coding"
         )
     if not isinstance(msg.get("content"), str):
-        return _r.ExecutionResult(
-            ok=False,
-            output="",
-            usage_source=usage_source,
-            exit_code=1,
-            provider=profile.name,
-            model=profile.model,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cached_input_tokens=cached_tok,
-            actual_usd=effective_usd,
-            known_usd=floor_usd if floor_usd > 0 else effective_usd,
-            error="invalid_response_schema: missing message.content",
-        )
+        return _fail_body("invalid_response_schema: missing message.content")
 
     return _r.ExecutionResult(
-        ok=True,
-        output=msg["content"],
-        usage_source=usage_source,
-        exit_code=0,
-        provider=profile.name,
-        model=profile.model,
-        input_tokens=in_tok,
-        output_tokens=out_tok,
-        cached_input_tokens=cached_tok,
-        actual_usd=exact_usd,
+        ok=True, output=msg["content"], usage_source=usage_source, exit_code=0,
+        provider=profile.name, model=profile.model, input_tokens=in_tok, output_tokens=out_tok,
+        cached_input_tokens=cached_tok, actual_usd=exact_usd,
         known_usd=exact_usd if exact_usd is not None else floor_usd,
     )

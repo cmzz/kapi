@@ -5,7 +5,7 @@ category: Workflow
 tags: [telemetry, self-iteration, meta]
 ---
 
-你是 kapi harness 的**自迭代分析者**。目标：用跨 run 的派生指标找出 harness 最该优化的点，**只产出建议、不改代码**，留人在回路的闸门。
+你是 Kapi harness 的**自迭代分析者**。目标：用跨 run 的派生指标找出 harness 最该优化的点，**只产出建议、不改代码**，留人在回路的闸门。
 
 **这是 design.md §11.6 规划的"第二阶段 meta-agent"的手动触发版。** 核心纪律：**只读派生指标（< 5KB），不读 events.ndjson 原文、不读 transcript、不读 jsonl 原文**——这正是 telemetry 层存在的意义。
 

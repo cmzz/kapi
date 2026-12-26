@@ -153,9 +153,19 @@ def _run_local_attempt_worker(
             return event
 
         is_observe_goal = goal_snapshot.get("budget_policy") == "observe"
+        warm_strategy, warm_parent, warm_sid, wt_id = _daemon._eval_warm_retry(
+            store, goal_snapshot, task, prior_attempts, gen_profile, str(base_sha), wt_path
+        )
+        exec_strategy = "cold_control" if warm_strategy == "cold_control" else "cold_forced"
         dispatch_kwargs: dict[str, Any] = {"prompt": prompt, "cwd": wt_path}
         if _daemon._dispatch_accepts_kw(dispatch_fn, "scratch_dir"):
             dispatch_kwargs["scratch_dir"] = scratch_dir
+        if warm_sid and _daemon._dispatch_accepts_kw(dispatch_fn, "resume_session_id"):
+            if (gen_profile.adapter == "cli" and _router._protocol(gen_profile) in ("claude", "codex", "agy", "mcode")) or getattr(dispatch_fn, "func", dispatch_fn) is not _router.dispatch_profile:
+                dispatch_kwargs["resume_session_id"] = warm_sid
+                exec_strategy = warm_strategy
+        if _daemon._dispatch_accepts_kw(dispatch_fn, "retry_strategy"):
+            dispatch_kwargs["retry_strategy"] = exec_strategy
 
         caller_cap = _daemon._extract_bound_kw(dispatch_fn, "max_budget_usd")
         eff_attempt_cap = max(0.0, min(float(caller_cap), est_usd)) if caller_cap is not None else est_usd
@@ -503,11 +513,25 @@ def _run_local_attempt_worker(
                 }
                 return event
 
+            _daemon._record_warm_session(
+                store, goal_snapshot, task, aid, gen_profile, str(base_sha), wt_id,
+                warm_parent, exec_strategy, exec_res, "completed" if exec_res.ok else "failed",
+            )
+            if wt_path is not None and wt_path.exists() and (has_tree_change or not exec_res.ok):
+                try:
+                    from . import providers as _providers
+                    _providers.create_attempt_checkpoint(wt_path, goal_id=goal_id, attempt_id=aid, message=f"kapi attempt checkpoint {aid}")
+                except Exception:
+                    pass
+
             if not exec_res.ok and not has_tree_change:
                 fail_reason = exec_res.error or f"worker_failed:rc={exec_res.exit_code}"
                 from . import providers as _providers
 
-                _ul = _providers.classify_usage_limit(f"{fail_reason}\n{exec_res.output or ''}")
+                _ul = _providers.classify_usage_limit(
+                    f"{fail_reason}\n{exec_res.output or ''}",
+                    payload=getattr(exec_res, "usage_limit_event", None),
+                )
                 if _ul.auto_resumable and _ul.reset_at is not None:
                     store.park_goal_quota_wait(
                         goal_id,
@@ -702,8 +726,11 @@ def dispatch_local_parallel_batch(
         return []
     if (goal.get("execution_runtime") or "local") != "local":
         return []
-    if store.list_approvals(goal_id, status="pending"):
-        return []
+    if store.has_blocking_approval(goal_id):
+        # Goal-wide approval blocks all; task-local approvals only block their own task (already filtered by list_ready_tasks)
+        ready_check = store.list_ready_tasks(goal_id)
+        if not ready_check or all(store.has_blocking_approval(goal_id, task_id=t["task_id"]) for t in ready_check):
+            return []
     if goal.get("contract") and not goal.get("start_key"):
         return []
     if (goal.get("contract") or {}).get("allow_kapi_source_edits"):
@@ -914,10 +941,10 @@ def _goal_eligible_for_local_parallel(store: KapiStore, goal: dict[str, Any]) ->
         return False
     if not goal.get("baseline") and goal.get("target_metric") is not None and goal.get("base_sha"):
         return False
-    if store.list_approvals(goal["goal_id"], status="pending"):
-        return False
     ready = store.list_ready_tasks(goal["goal_id"])
     if not ready:
+        return False
+    if all(store.has_blocking_approval(goal["goal_id"], task_id=t["task_id"]) for t in ready):
         return False
     if ready[0].get("kind", "code") != "code":
         return False

@@ -5,11 +5,14 @@ import json
 from pathlib import Path
 
 
-def build(out: Path) -> None:
+def build(out: Path, *, force: bool = False) -> None:
     root = Path(__file__).resolve().parents[1] / "plugins" / "kapi"
     manifest = json.loads((root / ".claude-plugin/plugin.json").read_text())
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ValueError("Use a new or empty output directory")
+        if not force:
+            raise ValueError("Use a new or empty output directory")
+        import shutil
+        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
     (out / ".antigravity-plugin").mkdir()
     (out / "assets").mkdir()
@@ -31,4 +34,6 @@ def build(out: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    build(parser.parse_args().out)
+    parser.add_argument("--force", action="store_true", help="Replace existing output directory contents")
+    args = parser.parse_args()
+    build(args.out, force=args.force)

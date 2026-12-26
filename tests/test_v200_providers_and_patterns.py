@@ -89,7 +89,8 @@ def test_all_six_first_class_providers_registered_and_build_native_argv(tmp_path
     assert "--no-subagents" in c_start
     assert 'model_reasoning_effort="xhigh"' in c_start
     c_resume = codex.build_resume_argv(c_req)
-    assert c_resume[:4] == ["codex", "exec", "resume", "cdx-thread-7"]
+    assert c_resume[:6] == ["codex", "exec", "--sandbox", "workspace-write", "resume", "cdx-thread-7"]
+    assert "--no-subagents" not in c_resume
     assert 'model_reasoning_effort="xhigh"' in c_resume  # Dropped by Codex unless re-passed!
     c_fork = codex.build_fork_argv(c_req)
     assert c_fork[:4] == ["codex", "exec", "fork", "cdx-thread-7"]

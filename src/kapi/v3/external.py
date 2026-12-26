@@ -85,12 +85,13 @@ def export_handoff(
         and goal["start_key"]
         and goal["phase"] == "active"
         and not goal["wait_kind"]
-        and not store.list_approvals(goal_id, status="pending")
     ):
         raise ConflictError("ZCode needs a started, active OpenSpec goal")
     contracts.validate_contract(goal["contract"])
     _profile(goal, profiles)
     task = _check_task(store, goal, task_id)
+    if store.has_blocking_approval(goal_id, task_id=task["task_id"]):
+        raise ConflictError("ZCode task blocked by pending human approval")
     baseline = daemon._measure_baseline(store, goal, oracle.run_oracle)
     if baseline:
         return baseline

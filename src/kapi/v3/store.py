@@ -1523,6 +1523,17 @@ class KapiStore:
                 "resolved_approvals": resolved_aprs,
             }
 
+    def has_blocking_approval(self, goal_id: str, *, task_id: str | None = None) -> bool:
+        """Return True if a pending goal-wide approval or task-scoped approval for `task_id` blocks dispatch."""
+        with self._ro() as conn:
+            return self._pending_approval(conn, goal_id, task_id=task_id)
+
+    def constraints_revision(self, goal_id: str) -> int:
+        from . import constraints as _constraints
+
+        with self._ro() as conn:
+            return _constraints.constraints_revision(conn, goal_id)
+
     def add_constraint(
         self,
         goal_id: str,
@@ -1531,6 +1542,7 @@ class KapiStore:
         invalidation_condition: str = "",
         supersedes_id: str = "",
         expected_revision: int | None = None,
+        expected_constraints_revision: int | None = None,
     ) -> dict[str, Any]:
         from . import constraints as _constraints
         from .registry import scan_secrets
@@ -1548,6 +1560,9 @@ class KapiStore:
                 raise ConflictError(f"cannot add constraint to terminal goal (phase={grow['phase']!r})")
             if expected_revision is not None and int(grow["revision"]) != int(expected_revision):
                 raise ConflictError("stale goal revision")
+            cur_crev = _constraints.constraints_revision(conn, goal_id)
+            if expected_constraints_revision is not None and cur_crev != int(expected_constraints_revision):
+                raise ConflictError("stale constraints revision")
             rec = _constraints.add_constraint(
                 conn,
                 goal_id=goal_id,
@@ -1555,14 +1570,8 @@ class KapiStore:
                 invalidation_condition=invalidation_condition,
                 supersedes_id=supersedes_id,
             )
-            new_rev = int(grow["revision"])
-            if expected_revision is not None:
-                new_rev += 1
-                conn.execute(
-                    "UPDATE goals SET revision = ?, updated_at = ? WHERE goal_id = ?",
-                    (new_rev, _utc_now(), goal_id),
-                )
-            rec["goal_revision"] = new_rev
+            rec["goal_revision"] = int(grow["revision"])
+            rec["constraints_revision"] = _constraints.constraints_revision(conn, goal_id)
             self._append_event(conn, goal_id, "goal.constraint_added", {"constraint_id": rec["constraint_id"]})
             return rec
 
@@ -1573,6 +1582,7 @@ class KapiStore:
         *,
         reason: str = "resolved",
         expected_revision: int | None = None,
+        expected_constraints_revision: int | None = None,
     ) -> dict[str, Any]:
         from . import constraints as _constraints
 
@@ -1584,15 +1594,12 @@ class KapiStore:
                 raise ConflictError(f"cannot close constraint on terminal goal (phase={grow['phase']!r})")
             if expected_revision is not None and int(grow["revision"]) != int(expected_revision):
                 raise ConflictError("stale goal revision")
+            cur_crev = _constraints.constraints_revision(conn, goal_id)
+            if expected_constraints_revision is not None and cur_crev != int(expected_constraints_revision):
+                raise ConflictError("stale constraints revision")
             rec = _constraints.close_constraint(conn, goal_id=goal_id, constraint_id=constraint_id, reason=reason)
-            new_rev = int(grow["revision"])
-            if expected_revision is not None:
-                new_rev += 1
-                conn.execute(
-                    "UPDATE goals SET revision = ?, updated_at = ? WHERE goal_id = ?",
-                    (new_rev, _utc_now(), goal_id),
-                )
-            rec["goal_revision"] = new_rev
+            rec["goal_revision"] = int(grow["revision"])
+            rec["constraints_revision"] = _constraints.constraints_revision(conn, goal_id)
             self._append_event(
                 conn, goal_id, "goal.constraint_closed", {"constraint_id": constraint_id, "reason": reason}
             )
@@ -1600,24 +1607,10 @@ class KapiStore:
 
     def list_constraints(self, goal_id: str, *, active_only: bool = False) -> list[dict[str, Any]]:
         """Read-only constraint listing (never acquires write lock or runs DDL)."""
+        from . import constraints as _constraints
+
         with self._ro() as conn:
-            tbl = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_constraints'"
-            ).fetchone()
-            if tbl is None:
-                return []
-            if active_only:
-                rows = conn.execute(
-                    "SELECT * FROM goal_constraints WHERE goal_id = ? AND status = 'active' "
-                    "ORDER BY created_at ASC, rowid ASC",
-                    (goal_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM goal_constraints WHERE goal_id = ? ORDER BY created_at ASC, rowid ASC",
-                    (goal_id,),
-                ).fetchall()
-            return [dict(r) for r in rows]
+            return _constraints.list_constraints(conn, goal_id, active_only=active_only)
 
     def park_goal_quota_wait(
         self,

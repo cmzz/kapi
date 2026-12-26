@@ -245,16 +245,19 @@ _CODEX_NONFATAL_CONFIG_WARNING_RE = re.compile(
 _CODEX_WARNING_ALLOWED_KEYS: frozenset[str] = frozenset({"type", "message", "thread_id", "session_id", "timestamp"})
 
 
+_CODEX_WARNING_DETAIL_LINE_RE = re.compile(
+    r"(?i)\A\s*(?:user|project|system)\s*\([^)]+\):\s*`[a-z0-9_.-]+`\s+is\s+(?:ignored|deprecated\b)"
+)
+
+
 def _is_codex_nonfatal_config_warning(protocol: str, kind: str | None, event: dict[str, Any]) -> bool:
     """Return True ONLY for pure codex-cli startup config-deprecation warnings wrapped as `type: 'error'`
     or `type: 'item.completed'` with `item.type == 'error'` (codex-cli 0.179+).
 
-    Rejects any event carrying structured error/status/result/billing fields, duplicate keys,
-    provider failure signatures, or non-matching leading text so real errors always fail closed.
+    Every non-empty line in `message` must match the config-deprecation header or detail pattern so
+    mixed warning+fatal messages fail closed.
     """
-    if protocol != "codex":
-        return False
-    if event.get("_json_dup_conflict") or event.get("_json_dup_keys"):
+    if protocol != "codex" or event.get("_json_dup_conflict") or event.get("_json_dup_keys"):
         return False
     target = event
     if kind == "item.completed":
@@ -276,18 +279,20 @@ def _is_codex_nonfatal_config_warning(protocol: str, kind: str | None, event: di
     for sk in ("type", "thread_id", "session_id"):
         if sk in event and not isinstance(event[sk], str):
             return False
-    if "timestamp" in event:
-        ts = event["timestamp"]
-        if isinstance(ts, bool) or not isinstance(ts, (str, int, float)):
-            return False
+    if "timestamp" in event and (isinstance(event["timestamp"], bool) or not isinstance(event["timestamp"], (str, int, float))):
+        return False
     if event_carries_billing_fields(event) or _record_has_http_failure_status(event):
         return False
     msg = target.get("message")
-    if not isinstance(msg, str) or not msg.strip():
+    if not isinstance(msg, str) or not msg.strip() or classify_provider_failure_text(msg):
         return False
-    if classify_provider_failure_text(msg):
+    non_empty = [ln for ln in msg.splitlines() if ln.strip()]
+    if not non_empty or not _CODEX_NONFATAL_CONFIG_WARNING_RE.match(non_empty[0]):
         return False
-    return bool(_CODEX_NONFATAL_CONFIG_WARNING_RE.match(msg))
+    return all(
+        _CODEX_NONFATAL_CONFIG_WARNING_RE.match(ln) or _CODEX_WARNING_DETAIL_LINE_RE.match(ln)
+        for ln in non_empty[1:]
+    )
 
 
 def _norm_err_key(raw_key: Any) -> str:
@@ -453,7 +458,26 @@ def _extract_structured_error_text(*records: Any, include_result_fields: bool = 
     return "\n".join(parts)
 
 
+def _extract_usage_limit_payload(*records: Any) -> dict[str, Any] | None:
+    """Preserve structured quota/resetAt payloads so Pattern 4 auto-parking receives resetAt."""
+    _KEYS = ("resetAt", "reset_at", "resets_at", "usage_limit", "usage_limit_reached", "retry_after")
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        for cand in (rec, rec.get("error"), rec.get("item"), rec.get("data")):
+            if not isinstance(cand, dict):
+                continue
+            code = str(cand.get("code") or cand.get("type") or cand.get("error_type") or "").lower()
+            if "usage_limit" in code or any(k in cand for k in _KEYS):
+                return dict(cand)
+    return None
+
+
 def _assign_reply_failure(reply: Reply, *records: Any, include_result_fields: bool = False) -> None:
+    if reply.usage_limit_event is None:
+        ul_ev = _extract_usage_limit_payload(*records)
+        if ul_ev is not None:
+            reply.usage_limit_event = ul_ev
     classified = classify_provider_failure_text(
         _extract_structured_error_text(*records, include_result_fields=include_result_fields)
     )
@@ -478,6 +502,7 @@ class Reply:
     delegation_seen: bool = False
     notice_usd_floor: float = 0.0
     notice_events: list[dict] = field(default_factory=list)
+    usage_limit_event: dict[str, Any] | None = None
 
 
 _BILLING_MAX_INT_KEYS: frozenset[str] = frozenset(
@@ -936,10 +961,6 @@ def _event_carries_any_billing_signal(event: dict[str, Any], _depth: int = 0) ->
                 if _event_carries_any_billing_signal(sd, _depth + 1):
                     return True
     return False
-
-
-def _event_carries_explicit_usd_billing(event: dict[str, Any]) -> bool:
-    return extract_nested_explicit_usd_floor(event)[0]
 
 
 def _promote_kind_for_event_field(

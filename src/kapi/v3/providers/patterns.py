@@ -264,7 +264,8 @@ def latest_provider_session(
     goal_id: str,
     task_id: str,
 ) -> dict[str, Any] | None:
-    ensure_provider_sessions_table(conn)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_sessions'").fetchone() is None:
+        return None
     row = conn.execute(
         """
         SELECT * FROM provider_sessions

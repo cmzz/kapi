@@ -225,7 +225,7 @@ class CodexWorker(_BaseCliNativeWorker):
     )
 
     def _shared_flags(self, req: NativeRunRequest) -> list[str]:
-        flags: list[str] = ["--json", "--sandbox", "workspace-write"]
+        flags: list[str] = ["--json"]
         if req.model:
             flags += ["--model", req.model]
         eff = _normalize_effort(req.effort)
@@ -234,19 +234,21 @@ class CodexWorker(_BaseCliNativeWorker):
             flags += ["-c", f'model_reasoning_effort="{eff}"']
         if req.schema_path is not None:
             flags += ["--output-schema", str(req.schema_path)]
-        if req.subagents is True:
-            flags.append("--subagents")
-        elif req.subagents is False:
-            flags.append("--no-subagents")
         return flags
 
     def build_start_argv(self, req: NativeRunRequest) -> list[str]:
-        return [self.binary, "exec", *self._shared_flags(req), "-"]
+        extra: list[str] = ["--sandbox", "workspace-write"]
+        if req.subagents is True:
+            extra.append("--subagents")
+        elif req.subagents is False:
+            extra.append("--no-subagents")
+        return [self.binary, "exec", *extra, *self._shared_flags(req), "-"]
 
     def build_resume_argv(self, req: NativeRunRequest) -> list[str]:
         if not req.session_id:
             raise ValueError("codex resume requires session_id")
-        return [self.binary, "exec", "resume", req.session_id, *self._shared_flags(req), "-"]
+        # codex-cli 0.179+: --sandbox belongs on parent `codex exec` BEFORE `resume <sid>`
+        return [self.binary, "exec", "--sandbox", "workspace-write", "resume", req.session_id, *self._shared_flags(req), "-"]
 
     def build_fork_argv(self, req: NativeRunRequest) -> list[str]:
         if not req.session_id:

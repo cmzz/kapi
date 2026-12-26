@@ -14,10 +14,6 @@ from . import __version__
 from . import _io
 
 
-def _not_implemented(args: argparse.Namespace) -> None:
-    _io.emit_error("not_implemented", f"命令尚未实现：{args._cmd_path}", exit_code=1)
-
-
 def _make_handler(module_name: str, func_name: str) -> Callable[[argparse.Namespace], None]:
     """惰性导入子模块的 handler，避免启动时全量 import。"""
 

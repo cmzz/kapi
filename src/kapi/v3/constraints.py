@@ -121,13 +121,35 @@ def close_constraint(
     return dict(row) if isinstance(row, sqlite3.Row) else {"constraint_id": constraint_id, "status": "closed"}
 
 
+def _has_constraints_table(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_constraints'"
+        ).fetchone()
+        is not None
+    )
+
+
+def constraints_revision(conn: sqlite3.Connection, goal_id: str) -> int:
+    """Monotonic revision for a goal's constraints ledger (pure read-only, zero DDL)."""
+    if not _has_constraints_table(conn):
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) + COALESCE(SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END), 0) "
+        "FROM goal_constraints WHERE goal_id = ?",
+        (goal_id,),
+    ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
+
+
 def list_constraints(
     conn: sqlite3.Connection,
     goal_id: str,
     *,
     active_only: bool = False,
 ) -> list[dict[str, Any]]:
-    ensure_constraints_table(conn)
+    if not _has_constraints_table(conn):
+        return []
     if active_only:
         rows = conn.execute(
             "SELECT * FROM goal_constraints WHERE goal_id = ? AND status = 'active' "

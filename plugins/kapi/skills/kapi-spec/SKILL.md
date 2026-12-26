@@ -24,7 +24,7 @@ This skill is a host adapter, not a second workflow definition.
 ### Kimi host adapter mapping
 
 - Run the canonical `kapi init` command with `--runtime-host kimi`.
-- Map each `kapi-spec-writer` Claude `Agent` spawn to Kimi's `Agent` tool, called without explicitly passing `subagent_type` (or explicitly passing `subagent_type="coder"`, Kimi's built-in default profile) — a custom profile named for this kapi writer is not assumed to exist. Pass `.spawn_prompt` unchanged and require it to read `.prompt_file` before writing artifacts.
+- Map each `kapi-spec-writer` Claude `Agent` spawn to Kimi's `Agent` tool, called without explicitly passing `subagent_type` (or explicitly passing `subagent_type="coder"`, Kimi's built-in default profile) — a custom profile named for this Kapi writer is not assumed to exist. Pass `.spawn_prompt` unchanged and require it to read `.prompt_file` before writing artifacts.
 - Map `AskUserQuestion` to Kimi's user-input mechanism, retaining the canonical `--auto` prohibition.
 - `kapi spec review run` has built-in backend-aware routing: with no explicit `[spec_review].engine` configured, specs written by a Kimi sub-agent default to Codex review (only codex-written specs default to Claude review). An explicit engine choice (e.g. `--engine claude`) is always honored. A dependency or execution failure stops the review; Kimi MUST NOT review its own spec as a fallback.
 

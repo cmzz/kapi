@@ -684,11 +684,6 @@ def _tool_decision_inspect(
     return _tool_json_result(result, is_error=False)
 
 
-def _build_digest_for_goal(store: KapiStore, goal_id: str) -> dict[str, Any]:
-    builder = getattr(_digest, "build_digest", None) or _digest.build_digest_data
-    return builder(store, goal_id)
-
-
 def _build_parallel_wave_summary(store: KapiStore, goal_id: str) -> dict[str, Any]:
     try:
         ready_info = _host_driver.list_ready_tasks(store, goal_id)
