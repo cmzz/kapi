@@ -160,31 +160,41 @@ def render_constraints_tail(
         return {"text": "", "tokens": 0, "included_ids": [], "truncated": False, "digest": ""}
 
     header = "## Working-State Constraints (Active Ledger)"
+    trunc_line = "- [truncated: older constraints omitted to enforce <=500 token cap]"
     budget = max(32, int(max_tokens))
-    used = estimate_tokens(header + "\n")
-    chosen_rev: list[tuple[str, str]] = []
-    truncated = False
-
-    # Prefer newest active constraints if over budget, then restore chronological order
-    for item in reversed(active):
+    formatted = []
+    for item in active:
         inv = f" [invalidate if: {item['invalidation_condition']}]" if item.get("invalidation_condition") else ""
-        line = f"- [{item['constraint_id']}] {item['body']}{inv}"
-        toks = estimate_tokens(line + "\n")
-        if used + toks > budget:
-            truncated = True
-            continue
-        used += toks
-        chosen_rev.append((item["constraint_id"], line))
+        formatted.append((item["constraint_id"], f"- [{item['constraint_id']}] {item['body']}{inv}"))
+
+    full_text = "\n".join([header, *(ln for _, ln in formatted)])
+    if estimate_tokens(full_text) <= budget:
+        return {
+            "text": full_text,
+            "tokens": estimate_tokens(full_text),
+            "included_ids": [cid for cid, _ in formatted],
+            "truncated": False,
+            "digest": hashlib.sha256(full_text.encode("utf-8")).hexdigest()[:16],
+        }
+
+    # Reserve exact space for header + truncation notice BEFORE packing newest constraints
+    chosen_rev: list[tuple[str, str]] = []
+    for cid, line in reversed(formatted):
+        cand_lines = [header, *(ln for _, ln in reversed(chosen_rev)), line, trunc_line]
+        if estimate_tokens("\n".join(cand_lines)) <= budget:
+            chosen_rev.append((cid, line))
 
     chosen = list(reversed(chosen_rev))
-    lines = [header, *(ln for _, ln in chosen)]
-    if truncated:
-        lines.append("- [truncated: older constraints omitted to enforce <=500 token cap]")
+    lines = [header, *(ln for _, ln in chosen), trunc_line]
     text = "\n".join(lines)
+    while chosen and estimate_tokens(text) > budget:
+        chosen.pop(0)
+        lines = [header, *(ln for _, ln in chosen), trunc_line]
+        text = "\n".join(lines)
     return {
         "text": text,
         "tokens": estimate_tokens(text),
         "included_ids": [cid for cid, _ in chosen],
-        "truncated": truncated,
+        "truncated": True,
         "digest": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
     }

@@ -261,37 +261,71 @@ def dispatch_tool_free_openai_compat(
                     truncated_200 = True
     except urllib.error.HTTPError as exc:
         err_bytes = b""
+        err_read_complete = True
         try:
             err_bytes = exc.read()
         except http.client.IncompleteRead as ir:
             err_bytes = ir.partial or b""
+            err_read_complete = False
         except Exception:
-            pass
+            err_read_complete = False
         err_in = err_out = err_cached = 0
         err_cost: float | None = None
         err_floor = 0.0
+        err_body_ok = False
+        err_has_choices = False
         try:
             err_body = json.loads(err_bytes.decode("utf-8", errors="replace"))
-            if isinstance(err_body, dict) and isinstance(err_body.get("usage"), dict):
-                err_in, err_out, err_cached, exact_u, err_floor = _parse_usage(
-                    profile, err_body["usage"], estimate_cost_usd=_r.estimate_cost_usd
+            if isinstance(err_body, dict):
+                err_body_ok = True
+                err_has_choices = bool(
+                    err_body.get("choices")
+                    or err_body.get("output_text")
+                    or err_body.get("output")
+                    or err_body.get("content")
+                    or err_body.get("text")
                 )
-                err_cost = exact_u if exact_u is not None else (err_floor if err_floor > 0 else None)
+                if isinstance(err_body.get("usage"), dict):
+                    err_in, err_out, err_cached, exact_u, err_floor = _parse_usage(
+                        profile, err_body["usage"], estimate_cost_usd=_r.estimate_cost_usd
+                    )
+                    err_cost = exact_u if exact_u is not None else (err_floor if err_floor > 0 else None)
         except Exception:
             pass
+        err_text = err_bytes.decode("utf-8", errors="replace")
+        auth_code = ""
+        if exc.code == 401:
+            auth_code = "auth_required"
+        elif exc.code == 403:
+            auth_code = "permission_denied"
+        elif exc.code in (402, 429):
+            auth_code = "quota_or_rate_limit"
+        pre_inf_auth = bool(
+            auth_code
+            and err_read_complete
+            and (err_body_ok or not err_bytes.strip())
+            and not err_has_choices
+            and err_in == 0
+            and err_out == 0
+            and err_cached == 0
+            and (err_cost is None or err_cost == 0.0)
+            and err_floor == 0.0
+        )
         return _r.ExecutionResult(
             ok=False,
             output="",
-            usage_source="chat_usage" if err_cost is not None else "unknown",
+            usage_source="zero_token_auth_error" if pre_inf_auth else ("chat_usage" if err_cost is not None else "unknown"),
             exit_code=1,
             provider=profile.name,
             model=profile.model,
             input_tokens=err_in,
             output_tokens=err_out,
             cached_input_tokens=err_cached,
-            actual_usd=err_cost,
-            known_usd=err_floor if err_floor > 0 else None,
-            error=f"HTTP {exc.code}: {exc.reason}",
+            actual_usd=0.0 if pre_inf_auth else err_cost,
+            known_usd=0.0 if pre_inf_auth else (err_floor if err_floor > 0 else None),
+            provider_failure_code=auth_code,
+            pre_inference_auth_failure=pre_inf_auth,
+            error=f"http dispatch failed: HTTP {exc.code}: {exc.reason}" + (f" ({err_text[:120]})" if err_text else ""),
         )
     except TimeoutError:
         return _r.ExecutionResult(

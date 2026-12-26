@@ -473,14 +473,15 @@ class KapiStore:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column name" not in str(exc).lower():
                             raise
-                # Only sync Orca, Outbox & Remote tables when already installed (zero new tables on legacy DB open).
+                policy.migrate(conn)
+                # Sync Orca, Outbox & Remote tables AFTER policy.migrate() so user_version is 32
+                # and writer32_* triggers are properly installed on all auxiliary tables!
                 if self._has_orca_tables_in_conn(conn):
                     self._ensure_orca_tables_in_conn(conn)
                 if self._has_outbox_tables_in_conn(conn):
                     self._ensure_outbox_tables_in_conn(conn)
                 if self._has_remote_tables_in_conn(conn):
                     self._ensure_remote_tables_in_conn(conn)
-                policy.migrate(conn)
                 conn.execute("COMMIT;")
             except Exception:
                 try:
@@ -1447,6 +1448,8 @@ class KapiStore:
             grow = conn.execute("SELECT * FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
             if grow is None:
                 raise NotFoundError(f"goal not found: {goal_id}")
+            if grow["phase"] in ("verified", "aborted"):
+                raise ConflictError(f"cannot requeue task on terminal goal (phase={grow['phase']!r})")
             if int(grow["revision"]) != int(expected_revision):
                 raise ConflictError("stale goal revision")
             trow = conn.execute(
@@ -1455,11 +1458,25 @@ class KapiStore:
             ).fetchone()
             if trow is None:
                 raise NotFoundError(f"task not found: {task_id}")
-            if trow["kind"] == "final" or trow["status"] == "verified":
+            if trow["kind"] == "final" or trow["status"] not in ("pending", "failed"):
                 raise ConflictError(f"cannot requeue task in status {trow['status']!r} / kind {trow['kind']!r}")
-            # Resolve any task-scoped pending approvals for this task
+            if trow["owner_attempt_id"]:
+                raise ConflictError(f"cannot requeue task owned by live attempt {trow['owner_attempt_id']}")
+            # Guard goals.revision bump against ANY in-flight attempt in this goal (matching amend_task)
+            inflight_any = conn.execute(
+                "SELECT task_id, attempt_id, status FROM attempts WHERE goal_id = ? "
+                "AND status IN ('reserved', 'running', 'committed', 'verifying') LIMIT 1",
+                (goal_id,),
+            ).fetchone()
+            if inflight_any is not None:
+                raise ConflictError(
+                    f"cannot requeue task while goal has active attempt {inflight_any['attempt_id']} "
+                    f"on {inflight_any['task_id']} ({inflight_any['status']})"
+                )
+            # Resolve only non-safety task-scoped pending approvals for this task
+            _SAFETY_APPROVAL_KINDS = ("fenced_unknown", "external_result", "blocked_escalation")
             rows = conn.execute(
-                "SELECT approval_id, details_json FROM human_approvals WHERE goal_id = ? AND status = 'pending'",
+                "SELECT approval_id, kind, details_json FROM human_approvals WHERE goal_id = ? AND status = 'pending'",
                 (goal_id,),
             ).fetchall()
             resolved_aprs: list[str] = []
@@ -1469,15 +1486,21 @@ class KapiStore:
                 except Exception:
                     det = {}
                 if isinstance(det, dict) and det.get("scope") == "task" and det.get("task_id") == task_id:
+                    if r["kind"] in _SAFETY_APPROVAL_KINDS:
+                        raise ConflictError(
+                            f"cannot auto-approve safety gate {r['approval_id']} ({r['kind']}) via requeue"
+                        )
                     conn.execute(
                         "UPDATE human_approvals SET status = 'approved', decision_note = ?, decided_at = ? "
                         "WHERE approval_id = ?",
                         (f"requeued:{reason}", now, r["approval_id"]),
                     )
                     resolved_aprs.append(r["approval_id"])
+            if trow["status"] == "pending" and not resolved_aprs:
+                raise ConflictError("pending task has no local task-scoped block to requeue")
             conn.execute(
-                "UPDATE tasks SET status = 'pending', revision = revision + 1, updated_at = ? "
-                "WHERE task_id = ? AND goal_id = ?",
+                "UPDATE tasks SET status = 'pending', retry_count = 0, owner_attempt_id = NULL, "
+                "revision = revision + 1, updated_at = ? WHERE task_id = ? AND goal_id = ?",
                 (now, task_id, goal_id),
             )
             new_rev = int(grow["revision"]) + 1
@@ -1507,12 +1530,24 @@ class KapiStore:
         body: str,
         invalidation_condition: str = "",
         supersedes_id: str = "",
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         from . import constraints as _constraints
+        from .registry import scan_secrets
+
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("constraint body must be a non-empty string")
+        if scan_secrets(body) or scan_secrets(invalidation_condition or ""):
+            raise ValueError("constraint_contains_secrets")
 
         with self._tx() as conn:
-            if conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
+            grow = conn.execute("SELECT phase, revision FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            if grow is None:
                 raise NotFoundError(f"goal not found: {goal_id}")
+            if grow["phase"] in ("verified", "aborted"):
+                raise ConflictError(f"cannot add constraint to terminal goal (phase={grow['phase']!r})")
+            if expected_revision is not None and int(grow["revision"]) != int(expected_revision):
+                raise ConflictError("stale goal revision")
             rec = _constraints.add_constraint(
                 conn,
                 goal_id=goal_id,
@@ -1523,10 +1558,24 @@ class KapiStore:
             self._append_event(conn, goal_id, "goal.constraint_added", {"constraint_id": rec["constraint_id"]})
             return rec
 
-    def close_constraint(self, goal_id: str, constraint_id: str, *, reason: str = "resolved") -> dict[str, Any]:
+    def close_constraint(
+        self,
+        goal_id: str,
+        constraint_id: str,
+        *,
+        reason: str = "resolved",
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         from . import constraints as _constraints
 
         with self._tx() as conn:
+            grow = conn.execute("SELECT phase, revision FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            if grow is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            if grow["phase"] in ("verified", "aborted"):
+                raise ConflictError(f"cannot close constraint on terminal goal (phase={grow['phase']!r})")
+            if expected_revision is not None and int(grow["revision"]) != int(expected_revision):
+                raise ConflictError("stale goal revision")
             rec = _constraints.close_constraint(conn, goal_id=goal_id, constraint_id=constraint_id, reason=reason)
             self._append_event(
                 conn, goal_id, "goal.constraint_closed", {"constraint_id": constraint_id, "reason": reason}
@@ -1534,10 +1583,95 @@ class KapiStore:
             return rec
 
     def list_constraints(self, goal_id: str, *, active_only: bool = False) -> list[dict[str, Any]]:
-        from . import constraints as _constraints
+        """Read-only constraint listing (never acquires write lock or runs DDL)."""
+        with self._ro() as conn:
+            tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_constraints'"
+            ).fetchone()
+            if tbl is None:
+                return []
+            if active_only:
+                rows = conn.execute(
+                    "SELECT * FROM goal_constraints WHERE goal_id = ? AND status = 'active' "
+                    "ORDER BY created_at ASC, rowid ASC",
+                    (goal_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM goal_constraints WHERE goal_id = ? ORDER BY created_at ASC, rowid ASC",
+                    (goal_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
+    def park_goal_quota_wait(
+        self,
+        goal_id: str,
+        *,
+        attempt_id: str,
+        reason: str,
+        actual_usd: float | None,
+        usage_source: str | None,
+        reset_at: float,
+        provider: str,
+        wait_kind: str = "quota",
+    ) -> dict[str, Any]:
+        """Atomically settle attempt (consume_retry=False) and park goal until quota resetAt."""
+        att_res = self.fail_attempt(
+            attempt_id=attempt_id,
+            reason=f"quota_wait:{reason}",
+            actual_usd=actual_usd,
+            budget_violation=False,
+            usage_source=usage_source,
+            consume_retry=False,
+        )
+        now = _utc_now()
         with self._tx() as conn:
-            return _constraints.list_constraints(conn, goal_id, active_only=active_only)
+            conn.execute(
+                "UPDATE goals SET wait_kind = ?, wake_at = ?, blocked_code = 'quota_wait', "
+                "blocked_message = ?, updated_at = ? WHERE goal_id = ? AND phase = 'active'",
+                (
+                    wait_kind,
+                    float(reset_at),
+                    f"Account quota exhausted ({reason}); auto-resuming at resetAt.",
+                    now,
+                    goal_id,
+                ),
+            )
+            self._append_event(
+                conn,
+                goal_id,
+                "goal.quota_parked",
+                {
+                    "attempt_id": attempt_id,
+                    "provider": provider,
+                    "wait_kind": wait_kind,
+                    "reset_at": float(reset_at),
+                    "reason": reason,
+                },
+            )
+        return {
+            "ok": True,
+            "goal_id": goal_id,
+            "attempt_id": attempt_id,
+            "wait_kind": wait_kind,
+            "wake_at": float(reset_at),
+            "attempt": att_res,
+        }
+
+    def clear_due_quota_wait(self, goal_id: str) -> bool:
+        """Clear a quota wait whose wake_at has arrived so the goal resumes automatically."""
+        now = _utc_now()
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE goals SET wait_kind = NULL, wake_at = NULL, blocked_code = NULL, "
+                "blocked_message = NULL, updated_at = ? "
+                "WHERE goal_id = ? AND wait_kind = 'quota' AND (wake_at IS NULL OR wake_at <= ?)",
+                (now, goal_id, now),
+            )
+            if cur.rowcount > 0:
+                self._append_event(conn, goal_id, "goal.quota_resumed", {"resumed_at": now})
+                return True
+            return False
 
     # ------------------------------------------------------------------
     # Budget Ledger (Reserve-Before-Dispatch -> Settle-Actual)
@@ -1643,9 +1777,24 @@ class KapiStore:
                     grow["profile_hash"] != expected_profile_hash or grow["generator_profile"] != provider
                 ):
                     raise ConflictError("worker configuration changed before reservation")
-            if grow["contract_json"] and (grow["wait_kind"] or conn.execute(
-                    "SELECT 1 FROM human_approvals WHERE goal_id=? AND status='pending'",(goal_id,)).fetchone()):
-                raise ConflictError("pending approval or wait")
+            if grow["contract_json"]:
+                if grow["wait_kind"]:
+                    raise ConflictError("pending approval or wait")
+                pending_aprs = conn.execute(
+                    "SELECT details_json FROM human_approvals WHERE goal_id=? AND status='pending'",
+                    (goal_id,),
+                ).fetchall()
+                for apr_row in pending_aprs:
+                    try:
+                        det = json.loads(apr_row["details_json"] or "{}")
+                    except Exception:
+                        det = {}
+                    # Task-scoped pending approvals block ONLY that task; goal-wide approvals block all tasks.
+                    if isinstance(det, dict) and det.get("scope") == "task" and det.get("task_id"):
+                        if str(det["task_id"]) == str(task_id):
+                            raise ConflictError("pending approval or wait")
+                    else:
+                        raise ConflictError("pending approval or wait")
             inflight_rows = conn.execute(
                 """
                 SELECT a.attempt_id, t.kind, t.write_scopes_json
@@ -1722,7 +1871,7 @@ class KapiStore:
             # before UTC midnight may settle today.
             snap = self._budget_snapshot_in_conn(conn, goal_id, utc_day=day)
             if not verify_current:
-                self._check_reservation(conn, grow, snap, estimated_max_usd)
+                self._check_reservation(conn, grow, snap, estimated_max_usd, task_id=task_id)
 
             try:
                 conn.execute(
@@ -4155,17 +4304,30 @@ class KapiStore:
                 )
 
     @staticmethod
-    def _pending_approval(conn: sqlite3.Connection, goal_id: str) -> bool:
-        return conn.execute(
-            "SELECT 1 FROM human_approvals WHERE goal_id=? AND status='pending' LIMIT 1",
+    def _pending_approval(conn: sqlite3.Connection, goal_id: str, *, task_id: str | None = None) -> bool:
+        rows = conn.execute(
+            "SELECT details_json FROM human_approvals WHERE goal_id=? AND status='pending'",
             (goal_id,),
-        ).fetchone() is not None
+        ).fetchall()
+        for r in rows:
+            if task_id is None:
+                return True
+            try:
+                det = json.loads(r["details_json"] or "{}")
+            except Exception:
+                det = {}
+            if isinstance(det, dict) and det.get("scope") == "task" and det.get("task_id"):
+                if str(det["task_id"]) == str(task_id):
+                    return True
+            else:
+                return True
+        return False
 
     def _check_reservation(
         self, conn: sqlite3.Connection, goal: sqlite3.Row, snap: BudgetSnapshot,
-        required: float, *, dispatching: bool = False,
+        required: float, *, dispatching: bool = False, task_id: str | None = None,
     ) -> None:
-        if goal["wait_kind"] or self._pending_approval(conn, goal["goal_id"]):
+        if goal["wait_kind"] or self._pending_approval(conn, goal["goal_id"], task_id=task_id):
             raise ConflictError("goal is waiting for a budget recheck or approval")
         if goal["budget_policy"] == "observe":
             return

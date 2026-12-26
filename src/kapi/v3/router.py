@@ -1056,7 +1056,7 @@ def _cli_requests_json_output(cli_args: tuple[str, ...]) -> bool:
 def _safe_pos_int(val: Any) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
         return 0
-    return min(val, _MAX_SAFE_TOKEN_INT)
+    return min(val, cli_events._MAX_SAFE_TOKEN_INT)
 
 
 def _safe_pos_usd(val: Any) -> float | None:
@@ -1065,7 +1065,7 @@ def _safe_pos_usd(val: Any) -> float | None:
     f = float(val)
     if not math.isfinite(f) or f < 0.0:
         return None
-    return min(f, float(_MAX_SAFE_COST_USD))
+    return min(f, float(cli_events._MAX_SAFE_COST_USD))
 
 
 def _cli_stream_has_generated_activity(
@@ -1074,9 +1074,9 @@ def _cli_stream_has_generated_activity(
     decoded: Any | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return (has_text_output, has_tool_activity, has_any_generation_activity)."""
-    has_out = bool(getattr(decoded, "output", "")) if decoded is not None else False
+    has_out = False
     has_tool = False
-    has_act = has_out
+    has_act = False
     if raw_out:
         for raw_line in cli_events.split_jsonl_lines(raw_out):
             s = raw_line.strip()
@@ -1089,12 +1089,14 @@ def _cli_stream_has_generated_activity(
             if not isinstance(ev, dict):
                 continue
             ev_type = str(ev.get("type") or "").strip().lower()
+            if ev.get("is_error") is True or ev_type in ("error", "turn.failed", "system", "thread.started", "session.started", "session.created"):
+                continue
             if ev_type in ("tool_use", "tool_call", "command_execution", "item.started", "item.completed"):
                 has_tool = True
                 has_act = True
-            elif ev_type in ("assistant", "message", "text", "turn.completed"):
+            elif ev_type in ("assistant", "message", "text", "turn.completed", "result"):
                 has_act = True
-                if ev.get("text") or ev.get("content") or ev.get("message"):
+                if ev.get("text") or ev.get("content") or ev.get("message") or ev.get("result"):
                     has_out = True
     return has_out, has_tool, has_act
 
@@ -1170,7 +1172,11 @@ def _extract_cli_billing(
     )
     min_known = round(max(explicit_usd_sum if saw_explicit_usd else 0.0, token_usd), 6)
 
-    if profile.reservation_usd is not None:
+    if (
+        profile.reservation_usd is not None
+        or getattr(decoded, "delegation_seen", False)
+        or bool(getattr(decoded, "children", None))
+    ):
         return final_in, final_out, final_cached, None, min_known
     if saw_explicit_usd:
         return final_in, final_out, final_cached, round(max(explicit_usd_sum, token_usd), 6), min_known

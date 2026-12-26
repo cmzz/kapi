@@ -100,7 +100,11 @@ def _interrupt_pid(handle: NativeRunHandle) -> dict[str, Any]:
     if not handle.pid:
         return {"ok": False, "reason": "no_active_pid", "provider": handle.provider}
     try:
-        os.killpg(os.getpgid(handle.pid), signal.SIGTERM)
+        pgid = os.getpgid(handle.pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(handle.pid, signal.SIGTERM)
         return {"ok": True, "signal": "SIGTERM", "pid": handle.pid, "provider": handle.provider}
     except ProcessLookupError:
         return {"ok": True, "already_exited": True, "pid": handle.pid, "provider": handle.provider}

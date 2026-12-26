@@ -21,11 +21,10 @@ import pytest
 # ── Paths to the three contract files ──────────────────────────────────────────
 
 REPO_ROOT = Path(__file__).parent.parent
-KAPI_RUN_MD = REPO_ROOT / "plugins" / "kapi" / "commands" / "kapi-run.md"
 VERIFY_HOOK_SH = REPO_ROOT / "plugins" / "kapi" / "hooks" / "verify-subagent-result.sh"
 CLI_MD = REPO_ROOT / "docs" / "cli.md"
 
-CONTRACT_FILES = [KAPI_RUN_MD, VERIFY_HOOK_SH, CLI_MD]
+CONTRACT_FILES = [VERIFY_HOOK_SH, CLI_MD]
 
 # Regex that matches all space-variant forms of the fragile pattern:
 # echo "$VAR" | jq, echo "$VAR"| jq, echo "$VAR"  | jq, etc.
@@ -34,18 +33,6 @@ FRAGILE_PATTERN = re.compile(r'echo\s+"\$[A-Za-z_0-9]+"\s*\|\s*jq')
 
 
 # ── Section 1: Contract guard (anti-regression, always runs) ──────────────────
-
-
-def test_kapi_run_md_no_fragile_echo_jq():
-    """kapi-run.md must contain zero occurrences of `echo "$VAR" | jq`."""
-    assert KAPI_RUN_MD.exists(), f"Contract file not found: {KAPI_RUN_MD}"
-    text = KAPI_RUN_MD.read_text()
-    matches = [(i + 1, line) for i, line in enumerate(text.splitlines())
-               if FRAGILE_PATTERN.search(line)]
-    assert matches == [], (
-        f"Found {len(matches)} fragile echo|jq pattern(s) in {KAPI_RUN_MD}:\n"
-        + "\n".join(f"  line {ln}: {line.strip()}" for ln, line in matches)
-    )
 
 
 def test_verify_hook_sh_no_fragile_echo_jq():

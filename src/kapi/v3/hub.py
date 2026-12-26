@@ -2113,22 +2113,36 @@ def make_hub_server(
                     )
                     st = KapiStore(resolved_db)
                     act = str(body.get("action") or "add").strip().lower()
+                    exp_rev_raw = body.get("expected_revision")
+                    if exp_rev_raw is None or isinstance(exp_rev_raw, bool):
+                        raise ValueError("expected_revision integer is required for CAS constraint mutation")
+                    exp_rev = int(exp_rev_raw)
                     if act == "close":
+                        cid_val = body.get("constraint_id")
+                        if not isinstance(cid_val, str) or not cid_val.strip():
+                            raise ValueError("constraint_id string is required")
                         res = st.close_constraint(
                             wb_goal_id,
-                            str(body["constraint_id"]),
+                            cid_val.strip(),
                             reason=str(body.get("reason") or "closed_in_workbench"),
+                            expected_revision=exp_rev,
                         )
                     else:
+                        body_val = body.get("body")
+                        if not isinstance(body_val, str) or not body_val.strip():
+                            raise ValueError("body must be a non-empty string")
                         res = st.add_constraint(
                             wb_goal_id,
-                            body=str(body["body"]),
+                            body=body_val,
                             invalidation_condition=str(body.get("invalidation_condition") or ""),
                             supersedes_id=str(body.get("supersedes_id") or ""),
+                            expected_revision=exp_rev,
                         )
                     self._send_json(200, {"ok": True, "constraint": res})
                 except (KeyError, ValueError, TypeError) as exc:
                     self._send_json(400, {"ok": False, "error": "invalid_request", "message": _oracle._redact(str(exc))[:300]})
+                except ConflictError as exc:
+                    self._send_json(409, {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]})
                 except NotFoundError as exc:
                     self._send_json(404, {"ok": False, "error": "not_found", "message": _oracle._redact(str(exc))[:300]})
                 return

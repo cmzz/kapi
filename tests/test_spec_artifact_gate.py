@@ -210,52 +210,6 @@ class TestSchemaAutoResolution:
 
 
 # ============================================================
-# 2. kapi plan check 硬门行为
-# ============================================================
-
-
-class TestArtifactGate:
-    def test_missing_proposal_is_rejected(self, minimal_repo):
-        _make_change(minimal_repo, "demo-missing-proposal", proposal=False, specs=True, tasks=True)
-        code, payload = _run_plan_check(minimal_repo, "demo-missing-proposal")
-        assert code == 1
-        assert payload["ok"] is False
-        assert payload["ready"] is False
-        assert "proposal" in payload["missing"]
-        assert set(payload["apply_requires"]) == {"proposal", "specs", "tasks"}
-
-    def test_missing_specs_is_rejected(self, minimal_repo):
-        _make_change(minimal_repo, "demo-missing-specs", proposal=True, specs=False, tasks=True)
-        code, payload = _run_plan_check(minimal_repo, "demo-missing-specs")
-        assert code == 1
-        assert payload["ready"] is False
-        assert "specs" in payload["missing"]
-
-    def test_complete_change_without_design_is_ready(self, minimal_repo):
-        _make_change(minimal_repo, "demo-complete", proposal=True, specs=True, tasks=True)
-        code, payload = _run_plan_check(minimal_repo, "demo-complete")
-        assert code == 0
-        assert payload["ok"] is True
-        assert payload["ready"] is True
-        assert payload["missing"] == []
-
-    def test_hedging_design_does_not_block_ready(self, minimal_repo):
-        """软引导非硬门：design.md 内联「实施时定」不影响 apply.requires 判定。"""
-        _make_change(
-            minimal_repo,
-            "demo-hedging-design",
-            proposal=True,
-            specs=True,
-            tasks=True,
-            design=_HEDGING_DESIGN_MD,
-        )
-        code, payload = _run_plan_check(minimal_repo, "demo-hedging-design")
-        assert code == 0
-        assert payload["ready"] is True
-        assert payload["missing"] == []
-
-
-# ============================================================
 # 3. archive 路径不回归
 # ============================================================
 

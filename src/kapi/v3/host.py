@@ -283,7 +283,12 @@ def resolve_defaults(args, root: Path, parent: dict | None):
             continue
         if getattr(args, key, None) is None:
             value = project.get(key, default)
-            if key == "target_metric" and getattr(args, "parent_goal", None):
+            if (
+                key == "target_metric"
+                and getattr(args, "parent_goal", None)
+                and parent
+                and isinstance(parent.get("contract"), dict)
+            ):
                 # None is an explicit inherited condition, too.
                 value = parent["contract"]["target_metric"]
             if parent and key in inherited:

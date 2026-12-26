@@ -3576,6 +3576,17 @@ def run_tick(
             "ok": True, "action": "daily_wait", "goal_id": goal_id,
             "wake_at": goal["wake_at"], "action_key": goal["wait_action_key"],
         }
+    if goal.get("wait_kind") == "quota":
+        if goal.get("wake_at") and float(goal["wake_at"]) > time.time():
+            return {
+                "ok": True,
+                "action": "quota_wait",
+                "goal_id": goal_id,
+                "wait_kind": "quota",
+                "wake_at": goal["wake_at"],
+            }
+        store.clear_due_quota_wait(goal_id)
+        goal = store.get_goal(goal_id)
     if _has_wrapped_cycle(dispatch_fn):
         return {
             "ok": True,
@@ -3810,6 +3821,18 @@ def run_tick(
 
     task = ready[0]
     repo_root = Path(goal["repo_root"])
+    if dispatch_fn is _router.dispatch_profile and gen_profile.adapter == "openai_compat":
+        return {
+            "ok": False,
+            "goal_id": goal_id,
+            "task_id": task["task_id"],
+            "action": "config_error",
+            "error": (
+                "http_coding_loop_removed: openai_compat supports tool-free roles "
+                "(planner/verifier/reviewer) only; configure a NativeWorker CLI/ACP "
+                "generator (agy/codex/claude/orca/t3/mcode)"
+            ),
+        }
     if not _router.profile_allowed_for_budget_policy(gen_profile, goal.get("budget_policy", "hard")):
         if (
             store.has_inflight_attempts(goal_id)
@@ -3928,6 +3951,33 @@ def run_tick(
             contracts.expose_snapshot(goal["contract"],exec_cwd)
             snapshot_exposed = True
         scratch_dir = Path(tempfile.mkdtemp(prefix=f"kapi-scratch-{aid}-")).resolve()
+
+        # Pattern 2 (v2.0): Evaluate 9-field Warm Retry eligibility against prior session lineage
+        warm_retry_strategy = "cold_forced"
+        try:
+            from . import providers as _providers
+
+            with store._tx() as _wconn:
+                _prior_sess = _providers.latest_provider_session(
+                    _wconn, goal_id=goal_id, task_id=task["task_id"]
+                )
+            if _prior_sess is not None:
+                _wdec = _providers.evaluate_warm_retry_eligibility(
+                    _prior_sess,
+                    current_context={
+                        "provider_instance": _router.profile_fingerprint(gen_profile)[:16],
+                        "parent_attempt_id": str(_prior_sess.get("attempt_id") or ""),
+                        "goal_revision": int(goal.get("revision") or 1),
+                        "base_commit": str(base_sha),
+                        "worktree_identity": str(wt_path or repo_root),
+                        "permission_fingerprint": str(gen_profile.tool_mode),
+                        "model_identity": _router.canonical_profile_identity(gen_profile),
+                    },
+                )
+                warm_retry_strategy = _wdec.strategy
+        except Exception:
+            warm_retry_strategy = "cold_forced"
+
         _constraints_tail = ""
         try:
             from . import constraints as _constraints
@@ -4303,72 +4353,45 @@ def run_tick(
 
             # Pattern 2 (v2.0): Persist native session lineage when returned for 9-field Warm Retry evaluation
             if getattr(exec_res, "session_id", ""):
-                try:
-                    from . import providers as _providers
-
-                    with store._rw() as _sconn:
-                        _providers.record_provider_session(
-                            _sconn,
-                            goal_id=goal_id,
-                            task_id=task["task_id"],
-                            attempt_id=aid,
-                            provider=gen_profile.name,
-                            provider_instance=router.profile_fingerprint(gen_profile)[:16],
-                            native_session_id=str(exec_res.session_id),
-                            native_turn_id=str(aid),
-                            parent_attempt_id=str(aid),
-                            goal_revision=int(goal.get("revision") or 1),
-                            base_commit=str(base_sha),
-                            worktree_identity=str(wt_path or repo_root),
-                            permission_fingerprint=str(gen_profile.tool_mode),
-                            model_identity=router.canonical_profile_identity(gen_profile),
-                            retry_strategy="cold_forced",
-                            status="failed",
-                        )
-                except Exception:
-                    pass
-
-            # Pattern 4 (v2.0): Structured provider_quota with valid future resetAt (<= 8d) parks goal without burning retry
-            try:
                 from . import providers as _providers
 
-                _ul = _providers.classify_usage_limit(
-                    f"{fail_reason}\n{exec_res.output or ''}"
-                )
-            except Exception:
-                _ul = None
-            if _ul is not None and _ul.auto_resumable and _ul.reset_at is not None:
-                store.fail_attempt(
+                with store._tx() as _sconn:
+                    _providers.record_provider_session(
+                        _sconn,
+                        goal_id=goal_id,
+                        task_id=task["task_id"],
+                        attempt_id=aid,
+                        provider=gen_profile.name,
+                        provider_instance=_router.profile_fingerprint(gen_profile)[:16],
+                        native_session_id=str(exec_res.session_id),
+                        native_turn_id=str(aid),
+                        parent_attempt_id=str(aid),
+                        goal_revision=int(goal.get("revision") or 1),
+                        base_commit=str(base_sha),
+                        worktree_identity=str(wt_path or repo_root),
+                        permission_fingerprint=str(gen_profile.tool_mode),
+                        model_identity=_router.canonical_profile_identity(gen_profile),
+                        retry_strategy=warm_retry_strategy,
+                        status="failed",
+                    )
+
+            # Pattern 4 (v2.0): Structured provider_quota with valid future resetAt (<= 8d) parks goal without burning retry
+            from . import providers as _providers
+
+            _ul = _providers.classify_usage_limit(
+                f"{fail_reason}\n{exec_res.output or ''}"
+            )
+            if _ul.auto_resumable and _ul.reset_at is not None:
+                store.park_goal_quota_wait(
+                    goal_id,
                     attempt_id=aid,
-                    reason=f"quota_wait:{_ul.reason}",
+                    reason=_ul.reason,
                     actual_usd=settle_actual,
-                    budget_violation=False,
                     usage_source=exec_usage_src,
-                    consume_retry=False,
+                    reset_at=float(_ul.reset_at),
+                    provider=gen_profile.name,
+                    wait_kind=_ul.wait_kind or "quota",
                 )
-                with store._rw() as _qconn:
-                    _qconn.execute(
-                        "UPDATE goals SET wake_at = ?, blocked_code = 'quota_wait', "
-                        "blocked_message = ?, updated_at = ? WHERE goal_id = ?",
-                        (
-                            float(_ul.reset_at),
-                            f"Account quota exhausted ({_ul.reason}); auto-resuming at resetAt.",
-                            time.time(),
-                            goal_id,
-                        ),
-                    )
-                    store._append_event(
-                        _qconn,
-                        goal_id,
-                        "goal.quota_parked",
-                        {
-                            "attempt_id": aid,
-                            "provider": gen_profile.name,
-                            "wait_kind": _ul.wait_kind,
-                            "reset_at": float(_ul.reset_at),
-                            "reason": _ul.reason,
-                        },
-                    )
                 return {
                     "ok": True,
                     "goal_id": goal_id,
@@ -4875,7 +4898,7 @@ def run_daemon(
             if goal_id
             else [
                 g["goal_id"] for g in store.list_goals(phase="active")
-                if g.get("wait_kind") != "daily" or g["wake_at"] <= time.time()
+                if g.get("wait_kind") not in ("daily", "quota") or (g["wake_at"] or 0) <= time.time()
             ]
         )
         if not target_ids:

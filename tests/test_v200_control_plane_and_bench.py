@@ -32,7 +32,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def _setup_goal(tmp_path: Path) -> tuple[KapiStore, dict[str, Any], Path]:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "t@e.com")
     _git(repo, "config", "user.name", "T")
@@ -184,8 +184,14 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
         assert wb["goal_id"] == gid and len(wb["tasks"]) == 1
         rev = wb["goal_revision"]
 
-        # Add constraint via workbench
-        st, c_res = _req("POST", f"/api/v1/workbench/{gid}/constraints", {"body": "Keep endpoints CAS-protected."})
+        # Add constraint via workbench (with CAS expected_revision) + reject null body
+        st_null, _ = _req("POST", f"/api/v1/workbench/{gid}/constraints", {"body": None, "expected_revision": rev})
+        assert st_null == 400
+        st, c_res = _req(
+            "POST",
+            f"/api/v1/workbench/{gid}/constraints",
+            {"body": "Keep endpoints CAS-protected.", "expected_revision": rev},
+        )
         assert st == 200 and c_res["ok"] is True
         cid = c_res["constraint"]["constraint_id"]
 
@@ -204,12 +210,13 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
             {"task_id": t1["task_id"], "expected_revision": rev, "action": "requeue", "reason": "unblocked"},
         )
         assert st_ok == 200 and rq["ok"] is True
+        new_rev = rq["goal_revision"]
 
-        # Close constraint via workbench
+        # Close constraint via workbench with updated CAS revision
         st_cl, cl = _req(
             "POST",
             f"/api/v1/workbench/{gid}/constraints",
-            {"action": "close", "constraint_id": cid, "reason": "done"},
+            {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev},
         )
         assert st_cl == 200 and cl["constraint"]["status"] == "closed"
     finally:
@@ -223,3 +230,166 @@ def test_kapi_bench_diagnostic_slice_passes() -> None:
     assert res["passed"] is True, res
     assert res["failed"] == 0
     assert res["total"] >= 7
+
+
+def test_codex_audit_p1_regressions_quota_reserve_requeue_pagination_and_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit empirical regression tests for Codex Round-1 P1-01..P1-07."""
+    import io
+    import time
+    from kapi.v3 import daemon as _daemon
+    from kapi.v3 import providers as _prov
+    from kapi.v3 import router as _router
+
+    store, goal, db = _setup_goal(tmp_path)
+    gid = goal["goal_id"]
+    t1 = store.add_task(gid, subject="T1", description="Task 1", write_scopes=["a.py"])
+    t2 = store.add_task(gid, subject="T2", description="Task 2", write_scopes=["b.py"])
+
+    # P1-03: Task-local block on T1 MUST still permit reserve_attempt on independent sibling T2!
+    store.block_task_locally(gid, t1["task_id"], kind="task_decision", title="Need input on T1")
+    with store._tx() as conn:
+        conn.execute("UPDATE goals SET contract_json = '{}', start_key = 'sk-1' WHERE goal_id = ?", (gid,))
+    att_t2 = store.reserve_attempt(
+        goal_id=gid,
+        task_id=t2["task_id"],
+        provider="codex",
+        model="gpt-6.3-astra",
+        estimated_max_usd=0.5,
+    )
+    assert att_t2["task_id"] == t2["task_id"]
+
+    # P1-04: requeue_task MUST reject active/owned task T2 while its attempt is reserved!
+    cur_rev = int(store.get_goal(gid)["revision"])
+    with pytest.raises(ConflictError):
+        store.requeue_task(gid, t2["task_id"], expected_revision=cur_rev)
+
+    # P1-01: Quota parking settles cleanly via store.park_goal_quota_wait + auto-resumes when wake_at passes!
+    future_reset = time.time() + 3600
+    parked = store.park_goal_quota_wait(
+        gid,
+        attempt_id=att_t2["attempt_id"],
+        reason="provider_quota_reset_in_3600s",
+        actual_usd=0.0,
+        usage_source="zero_token_auth_error",
+        reset_at=future_reset,
+        provider="codex",
+    )
+    assert parked["ok"] is True and store.get_goal(gid)["wait_kind"] == "quota"
+    tick_wait = _daemon.run_tick(store, gid)
+    assert tick_wait["action"] == "quota_wait"
+
+    # Past wake_at clears quota wait cleanly
+    with store._tx() as conn:
+        conn.execute("UPDATE goals SET wake_at = ? WHERE goal_id = ?", (time.time() - 5, gid))
+    assert store.clear_due_quota_wait(gid) is True
+    assert store.get_goal(gid)["wait_kind"] is None
+
+    # P1-05: Incremental digest with >100 events NEVER skips events (returns ascending after since, advances cursor only through delivered)
+    with store._tx() as conn:
+        for i in range(105):
+            store._append_event(conn, gid, "test.burst", {"i": i})
+    d_page1 = _digest.build_incremental_digest(store, gid, since="1:1", event_limit=50)
+    assert len(d_page1["delta"]["events"]) == 50
+    assert d_page1["has_more"] is True
+    first_seq = d_page1["delta"]["events"][0]["seq"]
+    last_seq = d_page1["delta"]["events"][-1]["seq"]
+    assert first_seq == 2 and last_seq == 51
+    assert d_page1["cursor"].startswith("51:")
+
+    # P1-06: JSON-RPC transport handles server-initiated request with SAME id without confusing it for client response!
+    class _BidiProc:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self._incoming = [
+                {"jsonrpc": "2.0", "id": 1, "method": "session/request_permission", "params": {"tool": "bash"}},
+                {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}},
+            ]
+            self.stdin = self
+            self.stdout = self
+            self.stderr = io.StringIO("")
+
+        def write(self, data: str) -> int:
+            self.sent.append(json.loads(data))
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def readline(self) -> str:
+            return (json.dumps(self._incoming.pop(0)) + "\n") if self._incoming else ""
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    bp = _BidiProc()
+    with _prov.AcpStdioClient(["agy", "acp"], popen_fn=lambda *a, **kw: bp) as cli:
+        res = cli.request(
+            "session/prompt",
+            {"sessionId": "s1"},
+            on_server_request=lambda m: {"outcome": "approved"},
+        )
+        assert res == {"stopReason": "end_turn"}
+        assert any(f.get("id") == 1 and f.get("result") == {"outcome": "approved"} for f in bp.sent)
+
+    # P1-07: Real production daemon dispatch rejects openai_compat coding generator BEFORE reserving attempt
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-dummy-test-value")
+    store2, goal2, _ = _setup_goal(tmp_path / "p107")
+    g2 = store2.create_goal(
+        title="HTTP Coding Blocked",
+        objective="Should refuse openai_compat coding dispatch",
+        repo_root=Path(goal2["repo_root"]),
+        base_branch="main",
+        oracle_cmd="false",
+        protected_paths=[],
+        generator_profile="deepseek",
+        verifier_profile="codex",
+        budget_policy="observe",
+    )
+    store2.add_task(g2["goal_id"], subject="Edit", description="Edit file", write_scopes=["a.py"])
+    tick_http = _daemon.run_tick(store2, g2["goal_id"], dispatch_fn=_router.dispatch_profile)
+    if tick_http.get("action") == "baseline_measured":
+        tick_http = _daemon.run_tick(store2, g2["goal_id"], dispatch_fn=_router.dispatch_profile)
+    assert tick_http["ok"] is False and "http_coding_loop_removed" in tick_http["error"], tick_http
+    assert store2.list_attempts(g2["goal_id"]) == []  # Zero wasted reservation!
+
+    # Buro P1-8: Exact 11x170-char constraints truncation NEVER overflows 500 tokens
+    for i in range(11):
+        store2.add_constraint(g2["goal_id"], body=f"C{i:02d} " + ("x" * 165))
+    with store2._ro() as ro_conn:
+        tail = _constraints.render_constraints_tail(ro_conn, g2["goal_id"], max_tokens=500)
+    assert tail["truncated"] is True and tail["tokens"] <= 500
+
+    # Buro P1-9: Secret scanning rejects API keys in constraints
+    with pytest.raises(ValueError, match="constraint_contains_secrets"):
+        store2.add_constraint(g2["goal_id"], body="Use sk-1234567890abcdef1234567890abcdef")
+
+    # Buro P0-4: Legacy user_version=40 DB preserves writer32_* triggers on ALL 5 auxiliary tables
+    import sqlite3 as _sqlite3
+    mig_db = tmp_path / "legacy_v40.db"
+    st_init = KapiStore(mig_db)
+    with st_init._tx() as c0:
+        st_init._ensure_orca_tables_in_conn(c0)
+        st_init._ensure_outbox_tables_in_conn(c0)
+        st_init._ensure_remote_tables_in_conn(c0)
+    raw_c = _sqlite3.connect(mig_db)
+    raw_c.execute("PRAGMA user_version = 40")
+    for trig in raw_c.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'writer32_%'").fetchall():
+        raw_c.execute(f"DROP TRIGGER IF EXISTS {trig[0]}")
+    raw_c.commit()
+    raw_c.close()
+    reopened = KapiStore(mig_db)
+    with reopened._ro() as rc:
+        assert rc.execute("PRAGMA user_version").fetchone()[0] == 32
+        trigs = {r[0] for r in rc.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+        for aux_tbl in ("notification_outbox", "orca_bindings", "external_dispatches", "orca_gates", "remote_submissions"):
+            assert any(t.startswith(f"writer32_{aux_tbl}_") for t in trigs), f"missing writer32 triggers on {aux_tbl}"
+
+

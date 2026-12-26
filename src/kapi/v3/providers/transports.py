@@ -12,7 +12,9 @@ Zero external dependencies:
 from __future__ import annotations
 
 import json
+import select
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -52,11 +54,12 @@ class _StdioJsonRpcBase:
             self.argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             cwd=self.cwd,
             env=self.env,
             bufsize=1,
+            start_new_session=True,
         )
 
     def close(self) -> None:
@@ -94,12 +97,35 @@ class _StdioJsonRpcBase:
         self._proc.stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
         self._proc.stdin.flush()
 
+    def _send_frame(self, frame: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise JsonRpcTransportError("transport not started")
+        self._proc.stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
+        self._proc.stdin.flush()
+
+    def _readline_with_deadline(self, deadline: float | None) -> str:
+        stdout = self._proc.stdout
+        if deadline is not None and hasattr(stdout, "fileno"):
+            try:
+                fd = stdout.fileno()
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise JsonRpcTransportError("timeout waiting for JSON-RPC response", code=-32001)
+                rlist, _, _ = select.select([fd], [], [], rem)
+                if not rlist:
+                    raise JsonRpcTransportError("timeout waiting for JSON-RPC response", code=-32001)
+            except (OSError, ValueError, TypeError):
+                pass
+        return stdout.readline()
+
     def request(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         *,
         on_notification: Callable[[dict[str, Any]], None] | None = None,
+        on_server_request: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        timeout_sec: float | None = 60.0,
     ) -> dict[str, Any]:
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise JsonRpcTransportError("transport not started")
@@ -108,11 +134,13 @@ class _StdioJsonRpcBase:
         frame: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             frame["params"] = params
-        self._proc.stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
+        self._send_frame(frame)
+        deadline = (time.monotonic() + float(timeout_sec)) if (timeout_sec and timeout_sec > 0) else None
 
         while True:
-            raw = self._proc.stdout.readline()
+            if deadline is not None and time.monotonic() > deadline:
+                raise JsonRpcTransportError(f"timeout waiting for JSON-RPC response to {method}", code=-32001)
+            raw = self._readline_with_deadline(deadline)
             if raw == "":
                 raise JsonRpcTransportError(f"EOF waiting for JSON-RPC response to {method}")
             line = raw.strip()
@@ -124,12 +152,36 @@ class _StdioJsonRpcBase:
                 continue
             if not isinstance(msg, dict):
                 continue
-            if "id" not in msg or msg["id"] is None:
-                self.notifications.append(msg)
-                if on_notification is not None:
-                    on_notification(msg)
+
+            # Server-initiated JSON-RPC request vs notification (ALWAYS has "method")
+            if "method" in msg:
+                srv_id = msg.get("id")
+                if srv_id is None:
+                    self.notifications.append(msg)
+                    if on_notification is not None:
+                        on_notification(msg)
+                    continue
+                # Bidirectional server request (e.g., ACP permission prompt): reply so peer never deadlocks!
+                if on_server_request is not None:
+                    try:
+                        reply_result = on_server_request(msg)
+                        self._send_frame({"jsonrpc": "2.0", "id": srv_id, "result": reply_result})
+                    except Exception as exc:
+                        self._send_frame(
+                            {"jsonrpc": "2.0", "id": srv_id, "error": {"code": -32000, "message": str(exc)}}
+                        )
+                else:
+                    self._send_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": srv_id,
+                            "error": {"code": -32601, "message": f"server request not handled: {msg.get('method')}"},
+                        }
+                    )
                 continue
-            if msg["id"] != req_id:
+
+            # Only actual responses (containing "result" or "error" and matching req_id) resolve this call
+            if msg.get("id") != req_id or ("result" not in msg and "error" not in msg):
                 continue
             if "error" in msg and msg["error"] is not None:
                 err = msg["error"]

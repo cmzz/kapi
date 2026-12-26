@@ -136,12 +136,68 @@ def build_incremental_digest(
     goal_id: str,
     *,
     since: str | None = None,
+    event_limit: int = 500,
 ) -> dict[str, Any]:
-    """Build incremental KV-friendly digest with ``prefix_hash``, ``cursor``, ``delta``, and ``refs``."""
+    """Build single-snapshot incremental digest with ``prefix_hash``, ``cursor``, ``delta``, and ``refs``.
+
+    Reads snapshot state and ascending events strictly after ``since`` inside ONE SQLite
+    read transaction so concurrent writes can never skew cursor advancement or drop events.
+    """
     import hashlib as _hashlib
 
-    full = build_digest_data(store, goal_id)
-    goal = full["goal"]
+    since_seq = 0
+    since_rev = 0
+    if since:
+        parts = str(since).split(":", 1)
+        try:
+            since_seq = max(0, int(parts[0]))
+            since_rev = int(parts[1]) if len(parts) > 1 else 0
+        except ValueError:
+            since_seq = 0
+            since_rev = 0
+
+    limit = max(1, int(event_limit))
+    with store._ro() as conn:
+        conn.execute("BEGIN")
+        snap_store = _Snapshot(conn)
+        full = _snapshot(snap_store, goal_id)
+        goal = full["goal"]
+
+        # Read active constraints from the same snapshot (table may not exist yet on fresh DBs)
+        active_constraints: list[dict[str, Any]] = []
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_constraints'"
+        ).fetchone()
+        if tbl is not None:
+            crows = conn.execute(
+                "SELECT * FROM goal_constraints WHERE goal_id = ? AND status = 'active' "
+                "ORDER BY created_at ASC, rowid ASC",
+                (goal_id,),
+            ).fetchall()
+            active_constraints = [dict(r) for r in crows]
+
+        if not since:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE goal_id = ?",
+                (goal_id,),
+            ).fetchone()
+            delivered_seq = int(max_row["max_seq"]) if max_row else 0
+            delta_events: list[dict[str, Any]] = []
+            has_more = False
+        else:
+            ev_rows = conn.execute(
+                "SELECT * FROM events WHERE goal_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (goal_id, since_seq, limit + 1),
+            ).fetchall()
+            has_more = len(ev_rows) > limit
+            sliced = ev_rows[:limit]
+            delta_events = []
+            for r in sliced:
+                d = dict(r)
+                d["payload"] = json.loads(d.pop("payload_json"))
+                delta_events.append(d)
+            delivered_seq = int(delta_events[-1]["seq"]) if delta_events else since_seq
+
     prefix_material = {
         "goal_id": goal["goal_id"],
         "title": goal.get("title"),
@@ -154,15 +210,8 @@ def build_incremental_digest(
         json.dumps(prefix_material, sort_keys=True, ensure_ascii=True).encode("utf-8")
     ).hexdigest()[:16]
 
-    events = store.list_events(goal_id)
-    max_ev_id = max((int(e.get("seq") or e.get("id") or e.get("event_id") or 0) for e in events), default=0)
-    cursor = f"{max_ev_id}:{int(goal.get('revision') or 1)}"
-
-    try:
-        active_constraints = store.list_constraints(goal_id, active_only=True)
-    except Exception:
-        active_constraints = []
-
+    cur_rev = int(goal.get("revision") or 1)
+    cursor = f"{delivered_seq}:{cur_rev}"
     refs = {
         "goal_id": goal_id,
         "latest_checkpoint": (full["checkpoints"][-1]["commit_sha"] if full["checkpoints"] else goal.get("base_sha")),
@@ -179,21 +228,12 @@ def build_incremental_digest(
             "incremental": False,
         }
 
-    since_ev_id = 0
-    since_rev = 0
-    parts = str(since).split(":", 1)
-    try:
-        since_ev_id = int(parts[0])
-        since_rev = int(parts[1]) if len(parts) > 1 else 0
-    except ValueError:
-        since_ev_id = 0
-
-    delta_events = [e for e in events if int(e.get("seq") or e.get("id") or e.get("event_id") or 0) > since_ev_id]
-    unchanged = (max_ev_id <= since_ev_id) and (int(goal.get("revision") or 1) == since_rev)
+    unchanged = (len(delta_events) == 0) and (cur_rev == since_rev)
     return {
         "ok": True,
         "incremental": True,
         "unchanged": unchanged,
+        "has_more": has_more,
         "prefix_hash": prefix_hash,
         "cursor": cursor,
         "since": since,

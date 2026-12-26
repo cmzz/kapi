@@ -1234,7 +1234,7 @@ def run_async_scheduler_loop(
                     target_ids = [
                         g["goal_id"]
                         for g in store.list_goals(phase="active")
-                        if g.get("wait_kind") != "daily" or float(g.get("wake_at") or 0.0) <= now_wall
+                        if g.get("wait_kind") not in ("daily", "quota") or float(g.get("wake_at") or 0.0) <= now_wall
                     ]
 
                 if not target_ids and not inflight_futures and not pending_reconcile:
