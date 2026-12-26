@@ -349,18 +349,20 @@ def _run_local_attempt_worker(
             }
             return event
 
-        if was_preflight_skip:
+        # A T3 run needs a confirmed successful reply. A commit made before failure cannot substitute for it.
+        if was_preflight_skip or (thread and not exec_res.ok):
+            reason_tag = "preflight_skipped" if was_preflight_skip else "thread_failed"
             fail_reason_str = (
                 f"preflight_skipped:{exec_res.error}"
-                if (exec_res.error and not str(exec_res.error).startswith("preflight_skipped"))
-                else (exec_res.error or f"preflight_skipped:rc={exec_res.exit_code}")
+                if (was_preflight_skip and exec_res.error and not str(exec_res.error).startswith("preflight_skipped"))
+                else (exec_res.error or f"{reason_tag}:rc={exec_res.exit_code}")
             )
             store.fail_attempt(
                 attempt_id=aid,
                 reason=fail_reason_str,
-                actual_usd=0.0,
+                actual_usd=0.0 if was_preflight_skip else settle_actual,
                 budget_violation=False,
-                usage_source="",
+                usage_source="" if was_preflight_skip else exec_usage_src,
             )
             event = {
                 "ok": True,

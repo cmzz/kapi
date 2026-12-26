@@ -42,6 +42,9 @@ _run_ts_lock = threading.Lock()
 _run_ts_counter = 0
 
 
+VALID_RUNTIME_HOSTS: tuple[str, ...] = ("claude", "codex", "kimi", "agy", "cursor", "t3")
+
+
 @dataclass(frozen=True)
 class Paths:
     """本次 run 所需的所有路径与 key。
@@ -321,7 +324,7 @@ def read_run_json(run_json_path: Path) -> Paths:
     if mode_raw not in ("auto", "interactive"):
         mode_raw = "interactive"
     runtime_host_raw = data.get("runtime_host", "claude")
-    if runtime_host_raw not in ("claude", "codex", "kimi", "agy", "cursor", "t3"):
+    if runtime_host_raw not in VALID_RUNTIME_HOSTS:
         runtime_host_raw = "claude"
     return Paths(
         repo_root=Path(data["repo_root"]),
@@ -416,7 +419,7 @@ def _load_from_env() -> Paths | None:
         schema_path=Path(os.environ["KAPI_SCHEMA_PATH"]),
         run_events=Path(os.environ["KAPI_RUN_EVENTS"]),
         runtime_host=os.environ.get("KAPI_RUNTIME_HOST", "claude")
-        if os.environ.get("KAPI_RUNTIME_HOST") in ("claude", "codex", "kimi")
+        if os.environ.get("KAPI_RUNTIME_HOST") in VALID_RUNTIME_HOSTS
         else "claude",
     )
 

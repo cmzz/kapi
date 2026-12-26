@@ -200,11 +200,27 @@ def _run_locked(
                 return result("thread_service_unavailable", dispatched=False)
             _save(session_path, record, initial=True)
             active = True
-            warm_t3 = bool(
+            warm_t3 = False
+            if (
                 resume_session_id
                 and retry_strategy == "warm_resume"
                 and re.fullmatch(r"(?:mcp:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", str(resume_session_id))
-            )
+            ):
+                # Verify existing thread belongs to this exact registered project/worktree/model/provider BEFORE sending!
+                try:
+                    pre = json.loads(invoke("thread", "show", str(resume_session_id), "--json"))
+                    pth = pre.get("thread") if isinstance(pre, dict) else None
+                    if (
+                        isinstance(pth, dict)
+                        and pth.get("threadId") == str(resume_session_id)
+                        and pth.get("projectId") == record["project"]
+                        and pth.get("model") == profile.model
+                        and pth.get("providerInstanceId") == profile.provider
+                        and (not pth.get("worktreePath") or Path(pth["worktreePath"]).resolve() == cwd.resolve())
+                    ):
+                        warm_t3 = True
+                except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError):
+                    warm_t3 = False
             if warm_t3:
                 launched = json.loads(
                     invoke("thread", "send", "--thread", str(resume_session_id), "-", "--json", text=prompt)

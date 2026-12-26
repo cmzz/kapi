@@ -540,7 +540,7 @@ class CursorWorker(_BaseCliNativeWorker):
         subagent_control=False,
     )
 
-    def probe(self, *, ttl_sec: float = 300.0, runner: Callable[..., Any] | None = None) -> ProviderSnapshot:
+    def probe(self, *, ttl_sec: float = 300.0, runner: Callable[..., Any] = subprocess.run) -> ProviderSnapshot:
         exe = resolve_cursor_binary()
         return probe_cli_snapshot(self.name, exe, self.capabilities, ttl_sec=ttl_sec, runner=runner)
 

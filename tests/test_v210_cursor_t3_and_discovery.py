@@ -129,8 +129,14 @@ def test_gated_session_start_hook_zero_noise_and_active_goal_card(tmp_path: Path
     assert 1 <= len(lines) <= 3, p_active.stdout
     assert "[Kapi Active]" in lines[0] and g["goal_id"] in lines[0]
     assert f"--goal-id {g['goal_id']}" in p_active.stdout
-    assert "kapi inbox decide --item-id" in p_active.stdout and "127.0.0.1:8770/#inbox" in p_active.stdout
+    assert "kapi inbox (" in p_active.stdout
+    assert "kapi inbox decide --help" in p_active.stdout and "127.0.0.1:8770/#inbox" in p_active.stdout
     assert elapsed_ms < 1500.0
+    # Validate emitted CLI commands against actual kapi CLI parser
+    from kapi import cli as _cli
+    p_cli = _cli._build_parser()
+    assert p_cli.parse_args(["goal", "digest", "--goal-id", g["goal_id"]]).goal_id == g["goal_id"]
+    assert p_cli.parse_args(["inbox"])._cmd_path == "inbox"
 
     # 3. Inside KAPI_INTERNAL_SUBPROCESS=verifier -> strictly 0 bytes stdout even on active repo!
     iso_env = {**base_env, "KAPI_INTERNAL_SUBPROCESS": "verifier"}
@@ -138,30 +144,47 @@ def test_gated_session_start_hook_zero_noise_and_active_goal_card(tmp_path: Path
     assert p_iso.stdout == ""
 
 
-def test_cursor_seventh_first_class_client_and_cli_events(tmp_path: Path) -> None:
+def test_cursor_seventh_first_class_client_and_cli_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "cursor" in _providers.FIRST_CLASS_PROVIDERS
     assert len(_providers.FIRST_CLASS_PROVIDERS) == 7
     cw = _providers.get_native_worker("cursor")
     assert isinstance(cw, _providers.CursorWorker)
     assert isinstance(_providers.get_native_worker("cursor-agent"), _providers.CursorWorker)
-    # Probe must not raise AttributeError (uses binary_path, supports runner param)
-    snap = cw.probe(ttl_sec=0.0, runner=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "2026.01.28", ""))
-    assert snap.provider == "cursor"
+
+    # Probe with agent-only installation (cursor-agent missing) + real default subprocess runner check
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_agent = fake_bin / "agent"
+    fake_agent.write_text("#!/bin/sh\necho '2026.01.28-test --print --output-format --workspace'\n", encoding="utf-8")
+    fake_agent.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+    snap = cw.probe(ttl_sec=0.0)
+    assert snap.provider == "cursor" and snap.binary_path.endswith("agent") and "2026.01.28-test" in snap.binary_version
+
     # observe() parses Cursor chatId AND T3 runId
     obs_cur = _providers.clients._parse_jsonl_session_fields(json.dumps({"type": "result", "chatId": "c-7", "runId": "r-9", "result": "ok"}))
     assert obs_cur["native_session_id"] == "c-7" and obs_cur["native_turn_id"] == "r-9"
-    # Host & CLI contracts accept cursor and t3
+    # Host, CLI & paths.from_env contracts accept agy, cursor and t3
+    from kapi import cli as _cli, paths as _paths
     from kapi.v3 import host as _host
-    from kapi import cli as _cli
     assert "cursor" in _host.HOST_CHOICES and "t3" in _host.HOST_CHOICES
-    ns = _cli._build_parser().parse_args(["init", "--runtime-host", "cursor"])
-    assert ns.runtime_host == "cursor"
-    ns2 = _cli._build_parser().parse_args(["init", "--runtime-host", "t3"])
-    assert ns2.runtime_host == "t3"
+    for rh in ("agy", "cursor", "t3"):
+        ns = _cli._build_parser().parse_args(["init", "--runtime-host", rh])
+        assert ns.runtime_host == rh
+        for k, v in {
+            "KAPI_REPO_ROOT": str(tmp_path), "KAPI_PROJ_KEY": "pk", "KAPI_TASK_LOG_DIR": str(tmp_path),
+            "KAPI_RUN_TS": "t", "KAPI_RUN_DIR": str(tmp_path), "KAPI_STATE_JSON": str(tmp_path / "s.json"),
+            "KAPI_STATE_MD": str(tmp_path / "s.md"), "KAPI_INDEX_FILE": str(tmp_path / "i.md"),
+            "KAPI_SCHEMA_PATH": str(tmp_path / "sc.json"), "KAPI_RUN_EVENTS": str(tmp_path / "ev.log"),
+            "KAPI_RUNTIME_HOST": rh,
+        }.items():
+            monkeypatch.setenv(k, v)
+        loaded = _paths._load_from_env()
+        assert loaded is not None and loaded.runtime_host == rh
 
     req = _providers.NativeRunRequest(prompt="fix bug", cwd=tmp_path, model="sonnet-4", session_id="chat-77")
     s_argv = cw.build_start_argv(req)
-    assert s_argv[:4] == ["cursor-agent", "--print", "--output-format", "stream-json"]
+    assert s_argv[:4] == ["agent", "--print", "--output-format", "stream-json"]
     assert "--force" in s_argv and "--sandbox" in s_argv and "enabled" in s_argv
     assert "--workspace" in s_argv and str(tmp_path) in s_argv
     assert "--model" in s_argv and "sonnet-4" in s_argv
@@ -217,13 +240,14 @@ def test_t3code_first_class_warm_retry_and_turn_id(tmp_path: Path) -> None:
         if cmd[1:3] == ["thread", "send"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"projectId": "proj-1", "threadId": "mcp:th-1", "runId": "run-22"}), "")
         if cmd[1:3] == ["thread", "show"]:
+            sent = any(c[1:3] == ["thread", "send"] for c in calls)
             return subprocess.CompletedProcess(
                 cmd, 0,
                 json.dumps({
                     "thread": {
                         "threadId": "mcp:th-1", "projectId": "proj-1", "model": "gpt-5.4",
                         "providerInstanceId": "openai-default", "worktreePath": str(wt.resolve()),
-                        "latestRunId": "run-22", "activeRunId": None, "status": "completed",
+                        "latestRunId": "run-22" if sent else "run-11", "activeRunId": None, "status": "completed",
                     },
                     "messages": [{"role": "assistant", "runId": "run-22", "text": "fixed"}],
                 }),
@@ -238,6 +262,32 @@ def test_t3code_first_class_warm_retry_and_turn_id(tmp_path: Path) -> None:
     )
     assert res.ok is True and res.session_id == "mcp:th-1" and res.turn_id == "run-22"
     assert any(c[1:5] == ["thread", "send", "--thread", "mcp:th-1"] for c in calls)
+
+    # Mismatched project on supplied thread MUST refuse thread send and fall back cleanly to cold thread start!
+    sess_cold = tmp_path / "state" / "att3.json"
+    calls2: list[list[str]] = []
+
+    def _fake_t3_mismatch(cmd, **kw):
+        calls2.append(list(cmd))
+        if cmd[1:3] == ["project", "add"]:
+            return subprocess.CompletedProcess(cmd, 0, f"Added project proj-2 (kapi) at {wt.resolve()}.\n", "")
+        if cmd[1:3] == ["thread", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        if cmd[1:3] == ["thread", "show"] and cmd[3] == "mcp:other":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"thread": {"threadId": "mcp:other", "projectId": "proj-WRONG", "model": "gpt-5.4", "providerInstanceId": "openai-default"}}), "")
+        if cmd[1:3] == ["thread", "start"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"projectId": "proj-2", "threadId": "mcp:th-new", "runId": "run-33"}), "")
+        if cmd[1:3] == ["thread", "show"] and cmd[3] == "mcp:th-new":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"thread": {"threadId": "mcp:th-new", "projectId": "proj-2", "model": "gpt-5.4", "providerInstanceId": "openai-default", "worktreePath": str(wt.resolve()), "latestRunId": "run-33", "activeRunId": None, "status": "completed"}, "messages": [{"role": "assistant", "runId": "run-33", "text": "cold ok"}]}), "")
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    res2 = _t3_worker.run_thread(
+        prof, cwd=wt, attempt_id="att-3", session_path=sess_cold, prompt="retry fix",
+        timeout_sec=10, max_budget_usd=1.0, runner=_fake_t3_mismatch,
+        resume_session_id="mcp:other", retry_strategy="warm_resume",
+    )
+    assert res2.ok is True and res2.session_id == "mcp:th-new"
+    assert not any(c[1:3] == ["thread", "send"] for c in calls2)
 
 
 def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -> None:
@@ -312,3 +362,22 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     assert _wiring.wire_hosts(home=fake_home, repo_root=empty_repo, hosts=["t3"], apply=True)["ok"] is True
     assert _wiring.wire_hosts(home=fake_home, repo_root=empty_repo, hosts=["t3"], apply=True, undo=True)["ok"] is True
     assert (empty_repo / "AGENTS.md").is_file() and (empty_repo / "AGENTS.md").read_bytes() == b""
+
+    # Post-apply user edits to AGENTS.md, mcp.json, and Cursor skill dir MUST be preserved on --undo!
+    post_home = tmp_path / "post_home"
+    post_repo = tmp_path / "post_repo"
+    post_repo.mkdir()
+    assert _wiring.wire_hosts(home=post_home, repo_root=post_repo, hosts=["cursor", "t3"], apply=True)["ok"] is True
+    (post_repo / "AGENTS.md").write_text((post_repo / "AGENTS.md").read_text() + "\n# User added after apply\n", encoding="utf-8")
+    mdata = json.loads((post_home / ".cursor" / "mcp.json").read_text())
+    mdata["mcpServers"]["user_new"] = {"command": "echo", "args": ["hi"]}
+    (post_home / ".cursor" / "mcp.json").write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
+    (post_home / ".cursor" / "skills" / "kapi-goal" / "user_notes.md").write_text("keep me", encoding="utf-8")
+    u_post = _wiring.wire_hosts(home=post_home, repo_root=post_repo, hosts=["cursor", "t3"], apply=True, undo=True)
+    assert u_post["ok"] is True
+    assert "# User added after apply" in (post_repo / "AGENTS.md").read_text()
+    assert _wiring.MARKER_START not in (post_repo / "AGENTS.md").read_text()
+    post_mcp = json.loads((post_home / ".cursor" / "mcp.json").read_text())
+    assert "user_new" in post_mcp["mcpServers"] and "kapi" not in post_mcp["mcpServers"]
+    assert (post_home / ".cursor" / "skills" / "kapi-goal" / "user_notes.md").is_file()
+    assert not (post_home / ".cursor" / "skills" / "kapi-goal" / "SKILL.md").exists()

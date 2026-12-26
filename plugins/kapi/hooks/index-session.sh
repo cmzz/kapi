@@ -91,13 +91,11 @@ try:
             break
     if repo_root is not None:
         mangled = str(repo_root.resolve()).replace("/", "-").lstrip("-") or "default"
-        kapi_home = pathlib.Path(os.environ.get("KAPI_HOME") or (home_resolved / ".kapi"))
-        legacy_home = home_resolved / ".spine"
+        # Match canonical store.default_db_path() precedence (home ~/.kapi/v3/<mangled>/kapi-v3.db + legacy fallbacks).
         db_candidates = [
-            repo_root / ".kapi" / "kapi-v3.db",
-            kapi_home / "v3" / mangled / "kapi-v3.db",
-            kapi_home / "v3" / mangled / "spine-v3.db",
-            legacy_home / "v3" / mangled / "spine-v3.db",
+            home_resolved / ".kapi" / "v3" / mangled / "kapi-v3.db",
+            home_resolved / ".kapi" / "v3" / mangled / "spine-v3.db",
+            home_resolved / ".spine" / "v3" / mangled / "spine-v3.db",
         ]
         db_path = next((p for p in db_candidates if p.is_file()), None)
         if db_path is not None:
@@ -112,15 +110,17 @@ try:
             finally:
                 conn.close()
             if goals or pending:
-                first_gid = goals[0][0] if goals else "<goal_id>"
                 top = ", ".join(f"{g[0]}({g[1]})" for g in goals[:2]) or "none"
                 hub_url = os.environ.get("KAPI_HUB_URL") or "http://127.0.0.1:8770/#inbox"
                 lines = [
                     f"[Kapi Active] {len(goals)} active goal(s), {pending} pending decision(s) in {repo_root.name}: {top}",
-                    f"Inspect: kapi goal digest --goal-id {first_gid} | kapi inbox list (MCP: kapi_goal_status / kapi_inbox_list)",
                 ]
+                if goals:
+                    lines.append(f"Inspect: kapi goal digest --goal-id {goals[0][0]} | kapi inbox (MCP: kapi_goal_status / kapi_inbox_list)")
+                else:
+                    lines.append("Inspect: kapi inbox (MCP: kapi_inbox_list)")
                 if pending:
-                    lines.append(f"Human approval required (never auto-approve): kapi inbox decide --item-id <id> --decision approved|rejected | Hub: {hub_url}")
+                    lines.append(f"Human approval required (never auto-approve): kapi inbox decide --help | Hub: {hub_url}")
                 sys.stdout.write("\n".join(lines) + "\n")
 except Exception:
     pass
