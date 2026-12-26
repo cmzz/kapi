@@ -2,54 +2,55 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi
+# Kapi v2.0
 
-**Give coding agents a goal. Make them prove it is done.**
+**Stop replacing your coding agent. Stand above all of them.**
 
-Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (Antigravity, Codex, Claude Code, Orca, T3Code, MiniMax Code), while owning the outer engineering quality plane: blind-rubric spec review, isolated Git worktrees, clean-checkout independent oracles, serial merge queues, a federated human decision hub, and a 0-token deterministic check ratchet.
+Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: blind-rubric specs, isolated worktrees, clean-checkout oracles, cross-vendor verification, serial merge queues, a federated human decision hub, and a 0-token check ratchet.
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/cmzz/kapi/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-2.0.0-2563eb" alt="Version"></a>
-  <a href="#first-class-orca-support"><img src="https://img.shields.io/badge/Orca-full%20support-0ea5e9" alt="Orca Support"></a>
-  <a href="#dual-mode-execution-host-native-subagents--24x7-always-on"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="Always-On 0 Deps"></a>
+  <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-6%20First--Class-0ea5e9" alt="6 Native Clients"></a>
+  <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--41.1%25%20LOC-7c3aed" alt="-41.1% LOC"></a>
+  <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a" alt="License"></a>
 </p>
 
 <p>
+  <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex">Agent Collaboration</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v20-the-meta-harness-pivot">v2.0 Highlights</a> &nbsp;&nbsp;
   <a href="#try-it-in-60-seconds">60s Demo</a> &nbsp;&nbsp;
-  <a href="#dual-mode-execution-host-native-subagents--24x7-always-on">Dual-Mode &amp; Mobile</a> &nbsp;&nbsp;
-  <a href="#first-class-orca-support">Orca Support</a> &nbsp;&nbsp;
-  <a href="#auto-detected-environments">6 Environments</a> &nbsp;&nbsp;
-  <a href="#nested-dual-loop-and-seven-stages">Architecture</a> &nbsp;&nbsp;
-  <a href="#deterministic-check-ratchet">Check Ratchet</a> &nbsp;&nbsp;
+  <a href="#dual-mode-execution-host-native-ui--24x7-control-plane">Dual-Mode &amp; Hub</a> &nbsp;&nbsp;
+  <a href="#first-class-orca-support">Orca &amp; Multi-Repo</a> &nbsp;&nbsp;
+  <a href="#deterministic-check-ratchet--benchmark">Check Ratchet</a> &nbsp;&nbsp;
   <a href="README.zh-CN.md">中文</a>
 </p>
 
 <br>
 
-<img src="docs/assets/hero-dual-loop.gif" alt="Kapi nested dual-loop architecture, seven-stage durable lifecycle, and evidence-gated self-evolution" width="940">
+<img src="docs/assets/hero-dual-loop.gif" alt="Kapi v2.0 Meta-Harness architecture: outer engineering quality plane wrapping native coding agents" width="940">
 
 <br><br>
 
 <table>
   <tr>
     <td align="left" width="25%" valign="top">
-      <b>Dual-mode execution</b><br>
-      <sub>Drive native subagent/swarm cards in AGY, Codex &amp; Claude Code (<code>kapi task</code>), or run 24×7 headless on Mac Mini with Mobile Mission Control.</sub>
+      <b>Meta-Harness, not an agent</b><br>
+      <sub>Zero inner coding loop. Rides the native protocols of Claude Code, Antigravity (AGY), Codex, Orca, T3Code &amp; MiniMax Code (<code>mcode</code>).</sub>
     </td>
     <td align="left" width="25%" valign="top">
-      <b>Full Orca &amp; multi-repo</b><br>
-      <sub>Run Claude, Codex, AGY, or OpenCode in parallel worktrees behind a serial merge queue, or coordinate multi-repo workspaces via <code>kapi workspace</code>.</sub>
+      <b>Native UI × Zero-Trust Oracle</b><br>
+      <sub>Drive native parallel subagent/swarm cards via <code>kapi task</code>, backed by SHA-pinned protected paths, clean-checkout oracles &amp; serial Merge Queue.</sub>
     </td>
     <td align="left" width="25%" valign="top">
-      <b>Zero-Trust + scratch freedom</b><br>
-      <sub>Out-of-repo <code>$KAPI_SCRATCH_DIR</code> + localhost probes auto-destroyed before independent Oracle; track-only <code>observe</code> budget by default.</sub>
+      <b>Federated Hub &amp; T1 Control</b><br>
+      <sub>One <code>kapi hub</code> / <code>kapi inbox</code> across all hosts &amp; Mac Mini, task-local blocking, <code>&lt;= 500</code>-token <code>kapi goal constrain</code>, and 5-tool <code>kapi mcp</code>.</sub>
     </td>
     <td align="left" width="25%" valign="top">
-      <b>6 Native Clients &amp; 7 Patterns</b><br>
-      <sub>First-class adapters for AGY, Codex, Claude Code, Orca, T3Code &amp; MiniMax Code (<code>mcode</code>), plus Warm Retry, Git Checkpoints &amp; 0-token <code>kapi checks</code>.</sub>
+      <b>41% Slimmer + 0-Token Ratchet</b><br>
+      <sub>Permanently slimmed (<code>101.7k -&gt; 59.9k</code> LOC, enforced by <code>R-KAPI-4</code>), 7 battle-tested Meta-Harness patterns, <code>kapi checks</code> &amp; <code>kapi bench</code>.</sub>
     </td>
   </tr>
 </table>
@@ -58,26 +59,109 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
 
 ---
 
-## The problem Kapi solves
+## How Kapi collaborates with Claude Code, Antigravity & Codex
 
-Coding agents write diffs fast. They are bad at owning a delivery from start to finish.
+Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Orca**, **T3Code**, and **MiniMax Code** are evolving every week at the inner coding loop — code search, editing, shell debugging, context compaction, and live subagent UIs. Rebuilding those capabilities inside an orchestrator is a losing race.
 
-| What breaks | Bare coding agent | Typical multi-agent wrapper | Kapi |
-| --- | --- | --- | --- |
-| **Self-grading** | Edits or skips failing tests, then prints `"Done!"` | Another prompt replies `"LGTM"` | Generation and verification stay separate. Protected paths are SHA-pinned, Python test tampering is blocked, and an independent oracle runs on a clean checkout. |
-| **Vague requirements** | Starts editing files from an ambiguous prompt | Chains prompts with no spec gate | A dedicated spec loop (`/kapi-spec`) validates OpenSpec artifacts and runs independent semantic review before coding begins. |
-| **Lost state** | Close the terminal or switch tools and the task dies | In-memory graph vanishes on crash | One SQLite store holds goals, tasks, leases, budgets, and receipts. A single-writer daemon resumes across restarts and host switches. |
-| **Parallel collisions** | Manual branch juggling | Concurrent edits overwrite each other | Disjoint `write_scopes` run in parallel worktrees. Candidates serialize through rebase, oracle re-verification, and fast-forward CAS promotion; conflicts get evicted. |
-| **Runaway spend vs. coding plans** | Loops burn tokens or die with no record | No pre-dispatch accounting | Three budget modes: **`observe`** (default for `from-spec` & `workspace` — records every token/USD without blocking coding-plan subscriptions), **`soft`** (post-run settlement), and **`hard`** (strict pre-dispatch cap). |
-| **Superstitious learning** | Dumps raw logs into prompts and hopes | Unchecked memory causes drift | **Project Check Ratchet (`kapi checks`)** turns every review finding into a 0-token Red-Before-Green mechanical check; **Working-State Constraints (`kapi goal constrain`)** tail-injects `<= 500`-token rules without busting KV Prefix Cache. |
+**Kapi v2.0 makes a clean architectural cut**: it deletes its legacy single-terminal coding loop permanently and stands **one layer above** every coding client as the **outer engineering quality & delivery control plane**.
 
-Kapi is not another coding agent. It sits around the agents you already run: Claude Code, Codex, OpenCode, Antigravity, Kimi Code, Qwen Code, Aider, Ollama, and Orca.
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│ OUTER LAYER · Kapi v2.0 Meta-Harness (Engineering Quality & Truth Plane)   │
+│                                                                            │
+│  1. Contract Gate     /kapi-spec blind review · from-spec DAG · SHA locks  │
+│  2. Isolation & Flow  Git worktrees · $KAPI_SCRATCH_DIR · task-local block │
+│                       9-field Warm Retry · quota park · <=500t constraints │
+│  3. Zero-Trust Judge  Clean-checkout Oracle · cross-vendor review · MQ CAS │
+│  4. Unified Control   SQLite truth · kapi hub/inbox · 5-tool MCP · checks  │
+└───────────────────────────────┬──────────────────────────▲─────────────────┘
+     checkout worktree + prompt │                          │ sealed commit
+     or native protocol dispatch│                          │ (scratch destroyed)
+┌───────────────────────────────▼──────────────────────────┴─────────────────┐
+│ INNER LAYER · Native Coding Clients (Speed, Creativity & Interactive UI)   │
+│                                                                            │
+│  Claude Code · Antigravity (AGY) · Codex · Orca · T3Code · MiniMax Code    │
+│  Code search/LSP · Patch/Edit · Shell debug · Context compaction · Swarm   │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Clear division of responsibilities
+
+| Responsibility | Native Coding Client (Claude Code / AGY / Codex / Orca / mcode) | Kapi v2.0 Meta-Harness |
+| --- | --- | --- |
+| **Reading, editing & debugging code** | **Owns 100%** (native file tools, LSP, shell, context compaction) | Never touches source files or runs an inner coding loop |
+| **Interactive subagent / swarm UI** | **Owns 100%** (native AGY subagent/swarm cards, Claude Agent Teams, Codex subagents, Orca panes) | Never hides parallel work behind an opaque wrapper when driven via `kapi task` |
+| **Scratch probes & creative scaffolding** | **Freely builds** temporary HTTP proxies, E2E scripts, or repro harnesses inside `$KAPI_SCRATCH_DIR` | Provisions `$KAPI_SCRATCH_DIR` outside the repo and destroys it fail-closed before judging |
+| **Spec gate & protected boundaries** | Authors specs under blind rubric (`/kapi-spec`) | Enforces `openspec validate --strict`, SHA-pinned `protected_paths`, and anti-tampering gates |
+| **Independent grading & merge safety** | Never grades its own commit | Clean-checkout Oracle + cross-vendor read-only review + serial rebase/CAS Merge Queue |
+| **Long-horizon state & resilience** | Ephemeral per-session memory | Durable SQLite WAL truth, crash recovery, task-local blocking, Warm Retry, quota auto-parking |
+| **Human approvals & permanent guardrails** | Per-tab chat prompts | Unified `kapi hub` / `kapi inbox` across hosts & Mac Mini + 0-token `kapi checks` ratchet |
+
+### Three ways they work together in practice
+
+1. **Control Inversion (`kapi task`) — Interactive sessions in Antigravity, Claude Code & Codex**
+   Your host agent stays in charge of the UI and spawns native parallel subagent/swarm cards. Kapi acts as the **warehouse manager & zero-trust referee**:
+   - `kapi task next` shows DAG-ready tasks with disjoint `write_scopes`.
+   - `kapi task checkout --host agy` atomically reserves a lease, provisions an isolated Git worktree + `$KAPI_SCRATCH_DIR` + read-only `.kapi-spec/`, and returns a lean worker prompt.
+   - Your host runs its **own native subagents in parallel** — full native progress cards, tokens, and diffs in your UI.
+   - `kapi task submit` destroys scratch fail-closed, runs the clean-checkout independent Oracle + cross-vendor review, and promotes via the serial Merge Queue.
+2. **Outer-Driven Async Parallelism (`kapi daemon` / `--runtime orca` / `kapi serve`) — Overnight, lid-closed & multi-harness**
+   When you close your laptop or want heterogeneous cross-vendor routing (e.g., Codex + Claude + `mcode` in parallel), Kapi drives the 6 native clients asynchronously via their native protocols (`--resume`, `--effort`, `--json-schema`, ACP, Codex App-Server, Orca CLI), parks automatically on account quota resets, isolates failures to individual tasks so sibling branches keep shipping, and routes human decisions to `kapi hub` / mobile notifications (`ntfy` / Lark / Webhook).
+3. **Cross-Host Relay on One SQLite Truth**
+   Start `/kapi-spec` in Claude Code → drive 4 parallel tasks with native cards in Antigravity via `kapi task` → hand the remaining overnight tasks to a Mac Mini (`kapi node`) or Orca → review and approve everything from one `kapi hub` pane. All hosts share the exact same SQLite state, `kapi goal constrain` ledger, and oracle receipts.
+
+### When is it truly `1 + 1 > 2` (and when is it not)?
+
+| Scenario | Verdict | Why |
+| --- | :---: | --- |
+| **Multi-file features, refactors, parallel DAG waves, multi-repo changes, overnight delivery** | **Strong `1 + 1 > 2`** | Combines your native agent's full coding speed with zero-trust clean-checkout grading, conflict-free worktree parallelism, cross-vendor bug catches, crash recovery, and 0-token permanent regression checks. |
+| **5-minute one-off script, quick typo fix, or purely subjective UI sketching** | **Use bare agent directly** | Worktree isolation + clean-checkout Oracle adds unnecessary overhead when there is no real merge risk or automatable acceptance contract. |
+
+---
+
+## What's new in v2.0: the Meta-Harness pivot
+
+Kapi v2.0 is a deliberate architectural reset grounded in a three-repository source audit (Kapi × T3Code × MiniMax Code) and verified through two rounds of independent cross-audit:
+
+### 1. Permanent 41.1% codebase slimming (enforced by ratchet)
+- Permanently deleted **20** experimental A/B/C self-evolution & `series` modules (`-26.3k` LOC), **14** legacy single-terminal modules (`kapi-run`, `kapi-coder`, old pipeline/plan/coder loops), and the 5.6k-LOC CLI billing monolith inside `router.py` (`9,852 -> 1,629` LOC).
+- Core `src/kapi/` dropped from **`101,731` LOC (103 files) → `59,949` LOC (77 files)** (`-41,782` LOC), permanently locked by invariant **`R-KAPI-4`** (`<= 60,000` LOC, zero retired modules, zero `NativeWorker` touching `merge_queue_v3` or constructing `OracleReceipt`).
+- Replaced the built-in HTTP coding tool-loop with a thin single-turn `ToolFreeInference` (`src/kapi/v3/tool_free.py`) strictly for read-only review/planning. `DDL_31` SHA-256 remains byte-identical; **0 new external Python dependencies**.
+
+### 2. Six first-class native client integrations (`src/kapi/v3/providers/`)
+
+| Client | Profile | Native capabilities wired in v2.0 |
+| --- | --- | --- |
+| **Antigravity (AGY)** | `agy` | `--output-format stream-json`, `--effort`, `--json-schema`, `--resume`, ACP stdio JSON-RPC transport, Host-Native `kapi task` swarm driver |
+| **Codex** | `codex` | `--json`, `--output-schema`, `--subagents`, Codex App-Server JSON-RPC transport, mandatory `-c model_reasoning_effort=...` re-injection on every `resume`/`fork` |
+| **Claude Code** | `claude` (`cc`) | `-p`, `--output-format stream-json`, `--effort`, `--json-schema`, `--resume`, `--fork-session`, Host-Native `kapi task` driver |
+| **Orca** | `orca` | First-class `--runtime orca`, native `effort`, `agent_models`, `agent_context`, `worktree_set_comment`, `reference_add`, session `attach` |
+| **T3Code** | `t3code` | Managed thread continuity, structured event decoding & external session reconciliation |
+| **MiniMax Code** | `mcode` | Built-in `mcode` CLI profile (alongside HTTP `minimax`), `--resume`, `--effort`, JSONL stream decoding |
+
+*(Additional built-in profiles in `kapi router list`: `opencode`, `qwen-code`, `kimi-code`, `qoder`, `aider`, `dsh`, `zcode`, plus tool-free HTTP review profiles `deepseek`, `qwen`, `kimi`, `glm`, `minimax`, `mimo`, `gpt`, and local `ollama`.)*
+
+### 3. Seven cross-validated Meta-Harness patterns
+1. **Passive versioned capability snapshots (`kapi router probe`)**: Non-invasive CLI/protocol probing cached with TTL instead of blind flag guessing.
+2. **Warm Retry with 9-field gate + cold-start control group**: Reuses native sessions (`--resume` / `exec resume`) only when all 9 lineage/revision/worktree/model/permission invariants match, with deterministic A/B cold-start control sampling in lazy `provider_sessions`.
+3. **Native structured schema/effort + pure-stdlib JSON-RPC transports**: Raw byte-buffered `os.read` + `select.select` deadline-safe `AcpStdioClient` and `CodexAppServerClient` with zero third-party deps.
+4. **Structured account-quota auto-recovery**: Distinguishes provider account `usage_limit` (with valid future `resetAt`) from bare HTTP `429`, atomically parking the goal without burning task retries.
+5. **Interruptible `TurnLifecycle` + priority Outbox lanes**: Clean mid-turn cancellation and prioritized human alerts (`immediate` / `digest` / `silent`).
+6. **Attempt-level hidden Git checkpoints**: Captures pre-judgment snapshots under `refs/kapi/checkpoints/<goal>/<attempt>` via isolated temp index (`ls-files` + `update-index`, never `git add -A`).
+7. **`RunawayGuard` early-stop**: Detects repetitive no-progress action loops before wasting time or tokens.
+
+### 4. MiniMax T1 Control Plane & `kapi bench`
+- **Task-scoped local blocking**: Blocking one ambiguous task (`block_task_locally`) never freezes independent sibling DAG branches — task-scoped approval filtering spans ready listing, reservation, running, lease renewal, host-native reclaim, and external commit.
+- **Working-State Constraints Ledger (`kapi goal constrain add|close|list`)**: Compact `<= 500`-token rules tail-injected after the immutable prompt prefix (zero KV Prefix Cache invalidation) with atomic CAS revision bumps.
+- **Shared DAG Workbench in `kapi hub`**: CAS-protected task editing and constraint management right alongside human approvals (`/api/v1/workbench/<gid>`).
+- **Single-snapshot incremental digest (`kapi goal digest --since <cursor>`)**: Emits `prefix_hash`, cursor deltas, `refs`, and `has_more` across CLI and `kapi mcp`.
+- **Dual-speed diagnostic benchmark (`kapi bench run`)**: Runs 7 deterministic Meta-Harness checks (Warm Retry gate, quota vs `429`, RunawayGuard, task-local blocking, constraints cap, hidden Git checkpoint, CLI cold-start latency) in a single compact JSON line (~65ms CLI startup).
 
 ---
 
 ## Try it in 60 seconds
 
-No API keys. No model spend. Run the local demo to watch Kapi catch two real cheating attempts (tampering with `judge.py`, then deleting a failing test) in isolated Git worktrees, reject both, and deliver an honest fix with a settled ledger:
+No API keys. No model spend. Watch Kapi catch two real cheating attempts (tampering with `judge.py`, then deleting a failing test) in isolated Git worktrees, reject both, and deliver an honest fix with a settled ledger:
 
 ```bash
 git clone https://github.com/cmzz/kapi.git && cd kapi
@@ -90,15 +174,15 @@ uv run python examples/quickstart/run_demo.py
 
 Add `--keep` to keep the SQLite database and open the local **Mission Control** UI (`kapi goal --db <path> dashboard`).
 
-### Install (Agent-first or CLI)
+### Install (Agent-first, script, or `uv`)
 
 **Option A — Let your Agent install & wire it up** (paste into Claude Code, Codex, Antigravity, Kimi Code, or Orca):
 
 ```text
-Install Kapi from https://github.com/cmzz/kapi (run scripts/install.sh or follow INSTALL.md), register the plugin for my current host, then run `kapi doctor` and `kapi goal env` to confirm readiness.
+Install Kapi v2.0 from https://github.com/cmzz/kapi (run scripts/install.sh or follow INSTALL.md), register the plugin for my current host, then run `kapi doctor`, `kapi router probe`, and `kapi bench run` to confirm readiness.
 ```
 
-**Option B — One-line auto-installer** (installs the `kapi` CLI and auto-registers detected host plugins):
+**Option B — One-line auto-installer**:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cmzz/kapi/main/scripts/install.sh | bash
@@ -108,14 +192,13 @@ curl -fsSL https://raw.githubusercontent.com/cmzz/kapi/main/scripts/install.sh |
 
 ```bash
 uv tool install git+https://github.com/cmzz/kapi.git
-kapi --version
+kapi --version       # kapi 2.0.0
 kapi doctor
-kapi goal env
+kapi router probe
+kapi bench run
 ```
 
-### Use it inside your agent
-
-Every host talks to the same CLI and SQLite store. You can start a goal in Claude Code, check receipts in Codex, or hand parallel work to Orca.
+### Register inside your host
 
 | Host | Install | Entry points |
 | --- | --- | --- |
@@ -123,94 +206,56 @@ Every host talks to the same CLI and SQLite store. You can start a goal in Claud
 | **Codex** | `codex plugin marketplace add "$(pwd)"` && `codex plugin add kapi@kapi` | `$kapi:kapi-goal`, `$kapi:kapi-spec`, `$kapi:kapi-analyze` |
 | **Antigravity** | `python3 scripts/build_goal_plugin.py --out "$DIR" && agy plugin install "$DIR"` | `kapi-goal` skill + Host-Native `kapi task` subagents |
 | **Kimi Code** | `/plugins` -> select `plugins/kapi` | `kapi-goal`, `kapi-spec`, `kapi-analyze` |
-| **Orca** | `kapi goal from-spec --change <id> --yes` (auto-activates `orca` + `observe`) | Multi-harness workspace and `kapi goal attach --host orca` |
+| **Orca** | `kapi goal from-spec --change <id> --yes` (auto-activates `orca` + `observe`) | Multi-harness workspace + `kapi goal attach --host orca` |
 | **Mobile / Mac Mini** | `kapi serve --bind <Tailscale_IP> --port 8765 --init-token` | Authenticated Mobile Control Plane + `kapi service install` |
 
 <details>
-<summary><b>Zero-friction <code>from-spec</code>, <code>workspace</code>, and low-level CLI walkthrough</b></summary>
-
-**Recommended — single-command OpenSpec launcher** (compiles `tasks.md` DAG, locks `.kapi/verify.toml` or auto-detected checks with SHA-256, defaults to track-only `--budget-policy observe` so coding-plan subscriptions are never blocked):
+<summary><b>Zero-friction <code>from-spec</code>, <code>workspace</code>, and <code>constrain</code> walkthrough</b></summary>
 
 ```bash
-# Single repo: preview then launch
+# Single repo: preview DAG & SHA-pinned Oracle, then launch (defaults to track-only observe budget)
 kapi goal from-spec --change add-export
 kapi goal from-spec --change add-export --yes
 
-# Multi-repo virtual workspace (non-Git parent folder with multiple repos)
+# Add a working-state constraint mid-goal (tail-injected, <= 500 tokens, zero prefix-cache bust)
+kapi goal constrain add --goal-id "$GOAL_ID" --text "Keep CSV escaping strictly RFC 4180; never touch v1 schema"
+
+# Multi-repo virtual project (non-Git parent folder containing multiple repos)
 kapi workspace init
 kapi workspace goal --change add-export --yes
 kapi workspace verify --ws-goal-id "$WS_GOAL_ID"
 
-# Unblock any legacy paused_budget goal immediately by switching to track-only observe
-kapi goal resume --goal-id "$GOAL_ID" --budget-policy observe
-```
-
-**Low-level explicit `goal create` protocol** (when passing a custom oracle or explicit `--budget-policy hard|soft`):
-
-```bash
-kapi router list
-
-kapi goal create --host cli --change add-export --request-id export-1 \
-  --title "CSV export" --objective "Users can export reports as CSV" \
-  --write-scope src/export --verifier-cmd "python3 judge.py" --protected-path judge.py \
-  --generator codex --verifier claude --budget-policy observe --preview
-
-kapi goal create --host cli --change add-export --request-id export-1 \
-  --title "CSV export" --objective "Users can export reports as CSV" \
-  --write-scope src/export --verifier-cmd "python3 judge.py" --protected-path judge.py \
-  --generator codex --verifier claude --budget-policy observe --expect-digest "$DIGEST"
-
-kapi goal add-task --host cli --goal-id "$GOAL_ID" --task-key export \
-  --subject "Implement CSV export" --description "RFC 4180 escaping in src/export"
-kapi goal start --host cli --goal-id "$GOAL_ID" --plan-digest "$PLAN_DIGEST" --start-key "$START_KEY"
-kapi daemon run --goal-id "$GOAL_ID" --exit-on-block
-
-kapi goal digest --host cli --goal-id "$GOAL_ID" --format markdown
-kapi goal dashboard
+# Incremental progress digest
+kapi goal digest --goal-id "$GOAL_ID" --since 0 --format markdown
 ```
 
 </details>
 
 ---
 
-## Dual-mode execution: Host-Native Subagents & 24×7 Always-On
+## Dual-mode execution: Host-Native UI & 24×7 Control Plane
 
-Kapi `v1.3.x` solves both interactive visibility and lid-close continuity with **zero new external dependencies** (pure Python stdlib + SQLite WAL):
+Both modes share **zero external runtime dependencies** (pure Python stdlib + SQLite WAL) and the exact same Zero-Trust Oracle:
 
-### Mode 1 — Host-Native Subagent / Swarm Driver (interactive chat sessions)
-Running a blocking `kapi daemon run` inside Antigravity, Codex, or Claude Code collapses all parallel work into one opaque `1 background command` row. With Kapi's **control-inversion driver**, your host coordinator drives native subagent/swarm cards directly in the UI while Kapi retains 100% Zero-Trust authority:
-
+### Mode 1 — Host-Native Subagent / Swarm Driver (`kapi task`)
 ```bash
-# 1. Inspect DAG-ready tasks with disjoint write_scopes
 kapi task next --goal-id "$GOAL_ID"
-
-# 2. Atomically reserve lease, create isolated worktree + $KAPI_SCRATCH_DIR + read-only .kapi-spec/
 kapi task checkout --goal-id "$GOAL_ID" --host agy
-
-# 3. Dispatch the returned subagent_prompt via your host's native subagent/swarm tool
-#    (AGY invoke_subagent/swarm, Codex subagents, Claude Code Agent Teams)
-
-# 4. Seal candidate, destroy scratch, run independent Oracle + cross-vendor review + serial Merge Queue
+# -> Dispatch returned subagent_prompt via native AGY / Claude Code / Codex parallel subagents
 kapi task submit --goal-id "$GOAL_ID" --attempt-id "$ATTEMPT_ID" --lease-token "$LEASE_TOKEN"
-# Optional: kapi task heartbeat ... / kapi task abort ...
 ```
 
-### Mode 2 — Zero-Dep Always-On Mac Mini, Federated Decision Hub & Ultra-Thin MCP (`v1.5.0`)
-Leave overnight or multi-day goals running across your laptop, Orca, Antigravity, and remote Mac Mini/VPS nodes — and handle **every** human decision from one unified pane without tab-switching:
-
-- **Federated Human Decision Hub (`kapi hub` / `kapi inbox`)**: Aggregates all explicit local stores (`~/.kapi/hub.toml`, auto-filtering ephemeral `/tmp` / `pytest-` paths) plus remote nodes (`~/.kapi/nodes.toml`) into a single `NEEDS YOU` / `DELIVERED` / `RUNNING` view. Enforces **Federated Reads, Owner-Routed CAS Writes** (`expected_revision` + `facts_digest` + SQLite-transactional `command_digest` idempotency, Fail-Closed `remote_node_offline` with zero split-brain).
-- **True Local Async Parallelism & Hot-Path Speed (`v1.5.0`)**: `kapi daemon run` defaults to a bounded async `ThreadPoolExecutor` (`--max-goal-workers 4`, `--sync` fallback) with fair least-loaded cross-goal admission, `Condition` immediate completion wake-ups, async startup reconciliation, and an independent Outbox notification pump with selective interruption (`immediate` / `digest` / `silent`). `from-spec` defaults to `verifier_review="final"` (deterministic Oracle per task, single cross-vendor LLM review at final acceptance), worker prompts keep an immutable prefix-cache-first layout, and optional self-evolution hooks are off the hot path by default (`KAPI_ENABLE_SELF_EVOLUTION=1` to opt in).
-- **Ultra-Thin Stdio MCP Bridge (`kapi mcp`)**: Pure-stdlib JSON-RPC 2.0 MCP server exposing **exactly 5** low-tax read/propose tools (`kapi_inbox_list`, `kapi_decision_inspect`, `kapi_goal_status`, `kapi_task_next`, `kapi_task_submit`) with `<= 12k` char head+tail truncation and **zero** silent approval tools (approvals stay strictly human-executed in `kapi hub` or `kapi inbox decide`).
-- **Kapi `v2.0.0` Meta-Harness Pivot & Permanent 41% Slimming**: Permanently retired legacy single-terminal loops, built-in HTTP coding loops, `series`, and speculative A/B/C self-evolution (`101.7k -> 59.9k` LOC, permanently guarded by `R-KAPI-4`). Ships **6 first-class native coding clients** (`antigravity`, `codex`, `claude`, `orca`, `t3`, `mcode`), **7 cross-validated Meta-Harness patterns** (passive versioned `kapi router probe`, Warm Retry 9-field gate + cold-start control group, pure-stdlib ACP stdio & Codex App-Server JSON-RPC transports, structured `usage_limit` account-quota auto-recovery, interruptible TurnLifecycle + priority outbox lanes, attempt-level hidden Git checkpoints `refs/kapi/checkpoints/...`, and RunawayGuard), plus the **MiniMax T1 Control Plane** (task-scoped local blocking so sibling DAG branches never freeze, `<= 500`-token `kapi goal constrain` tail-injected ledger, CAS-protected `kapi hub` Shared DAG Workbench, single-snapshot incremental `kapi goal digest --since`, and `kapi bench run`).
-- **Field Reliability & Diagnostics (`v1.5.1`)**: Structured cross-vendor review `blocking_findings` (`file:line` + `issue` + `fix`) surfaced across `kapi task submit`, `kapi goal show`, `kapi goal digest`, `kapi mcp`, and retry prompts; zero false `stagnation_limit` stops on multi-task `command_gate` goals; lossless `host_native` lease reclaim + WIP `.patch` archival on abort/expiry; `from-spec` preflight warnings for container/Oracle mismatches (`infra-oracle-gap`), plus `depends_on: none` and `--no-section-barriers` to unlock cross-section parallel waves.
-- **Authenticated Mobile Control Plane (`kapi serve`) & Always-On Service (`kapi service`)**: Zero-CDN mobile-first web UI + JSON API with constant-time Bearer auth, `X-Kapi-Action: 1` CSRF guard, strict loopback/RFC1918/Tailscale bind validation, transactional Outbox notifications (`ntfy` / Lark / generic HMAC webhook), `DaemonLock`, and secret-free macOS `launchd` / `systemd` deployment.
+### Mode 2 — Federated Decision Hub, 24×7 Always-On & Ultra-Thin MCP
+- **Federated Human Decision Hub (`kapi hub` / `kapi inbox`)**: Aggregates all registered local stores (`~/.kapi/hub.toml`) and remote nodes (`~/.kapi/nodes.toml`) into one `NEEDS YOU` / `DELIVERED` / `RUNNING` pane with **Owner-Routed CAS Writes** (Fail-Closed offline, zero split-brain) plus the **Shared DAG Workbench**.
+- **Async Local Parallelism (`kapi daemon run`)**: Bounded async `ThreadPoolExecutor` (`--max-goal-workers 4`), least-loaded fair scheduling, `Condition` instant wake-ups, task-local blocking, and track-only `--budget-policy observe` by default so coding-plan subscriptions are never artificially throttled (`soft` and `hard` caps remain available on demand).
+- **Ultra-Thin Stdio MCP (`kapi mcp`)**: Pure-stdlib JSON-RPC 2.0 server exposing **exactly 5** low-tax read/propose tools (`kapi_inbox_list`, `kapi_decision_inspect`, `kapi_goal_status`, `kapi_task_next`, `kapi_task_submit`), `<= 12k` char bounded responses, and **zero** silent approval tools.
+- **Always-On Mobile Control Plane (`kapi serve` / `kapi service` / `kapi notify`)**: Zero-CDN mobile web UI, constant-time Bearer auth + `X-Kapi-Action: 1` CSRF guard, transactional Outbox (`ntfy` / Lark / HMAC webhook), and secret-free macOS `launchd` / `systemd` service setup.
 
 ```bash
 kapi hub --bind 127.0.0.1 --port 8765 --init-token --all-nodes
 kapi inbox --all-nodes
 kapi mcp
 kapi serve --bind <Tailscale_IP> --port 8765 --init-token
-kapi notify test && kapi notify status
 kapi service install --label main --bind <Tailscale_IP> --port 8765
 ```
 
@@ -218,110 +263,60 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 
 ## First-class Orca support
 
-Using **Orca**? Kapi treats Orca as a first-class host and async multi-harness execution runtime (`--host orca --runtime orca`). Kapi keeps the brain, SQLite truth, budget ledger, and independent judge; Orca runs the live multi-agent workspace. See the [Orca Runtime Spec](openspec/changes/orca-runtime/proposal.md).
+In **Orca**, Kapi runs as a first-class host and async multi-harness runtime (`--host orca --runtime orca`). Kapi holds the SQLite truth, DAG, budget ledger, and independent judge; Orca runs the live multi-agent visual workspace.
 
 <div align="center">
 <img src="docs/assets/orca-parallel-merge-queue.gif" alt="Orca heterogeneous multi-harness parallel execution and v3 serial merge queue" width="920">
 </div>
 
-- **Per-task harness routing**: Assign different harnesses per task (`goal add-task --generator claude|codex|mimo`) while enforcing cross-vendor verification, budget policy, adapter compatibility, and cost tiering (`Transport ⊥ Vendor`).
-- **Safe single-repo parallelism**: When concurrent tasks have strictly disjoint normalized `write_scopes`, Kapi dispatches parallel isolated worktrees up to `--max-concurrency N` with joint budget reservation.
-- **v3 serial merge queue**: Finished candidates serialize through isolated rebase onto `goal_branch`, scope and protected-path re-checks, independent oracle re-verification, and fast-forward CAS promotion. Conflicts or post-rebase regressions are evicted without touching `goal_branch`.
-- **Crash recovery and session attach**: Pre-dispatch `request_id` persistence prevents duplicate spawns after crashes. If your Orca terminal disconnects, Kapi pauses cleanly in `awaiting_coordinator` and resumes from a new session via `kapi goal attach --host orca`.
-- **Structured messaging and gate mirroring**: Workers exchange only structured contract references, SHAs, and evidence paths (`send`, `poll`, `reply`). Human approvals mirror Kapi `human_approvals` with strict `--revision` checks.
+- **Heterogeneous per-task routing**: Mix `claude`, `codex`, `agy`, `mcode`, or `opencode` per task while enforcing cross-vendor verification (`Transport ⊥ Vendor`).
+- **Safe single-repo & multi-repo parallelism**: Disjoint `write_scopes` (or optimistic wildcard worktrees) execute in parallel behind the **v3 serial Merge Queue** (isolated rebase → protected-path & scope re-check → clean-checkout Oracle → `ff-only CAS` promotion).
+- **Native Orca richness**: Passes native `effort`, `agent_models`, `agent_context`, `worktree_set_comment`, and `reference_add`; supports session `kapi goal attach --host orca` and cross-node `orca_paired` dispatch via `kapi node`.
 
 ---
 
 ## Auto-detected environments
 
-Run `kapi goal env` in any terminal. Kapi probes read-only host signals without writing state or echoing secret values, then matches the right runtime path (extensible via `src/kapi/v3/external_backend.py`):
+Run `kapi goal env` in any terminal to probe read-only host signals without writing state or echoing secrets:
 
-| Priority | Environment | Read-only detection signals | Shipped adaptation | Planned backend extension |
-| --- | --- | --- | --- | --- |
-| **1** | **Orca orchestration terminal** (also detects nested `inner_host`, e.g. Claude/Codex inside Orca) | `ORCA_TERMINAL_HANDLE` + local `orca` / `orca-dev` / `orca-ide` CLI on `PATH` | `--runtime orca`: auto-activated in `from-spec` with `budget_policy=observe` and `max_concurrency=2`; per-task heterogeneous routing, disjoint `write_scopes` parallelism, v3 serial merge queue, structured messaging, decision-gate mirroring, and `attach` takeover | Remote `--on <server>` cluster dispatch |
-| **2** | **Antigravity (AGY)** | `ANTIGRAVITY_CONVERSATION_ID` / `ANTIGRAVITY_SESSION_ID` / `ANTIGRAVITY_AGENT` / `AGY_*` | **Host-Native Subagent/Swarm Driver (`kapi task`)** for live parallel subagent cards in AGY UI + `--host agy --runtime local` daemon fallback with strict `--revision` approval gates | Deeper board telemetry sync |
-| **3** | **Claude Code** | `CLAUDECODE` / `CLAUDE_CODE_ENTRYPOINT` | **Host-Native Subagent Driver (`kapi task`)** for Claude Code `Agent` / Agent Teams + `--host claude --runtime local`; nested inside Orca auto-activates `--runtime orca` | Cross-machine worker lease pool (Tier 2) |
-| **4** | **Codex CLI** | `CODEX_THREAD_ID` / `CODEX_CI` / `CODEX_SANDBOX` | **Host-Native Subagent Driver (`kapi task`)** + native Codex subprocess with JSONL stream parsing, `codex 0.179+` compatibility, and Verifier L2 empirical sandbox (`KAPI_VERIFIER_EMPIRICAL=1`) | Remote / sandboxed Codex runner backend |
-| **5** | **Kimi CLI** | `KIMI_CLI` / `KIMI_SESSION_ID` | `--host kimi --runtime local`: Kapi scheduling and verification paired with Kimi host approvals | Future Kimi multi-agent protocol integration |
-| **6** | **Plain terminal / Mac Mini / CI (`cli`, `mobile`)** | No host signal present | `--runtime local` (`observe`, `soft`, or strict `hard` caps), **Always-On `kapi serve` + `kapi service` (`launchd`/`systemd`)** with Mobile Control Plane, and `handoff` / `t3` desktop recovery | On-demand Tier 2 cross-machine leases |
-
----
-
-## Nested dual loop and seven stages
-
-Kapi separates the **outer delivery control plane** from the **inner coding runtime** so neither side does the other's job:
-
-### Outer loop (Kapi) wraps inner loop (your coding agent)
-- **Outer loop (Kapi 7-stage control plane)**: Owns SQLite state, budget reservations, candidate sealing, protected-path tamper checks, clean-checkout Independent Oracle verification, cross-vendor tool-free review, version series, and optional A/B/C self-evolution. Kapi intentionally does **not** rebuild inner-loop context compaction, LSP, or patch/shell loops.
-- **Inner loop (external coding agents)**: Nested inside Stage 3 (`Dispatch`). Claude Code, Codex, OpenCode, Kimi Code, Qwen Code, Aider, or parallel Orca workers run their own native edit/shell/compaction loops inside an isolated Git worktree and `write_scope`, then hand back edits for Kapi to seal and judge independently.
-- **Pre-commit spec gate (`/kapi-spec`)**: `kapi-spec-writer` drafts OpenSpec artifacts under a **blind rubric**, validated through `openspec validate --strict`, a deterministic gate, and cross-vendor semantic review before entering Stage 1 (`Commit`).
-
-### Seven-stage outer lifecycle
-1. **Commit**: Preview and digest-pin base commit, OpenSpec scenarios, write scopes, oracle, executors, and budget.
-2. **Plan**: Register DAG tasks with stable keys (plus optional per-task harness routing) and start atomically.
-3. **Dispatch**: Reserve ledger state in SQLite, provision an isolated Git worktree plus an out-of-repo **`$KAPI_SCRATCH_DIR`** (with `localhost` loopback for temporary proxies/E2E probes), and spawn either the inner-loop agent or a host-native subagent. Auth/quota 0-token crashes trip an immediate circuit-breaker (`needs_human`) without burning retries.
-4. **Settle**: Destroy `$KAPI_SCRATCH_DIR` fail-closed before judging, seal worktree edits into a candidate commit, and record actual worker token/USD spend (`observe` tracks without blocking; `soft`/`hard` enforce caps).
-5. **Verify**: Run the independent oracle on a clean checkout (plus optional cross-vendor read-only sandbox review). Protected-path edits, unapproved test deletion/skipping (`test_tampering.py`; legitimate refactors use `Kapi-Test-Refactor: <reason>` for cross-vendor semantic adjudication), scope violations, or stale receipts fail closed, log a `falsified_route`, and bounce back to Stage 3 (or `amend-task` / replanning / escalation).
-6. **Deliver**: Promote only verified commits with matching receipts via `ff-only CAS`. Kapi never pushes or merges behind your back.
-7. **Evolve *(opt-in)***: Record verified outcomes into project-private memory, draft paired `SKILL.md` + `tool.json` checkers, run A/B/C controlled trials, and roll out winners via `shadow -> canary -> active` back into future `Plan` / `Dispatch` cycles.
+| Priority | Environment | Read-only signals | Shipped v2.0 adaptation |
+| --- | --- | --- | --- |
+| **1** | **Orca terminal** (detects nested `inner_host`) | `ORCA_TERMINAL_HANDLE` + local `orca` CLI | `--runtime orca`, auto-activated in `from-spec` (`observe` + concurrency 2), heterogeneous routing, serial Merge Queue, `attach` |
+| **2** | **Antigravity (AGY)** | `ANTIGRAVITY_*` / `AGY_*` | Host-Native Subagent/Swarm Driver (`kapi task`) + `AntigravityWorker` (`stream-json`, `--effort`, `--json-schema`, `--resume`, ACP) |
+| **3** | **Claude Code** | `CLAUDECODE` / `CLAUDE_CODE_ENTRYPOINT` | Host-Native Subagent Driver (`kapi task`) + `ClaudeWorker` (`stream-json`, `--effort`, `--json-schema`, `--resume`, `--fork-session`) |
+| **4** | **Codex CLI** | `CODEX_THREAD_ID` / `CODEX_CI` / `CODEX_SANDBOX` | Host-Native Subagent Driver (`kapi task`) + `CodexWorker` (App-Server JSON-RPC, explicit `model_reasoning_effort` on resume/fork) |
+| **5** | **Kimi CLI / MiniMax Code** | `KIMI_CLI` / `mcode` CLI | `--runtime local` + `MiniMaxCodeWorker` (`mcode` profile with `--resume` & `--effort`) |
+| **6** | **Plain terminal / Mac Mini / CI** | No host signal | `--runtime local` (`observe`/`soft`/`hard`), Always-On `kapi serve` + `kapi service` (`launchd`/`systemd`), Mobile Control Plane & `kapi node` |
 
 ---
 
-## Bring any agent harness
+## Six-stage outer lifecycle
 
-Kapi includes **20+ built-in executor profiles** across coding CLIs, desktop runtimes, direct model APIs (tool-free review/planning only), and local inference, enforcing cross-vendor isolation (`Transport ⊥ Vendor`) across every goal and Orca run.
+Every durable goal runs through **six crisp, auditable stages** (with zero speculative self-evolution on the hot path):
 
-| Category | Built-in profiles (`kapi router list` / `kapi router probe`) |
-| --- | --- |
-| **First-class native coding clients** | `agy` (Antigravity), `codex`, `claude` (`cc`), `orca`, `t3code`, `mcode` (MiniMax Code) |
-| **Additional coding agent CLIs** | `opencode`, `qwen-code`, `kimi-code`, `qoder`, `aider`, `dsh`, `zcode` |
-| **Direct model APIs** | `deepseek`, `deepseek-r1`, `qwen`, `kimi`, `glm`, `minimax`, `mimo`, `gpt` (any OpenAI-compatible endpoint) |
-| **Local inference** | `ollama` (zero-cost local hard-budget execution) |
-
-Configure project defaults in `.kapi/v3-router.toml` (credentials are referenced by environment variable name only):
-
-```toml
-[goal]
-generator = "codex"
-verifier  = "deepseek"
-daily_budget_usd = 2
-total_budget_usd = 10
-
-[changes.export]
-oracle_cmd     = "python3 judge.py"
-protected_path = ["judge.py"]
-write_scope    = ["src/export"]
-```
-
-New CLI agents that speak a supported stream protocol plug in with `adapter = "cli"` and zero code changes.
+1. **Commit**: Digest-pin base commit, OpenSpec scenarios, write scopes, SHA-locked oracle & protected paths, and cross-vendor executors.
+2. **Plan**: Compile DAG tasks (with optional per-task harness routing and `depends_on: none` / `--no-section-barriers` parallel waves) and start atomically.
+3. **Dispatch**: Provision an isolated Git worktree + out-of-repo **`$KAPI_SCRATCH_DIR`**, evaluate the 9-field Warm Retry gate, tail-inject `<= 500`-token working-state constraints, and run either a Host-Native subagent (`kapi task`) or a native client worker. Auth 0-token crashes trip an immediate circuit-breaker; account quota limits park cleanly until `resetAt`.
+4. **Settle**: Capture an attempt-level hidden Git checkpoint, destroy `$KAPI_SCRATCH_DIR` fail-closed, seal worktree edits into a candidate commit, and record spend (`observe` tracks without blocking; `soft`/`hard` enforce caps).
+5. **Verify**: Run the independent Oracle on a clean checkout plus optional cross-vendor read-only review (with structured `blocking_findings` surfaced across CLI, Hub, MCP, and retry prompts). Tampering, test deletion/skipping (legitimate refactors use `Kapi-Test-Refactor: <reason>`), or scope violations fail closed; ambiguous tasks block locally without stalling siblings.
+6. **Deliver**: Promote only verified commits with matching receipts via serial rebase + `ff-only CAS`. Kapi never pushes or merges behind your back.
 
 ---
 
-## Deterministic Check Ratchet
+## Deterministic Check Ratchet & Benchmark
 
-*"Turn every correction into a check."* Instead of hoping an LLM remembers prose lessons or burning tokens on speculative self-evolution, Kapi v2.0 standardizes on **Project Check Ratchet (`kapi checks`)** and **Working-State Constraints (`kapi goal constrain`)**:
+Instead of dumping prose lessons into prompts and hoping an LLM remembers them, Kapi v2.0 standardizes on **0-token deterministic checks** and **fast regression benchmarks**:
 
-- **`kapi checks init`**: Scaffolds `.kapi/checks/manifest.toml` and `sgconfig.yml`.
-- **`kapi checks prove`**: Runs **Red-Before-Green** falsification in an isolated detached worktree (blocks always-green checks, fake `ImportError`/`SyntaxError` reds, flakiness across repeated runs, and latency budget overruns) and emits a SHA-256 `prove-receipt.json`.
-- **`kapi checks promote`**: Verifies receipt SHA-256 + cross-vendor review approval, then atomically appends the check and `protect_paths` into `.kapi/checks/manifest.toml` and `.kapi/verify.toml` via WAL journal rollback.
-- **`kapi checks run` / `retire` / `audit`**: Runs all active checks at 0 token cost, enforces Check-Tampering Gate v2 against silent weakening, and audits rule health.
-- **`kapi goal constrain add|close|list`**: Maintains a compact `<= 500`-token working-state constraint ledger tail-injected after the immutable prompt prefix (zero KV Prefix Cache invalidation) with CAS revision protection.
-- **`kapi bench run`**: Runs the dual-speed Meta-Harness diagnostic slice (CLI startup latency, DAG scheduler, clean-checkout Oracle, constraints ledger, and permanent slimming invariants) in a single JSON report.
-
-### Controlled collaboration probes (`kapi collaboration`)
-
-To test whether multi-agent discussion beats solo work without hand-waving, `kapi collaboration` provides a read-only three-arm comparison protocol (`solo`, `relay`, `swarm`) under identical budgets, timeouts, and judging. Today it runs offline via `local-probe` plus offline event-stream auditing for `codex` and `agy`. See [docs/collaboration.md](docs/collaboration.md).
-
----
-
-## Version series, challenge, and Mission Control
-
-- **Version series (`--continue-from`)**: Continue the next OpenSpec change from a verified version; still-valid commitments carry forward and get re-verified on the new candidate.
-- **Hold-out challenge (`kapi goal challenge`)**: Re-test past deliveries against newly discovered regression cases without rewriting original receipts.
-- **Mission Control (`kapi goal dashboard`)**: Local web view of active goals, per-scenario evidence, attempts, budget ledger, and pending approvals.
+- **Project Check Ratchet (`kapi checks`)**:
+  - `kapi checks init` scaffolds `.kapi/checks/manifest.toml` and `sgconfig.yml`.
+  - `kapi checks prove` runs **Red-Before-Green** falsification in an isolated detached worktree and emits a SHA-256 `prove-receipt.json`.
+  - `kapi checks promote` verifies the receipt + cross-vendor review, then atomically promotes the check and `protect_paths` into `.kapi/verify.toml` via WAL rollback.
+  - `kapi checks run` / `retire` / `audit` enforces every active rule at 0 token cost.
+- **Dual-Speed Meta-Harness Benchmark (`kapi bench run`)**: Verifies all 7 core v2.0 invariants and CLI cold-start latency in a single sub-second JSON pass.
+- **Controlled Collaboration Probes (`kapi collaboration`)**: Read-only three-arm comparison (`solo`, `relay`, `swarm`) for empirical multi-agent testing.
 
 <div align="center">
-<img src="docs/assets/mission-control-dashboard.png" alt="Kapi Mission Control local dashboard" width="900">
+<img src="docs/assets/mission-control-dashboard.png" alt="Kapi Mission Control and Federated Human Decision Hub" width="900">
 </div>
 
 ---
@@ -330,16 +325,14 @@ To test whether multi-agent discussion beats solo work without hand-waving, `kap
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| **Dual review loops (spec + code) & `from-spec`** | Stable | `/kapi-spec` blind-rubric review + zero-friction `kapi goal from-spec` with `.kapi/verify.toml` & `observe` budget default |
-| **Seven-stage durable goals, crash recovery, oracle, scratchpad** | Stable | SQLite single-writer daemon, 3-fault-point recovery, `$KAPI_SCRATCH_DIR` auto-destruction, auth circuit-breaker, `goal amend-task` |
-| **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live native 4-way parallel subagent cards in AGY, Codex, Claude Code & Orca (optimistic wildcard worktree concurrency + auto-archived `.patch` on reject) |
-| **Cross-Node Remote Goals (`kapi node` / `kapi remote`)** | Stable | Submit Goals from laptop to Mac Mini/VPS over `orca_paired`, `ssh`, or `http`, close lid, and `kapi goal fetch` verified commits by exact SHA |
-| **Always-On Control Plane (`kapi serve` / `service` / `notify`)** | Stable | Zero external deps; Mac Mini `launchd`/`systemd`, live background `SchedulerHeartbeat`, Transactional Outbox (`ntfy`/Lark/HMAC), Mobile Web UI |
-| **Multi-repo virtual workspaces (`kapi workspace`)** | Stable | Coordinated per-repo v3 Goals + simultaneous read-only cross-repo contract verification & Composite Checkpoints |
-| **Orca multi-harness parallelism and v3 merge queue** | Stable | Auto-activated in Orca terminals (`observe` + concurrency 2), disjoint-scope parallelism, serial rebase/oracle queue, session attach |
-| **Project Check Ratchet (`kapi checks`)** | Stable | 0-token Red-Before-Green mechanical checks, WAL atomic promotion into `.kapi/verify.toml`, Check-Tampering Gate v2 |
-| **6 Native Clients, 7 Patterns & MiniMax T1 Control Plane** | Stable (`v2.0.0`) | First-class AGY/Codex/Claude/Orca/T3Code/MiniMax Code adapters, Warm Retry, Git Checkpoints, task-local blocking, `<= 500`-token `goal constrain`, Shared DAG Workbench, and `kapi bench run` |
-| **Read-only collaboration (`solo / relay / swarm`)** | Protocol | Offline `local-probe` and Codex/AGY event auditing; live multi-model dispatch gated on stop/billing proof |
+| **Meta-Harness Core & 6 Native Clients** | Stable (`v2.0.0`) | `antigravity`, `codex`, `claude`, `orca`, `t3code`, `mcode`; 7 patterns (probe, Warm Retry, ACP/App-Server, quota park, TurnLifecycle, Git checkpoints, RunawayGuard); `59.9k` LOC permanently locked by `R-KAPI-4` |
+| **MiniMax T1 Control Plane & `kapi bench`** | Stable (`v2.0.0`) | Task-local blocking, `<= 500`-token `kapi goal constrain`, Shared DAG Workbench in `kapi hub`, single-snapshot incremental `kapi goal digest --since`, `kapi bench run` |
+| **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live parallel native subagent cards in AGY, Codex, Claude Code & Orca + lossless lease reclaim & WIP `.patch` archival |
+| **Federated Decision Hub & Ultra-Thin MCP (`kapi hub` / `inbox` / `mcp`)** | Stable | Aggregates local stores + remote nodes, Owner-Routed CAS writes, 5-tool pure-stdlib MCP with zero silent approvals |
+| **Cross-Node Remote & 24×7 Always-On (`kapi node` / `serve` / `service`)** | Stable | Zero external deps; Mac Mini `launchd`/`systemd`, `orca_paired`/`ssh`/`http` remote execution, Mobile Web UI & `ntfy`/Lark/HMAC Outbox |
+| **Multi-Repo Virtual Workspaces (`kapi workspace`)** | Stable | Coordinated per-repo Goals + simultaneous read-only cross-repo contract verification |
+| **Dual Spec/Code Verification & Check Ratchet (`kapi spec` / `checks`)** | Stable | Blind-rubric `/kapi-spec`, `from-spec` with `.kapi/verify.toml` & `observe` budget default, 0-token Red-Before-Green mechanical checks |
+| **Read-only Collaboration Probes (`kapi collaboration`)** | Protocol | Offline `local-probe` and Codex/AGY event auditing |
 
 ---
 
@@ -348,14 +341,12 @@ To test whether multi-agent discussion beats solo work without hand-waving, `kap
 | Topic | Link |
 | --- | --- |
 | 60s zero-credential demo | [examples/quickstart/README.md](examples/quickstart/README.md) |
-| Architecture and dual-loop overview | [docs/architecture.md](docs/architecture.md) · [docs/principles.md](docs/principles.md) |
+| Architecture and design principles | [docs/architecture.md](docs/architecture.md) · [docs/principles.md](docs/principles.md) |
 | Install, upgrade, and rollback | [INSTALL.md](INSTALL.md) · [INSTALL.zh-CN.md](INSTALL.zh-CN.md) |
-| Host plugins and router setup | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
+| Three-layer setup & CLI contract (`v2.0`) | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
+| Host plugins & durable goal playbook | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca multi-harness runtime spec | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
-| Version series and challenge | [docs/series.md](docs/series.md) |
-| Self-evolution and controlled trials | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
 | Collaboration probes (`solo/relay/swarm`) | [docs/collaboration.md](docs/collaboration.md) |
-| Classic run workflow and CLI contract | [docs/usage.md](docs/usage.md) · [docs/cli.md](docs/cli.md) |
 | Releases and roadmap | [GitHub Releases (v2.0.0)](https://github.com/cmzz/kapi/releases/tag/v2.0.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## Development
@@ -363,6 +354,8 @@ To test whether multi-agent discussion beats solo work without hand-waving, `kap
 ```bash
 uv sync --locked
 uv run pytest -q
+uv run kapi checks run
+uv run kapi bench run
 bash scripts/check-doc-refs.sh
 ```
 
