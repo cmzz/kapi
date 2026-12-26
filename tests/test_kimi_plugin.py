@@ -20,7 +20,7 @@ from kapi import session as _session
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "kapi"
 
-_SKILL_NAMES = ("kapi-run", "kapi-spec", "kapi-analyze", "kapi-goal")
+_SKILL_NAMES = ("kapi-spec", "kapi-analyze", "kapi-goal")
 
 _SELECTION_RULE_SUBSTRING = (
     "MUST NOT read, follow, or otherwise apply any mapping table headed with "
@@ -122,10 +122,7 @@ def test_kimi_manifest_hooks_matcher_is_not_kapi_coder():
 
 
 def test_kimi_coding_skills_require_claude_review():
-    run_skill = _skill_text("kapi-run")
     spec_skill = _skill_text("kapi-spec")
-    assert "--runtime-host kimi" in run_skill
-    assert "--engine claude" in run_skill
     assert "--runtime-host kimi" in spec_skill
     assert "--engine claude" in spec_skill
 

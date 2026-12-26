@@ -23,7 +23,7 @@ import jsonschema
 import pytest
 
 from kapi import config as _config
-from kapi import pipeline as _pipeline
+from kapi import _proc as _pipeline
 from kapi import schema as _schema
 from kapi import spec_pipeline as _sp
 from kapi import telemetry as _telemetry
@@ -911,37 +911,6 @@ def test_spec_fix_run_missing_prev_takes_precedence_over_stale(env_setup, fake_r
     assert not (base / "round-1.spec-fix.prompt.md").exists()
 
 
-def test_implement_prompt_does_not_leak_spec_review_content(env_setup, fake_repo, make_args, capsys, monkeypatch):
-    """跨链负向：round-0.spec-review.json 存在 → kapi implement run 渲染的 prompt 不含其内容。"""
-    from kapi import state as _state
-    from kapi import agent as _agent
-
-    _state.init_run(make_args(plan_order=json.dumps(["add-foo"])))
-    capsys.readouterr()
-    _state.add_change(make_args(seq=1, change_id="add-foo", base=None))
-    capsys.readouterr()
-
-    p = env_setup
-    base = _sp._spec_base(p, "add-foo")
-    base.mkdir(parents=True, exist_ok=True)
-    (base / "round-0.spec-review.json").write_text(
-        json.dumps({
-            "verdict": "changes-requested",
-            "findings": [{
-                "id": "F1", "severity": "high", "category": "untestable",
-                "title": "t", "file": "-", "line_range": "-",
-                "detail": "SPEC_REVIEW_ONLY_DETAIL", "recommendation": "r",
-            }],
-        })
-    )
-
-    _agent.prompt_render(make_args(phase="implement", change_id="add-foo", seq=None, round_n=None, output=None))
-    out = base.parent / "001-add-foo" / "implement.prompt.md"
-    text = out.read_text(encoding="utf-8")
-    assert "untestable" not in text
-    assert "SPEC_REVIEW_ONLY_DETAIL" not in text
-
-
 # ============================================================
 # 7. telemetry（tasks 7.1–7.3, 7.2b）
 # ============================================================
@@ -1247,35 +1216,9 @@ def test_spec_pipeline_source_has_no_independent_backend_whitelist():
     assert "spec_writer_backend_unsupported" not in src
 
 
-def test_agent_timeout_budget_by_change_positive(env_setup, make_args):
-    from kapi import agent as _agent
-
-    result_ns = make_args(seq=None, change_id="add-foo", phase="spec_write", base=None, mult=None, max_sec=None)
-    import io
-    import contextlib
-
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        _agent.timeout_budget(result_ns)
-    out = json.loads(buf.getvalue())
-    assert out["ok"] is True
-    assert out["timeout_sec"] > 0
-
-
 # ============================================================
 # 10. 非目标守护（tasks 9.1–9.3）
 # ============================================================
-
-
-def test_kapi_run_command_not_modified_to_spawn_spec_writer():
-    text = (REPO_ROOT / "plugins" / "kapi" / "commands" / "kapi-run.md").read_text(encoding="utf-8")
-    assert "kapi-spec-writer" not in text
-
-
-def test_auto_decide_valid_triggers_unchanged():
-    from kapi import auto_decide as _auto_decide
-
-    assert not any(t.startswith("spec-") for t in _auto_decide.VALID_TRIGGERS)
 
 
 def test_no_spec_attributable_blocking_rate_gate_in_spec_pipeline():
@@ -1572,20 +1515,6 @@ def test_interrogate_prompt_requires_three_sections():
     assert "## Assumptions" in text
     assert "## Open Questions" in text
     assert "pattern-interrogation.md" in text
-
-
-def test_interrogate_run_timeout_budget_phase(env_setup, fake_repo, make_args, capsys):
-    from kapi import agent as _agent
-
-    _make_change_dir(fake_repo, "add-foo")
-    _with_repo(env_setup, fake_repo)
-    _agent.timeout_budget(
-        make_args(seq=None, change_id="add-foo", phase="spec_interrogate",
-                  base=None, mult=None, max_sec=None)
-    )
-    out = json.loads(capsys.readouterr().out.strip())
-    assert out["ok"] is True
-    assert isinstance(out["timeout_sec"], int) and out["timeout_sec"] > 0
 
 
 # ----- 3. kapi spec interrogate record + open_questions 计数 -----
@@ -1906,13 +1835,6 @@ def test_kapi_spec_command_auto_forbids_askuserquestion():
         REPO_ROOT / "plugins" / "kapi" / "commands" / "kapi-spec.md"
     ).read_text(encoding="utf-8")
     assert "绝不调用 `AskUserQuestion`" in text
-
-
-def test_kapi_run_step_2b_untouched():
-    text = (
-        REPO_ROOT / "plugins" / "kapi" / "commands" / "kapi-run.md"
-    ).read_text(encoding="utf-8")
-    assert "kapi-spec-writer" not in text
 
 
 def test_kapi_spec_writer_agent_lists_interrogate_phase():

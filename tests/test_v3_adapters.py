@@ -74,7 +74,7 @@ def test_opencode_sends_pinned_model(tmp_path):
     assert result.ok
 
 
-def test_gpt_http_dialect_tools_and_pure_text(tmp_path, monkeypatch):
+def test_gpt_http_dialect_pure_text_only(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "isolated-placeholder")
     p = replace(
         router.resolve_profile("gpt"),
@@ -90,39 +90,21 @@ def test_gpt_http_dialect_tools_and_pure_text(tmp_path, monkeypatch):
         assert (
             "temperature" not in data
             and "max_tokens" not in data
+            and "tools" not in data
             and data["max_completion_tokens"] > 0
         )
-        assert len(data["tools"]) == 6
-        if len(calls) == 1:
-            msg = {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "a",
-                        "type": "function",
-                        "function": {
-                            "name": "write_file",
-                            "arguments": json.dumps({"path": "score", "content": "31"}),
-                        },
-                    }
-                ],
-            }
-        else:
-            assert data["messages"][-1]["tool_call_id"] == "a"
-            msg = {"role": "assistant", "content": "done"}
         return io.BytesIO(
             json.dumps(
                 {
                     "model": "gpt-5-2026-01-01",
-                    "choices": [{"message": msg}],
+                    "choices": [{"message": {"role": "assistant", "content": "done"}}],
                     "usage": {"prompt_tokens": 130, "completion_tokens": 51},
                 }
             ).encode()
         )
 
-    result = router.dispatch_profile(p, prompt="go", cwd=tmp_path, http_opener=request)
-    assert result.ok and result.actual_usd == pytest.approx(0.000464)
-    assert (tmp_path / "score").read_text() == "31"
+    result = router.dispatch_profile(p, prompt="go", cwd=tmp_path, enable_tools=False, http_opener=request)
+    assert result.ok and result.output == "done" and result.actual_usd == pytest.approx(0.000232)
     text = replace(p, tool_mode="text")
     assert not router.check_profile_readiness(text)["ready"]
     assert router.check_profile_readiness(text, role="planner")["ready"]
@@ -137,15 +119,7 @@ def test_gpt_http_dialect_tools_and_pure_text(tmp_path, monkeypatch):
     ).dispatched
 
 
-@pytest.mark.parametrize(
-    ("tool", "path", "reason"),
-    [
-        ("read_file", "../outside", "tool_scope_rejected"),
-        ("write_file", ".git/hooks/example", "tool_scope_rejected"),
-        ("new_tool", "unused", "unsupported_tool_call"),
-    ],
-)
-def test_gpt_unknown_and_out_of_scope_rejected(tmp_path, tool, path, reason):
+def test_http_coding_tool_loop_permanently_removed(tmp_path):
     p = replace(router.resolve_profile("deepseek"), api_key_env="")
     msg = {
         "role": "assistant",
@@ -153,10 +127,8 @@ def test_gpt_unknown_and_out_of_scope_rejected(tmp_path, tool, path, reason):
             {
                 "id": "a",
                 "function": {
-                    "name": tool,
-                    "arguments": json.dumps(
-                        {"path": path, "content": "should not happen"}
-                    ),
+                    "name": "write_file",
+                    "arguments": json.dumps({"path": "x.py", "content": "1"}),
                 },
             }
         ],
@@ -169,7 +141,7 @@ def test_gpt_unknown_and_out_of_scope_rejected(tmp_path, tool, path, reason):
             json.dumps({"choices": [{"message": msg}]}).encode()
         ),
     )
-    assert not result.ok and result.error == reason and not list(tmp_path.iterdir())
+    assert not result.ok and "http_coding_loop_removed" in result.error and not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -264,20 +236,6 @@ def test_real_cli_cancel_process_group(tmp_path, monkeypatch):
         and result.uncertain
         and result.error == "progress_lease_lost"
     )
-
-
-def test_command_launcher_never_uses_unrestricted_shell(tmp_path, monkeypatch):
-    from kapi.v3 import worker_commands
-
-    monkeypatch.setattr(worker_commands.sys, "platform", "unsupported")
-    with pytest.raises(ValueError, match="isolation unavailable"):
-        worker_commands.commands("cat ../outside", tmp_path)
-    assert worker_commands.commands("git add -- score", tmp_path)[0][-2:] == [
-        "--",
-        "score",
-    ]
-    with pytest.raises(ValueError):
-        worker_commands.commands("git add -- ../outside", tmp_path)
 
 
 def test_conflicting_cli_model_and_unproven_hard_limit_are_rejected(

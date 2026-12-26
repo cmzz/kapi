@@ -14,37 +14,11 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from kapi import auto_decide as _auto_decide
 from kapi import review as _review
 from kapi import schema as _schema
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src" / "kapi"
-
-
-def test_valid_triggers_unchanged():
-    """VALID_TRIGGERS 集合精确等于「spec-attribution-telemetry 基线 + 本次已审查合法新增」。
-
-    round-1 fix（F3）：原有精确集合断言被放宽成 `issubset`，允许任意未授权 trigger
-    静默混入而不被发现——这正是"既有断言范围被放宽以换取测试通过"的阻塞判据。
-    change change-wall-clock-budget（design D5/D9）合法新增了 ``budget-exhausted``/
-    ``budget-check-failed`` 两个 trigger；恢复精确 `==` 断言，期望集合显式包含这两项，
-    新增其它 trigger 时必须同步更新本处期望值，不得再退化为子集判断。
-    """
-    baseline = {
-        "stale",
-        "max-rounds",
-        "agent-timeout-exhausted",
-        "codex-failed",
-        "implementer-failed",
-        "fixer-failed",
-        "summary-missing",
-        "commit-not-found",
-        "archive-failed",
-        "merge-evicted",
-    }
-    expected = baseline | {"budget-exhausted", "budget-check-failed"}
-    assert _auto_decide.VALID_TRIGGERS == expected
 
 
 def test_blocking_severities_unchanged():

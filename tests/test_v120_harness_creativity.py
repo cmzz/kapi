@@ -37,7 +37,6 @@ from kapi.v3 import orca_worker as _orca_worker
 from kapi.v3 import readonly_review as _ro_review
 from kapi.v3 import router as _router
 from kapi.v3 import verify_recipes as _vr
-from kapi.v3 import worker_commands as _wc
 from kapi.v3.router import ExecutionResult, ModelProfile
 from kapi.v3.store import KapiStore
 
@@ -270,80 +269,6 @@ def test_scratch_dir_provided_to_worker_and_destroyed_before_oracle(tmp_path: Pa
     )
     assert tick["action"] == "promoted"
     assert not observed["scratch_dir"].exists()
-
-
-# ---------------------------------------------------------------------------
-# P0-4: HTTP worker native tools (grep_files, paginated read_file, scratch_dir, loopback)
-# ---------------------------------------------------------------------------
-
-
-def test_http_worker_tools_grep_pagination_scratch_and_localhost_loopback(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    prof = _profiles()["claude"]
-
-    # 1. grep_files finds symbol without external binaries
-    g_out = json.loads(_router._execute_native_tool("grep_files", {"pattern": "def add"}, repo, prof, scratch_dir=scratch))
-    assert any(m["file"] == "src/app.py" and m["line"] == 1 for m in g_out["matches"])
-
-    # 2. read_file pagination
-    r_out = json.loads(_router._execute_native_tool(
-        "read_file", {"path": "src/app.py", "start_line": 2, "end_line": 2}, repo, prof, scratch_dir=scratch
-    ))
-    assert r_out["start_line"] == 2
-    assert r_out["total_lines"] == 2
-    assert "return a + b" in r_out["content"]
-
-    # 3. write_file + read_file inside scratch_dir (outside worktree), while arbitrary host path is STILL blocked!
-    s_file = str(scratch / "harness.py")
-    w_ok = json.loads(_router._execute_native_tool(
-        "write_file", {"path": s_file, "content": "print('from scratch')\n"}, repo, prof, scratch_dir=scratch
-    ))
-    assert w_ok["ok"] is True
-    assert Path(s_file).is_file()
-
-    w_escape = json.loads(_router._execute_native_tool(
-        "write_file", {"path": str(tmp_path / "escape.txt"), "content": "nope"}, repo, prof, scratch_dir=scratch
-    ))
-    assert w_escape["ok"] is False
-
-    # 4. run_command inside macOS Seatbelt / Linux bwrap can bind localhost loopback + write $KAPI_SCRATCH_DIR + use $HOME
-    # while external egress (1.1.1.1) remains 100% kernel-blocked!
-    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
-        import shutil as _shutil
-        py_bin = next(
-            (p for p in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3", _shutil.which("python3")) if p and Path(p).is_file()),
-            "/usr/bin/python3",
-        )
-        cmd_res = json.loads(_router._execute_native_tool(
-            "run_command",
-            {
-                "command": (
-                    f"{py_bin} -c \""
-                    "import os, socket; "
-                    "assert os.environ.get('KAPI_SCRATCH_DIR'); "
-                    "assert os.environ.get('HOME'); "
-                    "open(os.path.join(os.environ['KAPI_SCRATCH_DIR'], 'ran.txt'), 'w').write('ok'); "
-                    "s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.listen(1); "
-                    "c = socket.create_connection(('127.0.0.1', port), timeout=2); "
-                    "c.close(); s.close(); "
-                    "ext_blocked = False\n"
-                    "try:\n"
-                    "    socket.create_connection(('1.1.1.1', 80), timeout=1)\n"
-                    "except OSError:\n"
-                    "    ext_blocked = True\n"
-                    "assert ext_blocked, 'external egress must be blocked'; "
-                    "print('LOOPBACK_AND_SCRATCH_OK')\""
-                )
-            },
-            repo,
-            prof,
-            scratch_dir=scratch,
-        ))
-        assert cmd_res["exit_code"] == 0, cmd_res
-        assert "LOOPBACK_AND_SCRATCH_OK" in cmd_res["stdout"]
-        assert (scratch / "ran.txt").read_text() == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -698,85 +623,6 @@ def test_shell_pipefail_and_quote_aware_shell_ops_and_script_discovery(tmp_path:
     assert _vr.discover_referenced_scripts(["ruff", "check", "src/app.py"], repo) == set()
 
 
-def test_http_openai_compat_batch_allows_scratch_dir_and_blocks_symlink_escape(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Codex P1-3 & P1-4 / Buro P0-1 & P0-3: _dispatch_openai_compat scratch pre-check + symlink containment."""
-    import io
-
-    repo = _init_repo(tmp_path)
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    outside_secret = tmp_path / "outside_secret.txt"
-    outside_secret.write_text("TOP_SECRET_TOKEN_XYZ\n", encoding="utf-8")
-    (repo / "src" / "leak_link.txt").symlink_to(outside_secret)
-
-    prof = ModelProfile(
-        name="oai-test",
-        vendor="openai",
-        adapter="openai_compat",
-        tier="premium",
-        model="gpt-test",
-        api_key_env="TEST_OAI_KEY",
-        base_url="https://example.invalid/v1",
-        input_usd_per_1m=1.0,
-        output_usd_per_1m=2.0,
-    )
-    monkeypatch.setenv("TEST_OAI_KEY", "dummy-key")
-
-    # 1. Symlink escaping worktree must NOT be read/listed by grep_files or list_files
-    g_out = json.loads(_router._execute_native_tool("grep_files", {"pattern": "TOP_SECRET_TOKEN"}, repo, prof, scratch_dir=scratch))
-    assert g_out["matches"] == []
-    l_out = json.loads(_router._execute_native_tool("list_files", {"path": "src"}, repo, prof, scratch_dir=scratch))
-    assert "src/leak_link.txt" not in l_out["files"]
-
-    # 2. Full _dispatch_openai_compat turn writing & reading scratch_dir succeeds (pre-checks pass!)
-    scratch_target = str(scratch / "probe.py")
-    turns = iter([
-        {
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "write_file",
-                                "arguments": json.dumps({"path": scratch_target, "content": "x = 1\n"}),
-                            },
-                        },
-                        {
-                            "id": "call_2",
-                            "type": "function",
-                            "function": {
-                                "name": "read_file",
-                                "arguments": json.dumps({"path": scratch_target}),
-                            },
-                        },
-                    ],
-                }
-            }],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-        },
-        {
-            "choices": [{"message": {"role": "assistant", "content": "Done using scratch."}}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-        },
-    ])
-    res = _router._dispatch_openai_compat(
-        prof,
-        prompt="Use scratch",
-        cwd=repo,
-        timeout_sec=30,
-        http_opener=lambda req, timeout: io.BytesIO(json.dumps(next(turns)).encode()),
-        enable_tools=True,
-        scratch_dir=scratch,
-    )
-    assert res.ok is True, res.error
-    assert Path(scratch_target).read_text(encoding="utf-8") == "x = 1\n"
-
-
 def test_monitored_run_kills_detached_background_children_and_scratch_cleanup_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1114,15 +960,6 @@ def test_round2_audit_invariants_adjudication_verify_fifo_symlink_and_claude_l2(
     assert not sym_scratch.is_symlink()
     assert target_file.is_file()
     assert (target_file.stat().st_mode & 0o777) == 0o444
-
-    # (7) grep_files skips FIFO named pipe without blocking
-    fifo_path = repo / "src" / "pipe_fifo"
-    os.mkfifo(fifo_path)
-    try:
-        g_out = json.loads(_router._execute_native_tool("grep_files", {"pattern": "def add"}, repo, _profiles()["claude"]))
-        assert any(m["file"] == "src/app.py" for m in g_out["matches"])
-    finally:
-        fifo_path.unlink(missing_ok=True)
 
     # (8) Claude verifier with empirical=True MUST NOT advertise L2 executable probes
     base_sha = _git(repo, "rev-parse", "HEAD")

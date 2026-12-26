@@ -42,7 +42,7 @@ from . import _io, paths as _paths, telemetry as _telemetry, templates
 from .config import Config, ConfigError, load_config
 from .engines import ClaudeEngine, CodexEngine, EngineError, ReviewRunInputs
 from .fixer import render_findings
-from .pipeline import (
+from ._proc import (
     _emit_and_exit,
     _parse_and_validate_result_line,
     _portable_timeout_bin,

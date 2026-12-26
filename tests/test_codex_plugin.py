@@ -20,7 +20,7 @@ def test_codex_manifest_and_native_skills_exist():
     )
     assert manifest["name"] == "kapi"
     assert manifest["skills"] == "./skills/"
-    for name in ("kapi-run", "kapi-spec", "kapi-analyze", "kapi-goal"):
+    for name in ("kapi-spec", "kapi-analyze", "kapi-goal"):
         skill = PLUGIN_ROOT / "skills" / name / "SKILL.md"
         assert skill.is_file()
         text = skill.read_text(encoding="utf-8")
@@ -35,14 +35,9 @@ def test_codex_manifest_and_native_skills_exist():
 
 
 def test_codex_coding_skills_require_claude_review():
-    run_skill = (PLUGIN_ROOT / "skills" / "kapi-run" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
     spec_skill = (PLUGIN_ROOT / "skills" / "kapi-spec" / "SKILL.md").read_text(
         encoding="utf-8"
     )
-    assert "--runtime-host codex" in run_skill
-    assert "--engine claude" in run_skill
     assert "--runtime-host codex" in spec_skill
     assert "--engine claude" in spec_skill
 

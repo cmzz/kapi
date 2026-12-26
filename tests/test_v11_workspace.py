@@ -8,7 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from kapi import status as kapi_status
 from kapi.v3 import workspace
 
 
@@ -94,10 +93,8 @@ def test_non_git_workspace_status_zero_env_missing(tmp_path: Path, monkeypatch, 
     monkeypatch.chdir(ws_dir)
 
     # Zero-config auto-discovery without even running `workspace init`
-    kapi_status.run(argparse.Namespace())
-    out = json.loads(capsys.readouterr().out)
+    out = workspace.workspace_status(ws_dir)
     assert out["ok"] is True
-    assert out["mode"] == "workspace"
     assert out["config_source"] == "auto-discovered"
     assert out["repos_count"] == 2
     assert {r["key"] for r in out["repos"]} == {"backend", "frontend"}
@@ -301,12 +298,4 @@ def test_workspace_two_phase_preflight_no_orphans_and_status_preserves_explicit_
     # ZERO orphan DBs created for backend!
     assert not (repo_dbs / "backend.db").exists()
     assert not (tmp_path / "ws.db").exists()
-
-    # Inside child Git repo with explicit --run-ts -> MUST exit 3 env_missing (never masked by parent workspace!)
-    monkeypatch.chdir(backend)
-    with pytest.raises(SystemExit) as exc:
-        kapi_status.run(argparse.Namespace(run_ts="nonexistent-ts"))
-    assert exc.value.code == 3
-    err_out = json.loads(capsys.readouterr().out)
-    assert err_out["error"] == "env_missing"
 

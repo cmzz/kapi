@@ -124,134 +124,10 @@ def test_p1_cli_timeout_returns_unknown_cost_none(tmp_path: Path) -> None:
     assert res.actual_usd is None
 
 
-def test_p1_http_adapter_applies_structured_code_edits_and_commits(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
-    (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-    subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(repo), "commit", "-m", "init"], check=True)
-    head_before = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-
-    p = resolve_profile("deepseek")
-    bundle = json.dumps({"edits": [{"path": "app.py", "content": "X = 2\n"}], "commit_message": "bump X"})
-
-    class FakeResp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self) -> bytes:
-            return json.dumps(
-                {"choices": [{"message": {"content": bundle}}], "usage": {"prompt_tokens": 200, "completion_tokens": 50}}
-            ).encode("utf-8")
-
-    res = dispatch_profile(p, prompt="bump X", cwd=repo, http_opener=lambda req, timeout: FakeResp())
-    assert res.ok is True
-    head_after = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-    assert head_after != head_before
-    assert (repo / "app.py").read_text(encoding="utf-8") == "X = 2\n"
-
-
-def test_openai_compat_native_tool_calling_loop_and_sandbox(tmp_path: Path, monkeypatch) -> None:
-    import subprocess
-    from kapi.v3 import router as _router
-
+def test_openai_compat_is_tool_free_only_in_v2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kapi v2.0 permanently removed the built-in HTTP coding tool loop; openai_compat is ToolFreeInference only."""
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-tools")
-    repo = tmp_path / "repo_tools"
-    repo.mkdir()
-    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
-    (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-    subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(repo), "commit", "-m", "init"], check=True)
-    head_before = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-
     p = resolve_profile("deepseek")
-
-    # Sandbox path-escape check
-    esc = _router._execute_native_tool("read_file", {"path": "../outside.txt"}, repo, p)
-    assert "path escapes workspace" in esc
-    esc_abs = _router._execute_native_tool("write_file", {"path": "/tmp/evil_kapi.txt", "content": "x"}, repo, p)
-    assert "path escapes workspace" in esc_abs
-
-    # Multi-turn tool_calls sequence: list_files -> read_file -> edit_file -> run_command(git commit) -> final text
-    turns = iter(
-        [
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {"id": "c1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}},
-                                {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "app.py"})}},
-                            ],
-                        }
-                    }
-                ],
-                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
-            },
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "c3",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "edit_file",
-                                        "arguments": json.dumps({"path": "app.py", "old_text": "X = 1", "new_text": "X = 42"}),
-                                    },
-                                }
-                            ],
-                        }
-                    }
-                ],
-                "usage": {"prompt_tokens": 150, "completion_tokens": 30},
-            },
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "c4",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "run_command",
-                                        "arguments": json.dumps(
-                                            {"command": "git add app.py && git -c commit.gpgsign=false commit -m 'set X=42'"}
-                                        ),
-                                    },
-                                }
-                            ],
-                        }
-                    }
-                ],
-                "usage": {"prompt_tokens": 180, "completion_tokens": 25},
-            },
-            {
-                "choices": [{"message": {"role": "assistant", "content": "Updated app.py to X = 42 and committed."}}],
-                "usage": {"prompt_tokens": 200, "completion_tokens": 15},
-            },
-        ]
-    )
-
     seen_tools_flag: list[bool] = []
 
     class FakeResp:
@@ -267,41 +143,25 @@ def test_openai_compat_native_tool_calling_loop_and_sandbox(tmp_path: Path, monk
         def read(self) -> bytes:
             return json.dumps(self._body).encode("utf-8")
 
-    def fake_opener(req, timeout):
-        payload = json.loads(req.data.decode("utf-8"))
-        seen_tools_flag.append("tools" in payload)
-        return FakeResp(next(turns))
-
-    p = resolve_profile("deepseek")
-    res = dispatch_profile(p, prompt="Update X to 42", cwd=repo, http_opener=fake_opener)
-    assert res.ok is True
-    assert all(seen_tools_flag) and len(seen_tools_flag) == 4
-    assert res.input_tokens == 630
-    assert res.output_tokens == 90
-    assert res.actual_usd and res.actual_usd > 0
-    assert (repo / "app.py").read_text(encoding="utf-8") == "X = 42\n"
-    head_after = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-    assert head_after != head_before
-
-    # .git write protection
-    git_blk = _router._execute_native_tool("write_file", {"path": ".git/hooks/pre-commit", "content": "evil"}, repo, p)
-    assert "cannot modify .git metadata" in git_blk
-
-    # enable_tools=False omits tools from payload (used by autonomous replanner)
-    seen_no_tools: list[bool] = []
-
     def no_tools_opener(req, timeout):
         payload = json.loads(req.data.decode("utf-8"))
-        seen_no_tools.append("tools" in payload)
-        return FakeResp({"choices": [{"message": {"role": "assistant", "content": "{\"tasks\": []}"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
-
-    res_nt = dispatch_profile(p, prompt="plan", cwd=repo, enable_tools=False, http_opener=no_tools_opener)
-    assert res_nt.ok is True
-    assert seen_no_tools == [False]
-
-    # Multi-turn hard budget cap prevents overspending reserved USD
-    def expensive_opener(req, timeout):
+        seen_tools_flag.append("tools" in payload)
         return FakeResp(
+            {
+                "choices": [{"message": {"role": "assistant", "content": '{"tasks": []}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }
+        )
+
+    res_nt = dispatch_profile(p, prompt="plan", cwd=tmp_path, enable_tools=False, http_opener=no_tools_opener)
+    assert res_nt.ok is True
+    assert seen_tools_flag == [False]
+
+    res_tc = dispatch_profile(
+        p,
+        prompt="edit",
+        cwd=tmp_path,
+        http_opener=lambda req, timeout: FakeResp(
             {
                 "choices": [
                     {
@@ -312,39 +172,12 @@ def test_openai_compat_native_tool_calling_loop_and_sandbox(tmp_path: Path, monk
                         }
                     }
                 ],
-                "usage": {"prompt_tokens": 100_000, "completion_tokens": 5_000},
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
             }
-        )
-
-    res_cap = dispatch_profile(p, prompt="loop", cwd=repo, max_budget_usd=0.04, http_opener=expensive_opener)
-    assert res_cap.ok is False
-    assert "stay within budget" in res_cap.error
-    assert res_cap.actual_usd is not None and res_cap.actual_usd <= 0.04
-
-    # Zero or tiny budget cap rejected BEFORE turn 0
-    res_zero = dispatch_profile(p, prompt="loop", cwd=repo, max_budget_usd=0.0, http_opener=expensive_opener)
-    assert res_zero.ok is False
-    assert "budget cap reached" in res_zero.error
-
-    # IncompleteRead and tool_calls=[None] are handled gracefully without crashing
-    import http.client
-
-    def incomplete_opener(req, timeout):
-        raise http.client.IncompleteRead(b"partial")
-
-    res_inc = dispatch_profile(p, prompt="hi", cwd=repo, http_opener=incomplete_opener)
-    assert res_inc.ok is False
-    assert "http dispatch failed" in res_inc.error
-
-    null_tc_turns = iter(
-        [
-            {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [None]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
-            {"choices": [{"message": {"role": "assistant", "content": "done"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
-        ]
+        ),
     )
-    res_null_tc = dispatch_profile(p, prompt="hi", cwd=repo, http_opener=lambda req, timeout: FakeResp(next(null_tc_turns)))
-    assert res_null_tc.ok is True
-    assert res_null_tc.output == "done"
+    assert res_tc.ok is False
+    assert "http_coding_loop_removed" in res_tc.error
 
 
 def test_http_unclassified_extra_tokens_charged_at_higher_rate(tmp_path: Path, monkeypatch) -> None:

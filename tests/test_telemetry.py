@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from kapi import events as _events, state as _state, telemetry as _telemetry
+from kapi import state as _state, telemetry as _telemetry
 
 
 # ============================================================
@@ -338,54 +338,6 @@ def _bootstrap(env_setup, capsys, make_args, *change_ids: str) -> None:
     for i, cid in enumerate(change_ids, start=1):
         _state.add_change(make_args(seq=i, change_id=cid, base=None))
         capsys.readouterr()
-
-
-def test_events_phase_exit_emits_telemetry(env_setup, capsys, make_args, isolate_telemetry):
-    _bootstrap(env_setup, capsys, make_args, "add-foo")
-    _events.phase_enter(make_args(seq=1, phase="implement"))
-    capsys.readouterr()
-    _events.phase_exit(make_args(seq=1, phase="implement", status="done", extra='{"commit":"abc"}'))
-    capsys.readouterr()
-
-    ep = _telemetry.events_path()
-    assert ep.is_file()
-    records = [json.loads(l) for l in ep.read_text().splitlines()]
-    assert len(records) == 1
-    r = records[0]
-    assert r["kind"] == "phase.exit"
-    assert r["phase"] == "implement"
-    assert r["status"] == "done"
-    assert r["change_id"] == "add-foo"
-    assert r["proj_key"] == env_setup.proj_key
-    assert r["run_ts"] == env_setup.run_ts
-    assert "pointer" in r
-
-
-def test_events_phase_exit_review_skipped(env_setup, capsys, make_args, isolate_telemetry):
-    """review-rN 的 phase.exit 不应被低层 emit（由 review.round 接管）。"""
-    _bootstrap(env_setup, capsys, make_args, "add-foo")
-    _events.phase_enter(make_args(seq=1, phase="review-r0"))
-    capsys.readouterr()
-    _events.phase_exit(make_args(seq=1, phase="review-r0", status="done", extra="{}"))
-    capsys.readouterr()
-    ep = _telemetry.events_path()
-    assert not ep.exists() or ep.read_text().strip() == ""
-
-
-def test_events_phase_rotate_emits_telemetry(env_setup, capsys, make_args, isolate_telemetry):
-    _bootstrap(env_setup, capsys, make_args, "add-foo")
-    _events.phase_enter(make_args(seq=1, phase="implement"))
-    capsys.readouterr()
-    _events.phase_rotate(make_args(
-        seq=1, to_phase="fix-r0", prev_status="done", prev_extra='{"commit":"abc"}',
-    ))
-    capsys.readouterr()
-    ep = _telemetry.events_path()
-    records = [json.loads(l) for l in ep.read_text().splitlines()]
-    # rotate 关闭 implement → 1 条 phase.exit；新 phase fix-r0 不在 rotate 里发 telemetry
-    assert len(records) == 1
-    assert records[0]["phase"] == "implement"
-    assert records[0]["status"] == "done"
 
 
 # ============================================================

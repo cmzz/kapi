@@ -38,7 +38,7 @@ from typing import Any, Callable
 import jsonschema
 
 from .. import engines as _engines
-from .. import pipeline as _pipeline
+from .. import _proc as _proc_mod
 from .. import schema as _schema
 from . import oracle as _oracle
 from . import router as _router
@@ -527,7 +527,7 @@ def _default_engine_runner(
     vendor_l = verifier_profile.vendor.lower()
     bin_l = (verifier_profile.cli_bin or verifier_profile.name).lower()
     events_path = output_path.parent / "readonly-review.events.log"
-    pt = portable_timeout or _pipeline._portable_timeout_bin(None)
+    pt = portable_timeout or _proc_mod._portable_timeout_bin(None)
 
     if "codex" in vendor_l or "codex" in bin_l:
         raw_bin = verifier_profile.cli_bin or "codex"
