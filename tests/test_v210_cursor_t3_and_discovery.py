@@ -403,3 +403,26 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     assert c_re["ok"] is False and any("conflict_modified_skill_file" in e for e in c_re["errors"])
     c_un = _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True, undo=True)
     assert c_un["ok"] is False and sk_md.read_text() == "# User customized skill\n"
+
+    # Legacy list-based state + modified SKILL.md MUST also refuse overwrite & delete!
+    st_file = ed_home / ".kapi" / "wiring-state.json"
+    st_data = json.loads(st_file.read_text())
+    st_data["cursor_skills"][str(sk_md.parent)] = {"managed": True, "files": [".kapi-managed", "SKILL.md", "references/kapi-goal.md"]}
+    st_file.write_text(json.dumps(st_data), encoding="utf-8")
+    assert _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True)["ok"] is False
+    assert _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True, undo=True)["ok"] is False
+    assert sk_md.read_text() == "# User customized skill\n"
+
+    # Apply -> delete target -> reapply -> undo MUST NOT resurrect deleted pre-existing file!
+    del_home = tmp_path / "del_home"
+    del_repo = tmp_path / "del_repo"
+    del_repo.mkdir()
+    (del_repo / "AGENTS.md").write_text("# Old\n", encoding="utf-8")
+    (del_home / ".cursor").mkdir(parents=True)
+    (del_home / ".cursor" / "mcp.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    assert _wiring.wire_hosts(home=del_home, repo_root=del_repo, hosts=["cursor", "t3"], apply=True)["ok"] is True
+    (del_repo / "AGENTS.md").unlink()
+    (del_home / ".cursor" / "mcp.json").unlink()
+    assert _wiring.wire_hosts(home=del_home, repo_root=del_repo, hosts=["cursor", "t3"], apply=True)["ok"] is True
+    assert _wiring.wire_hosts(home=del_home, repo_root=del_repo, hosts=["cursor", "t3"], apply=True, undo=True)["ok"] is True
+    assert not (del_repo / "AGENTS.md").exists() and not (del_home / ".cursor" / "mcp.json").exists()

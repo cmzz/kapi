@@ -118,9 +118,18 @@ if [ "$SKIP_PLUGINS" -eq 0 ]; then
 import importlib.util, json, shutil, sys, tempfile
 from pathlib import Path
 src, dst, mod_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-if not (src / ".kimi-plugin" / "plugin.json").is_file():
-    raise SystemExit("missing .kimi-plugin/plugin.json")
-if dst.exists() and not (dst / ".kimi-plugin" / "plugin.json").is_file():
+def _is_kimi_kapi(p: Path) -> bool:
+    pj = p / ".kimi-plugin" / "plugin.json"
+    if not pj.is_file():
+        return False
+    try:
+        d = json.loads(pj.read_text(encoding="utf-8"))
+        return isinstance(d, dict) and d.get("name") == "kapi"
+    except Exception:
+        return False
+if not _is_kimi_kapi(src):
+    raise SystemExit("invalid source .kimi-plugin/plugin.json")
+if dst.exists() and not _is_kimi_kapi(dst):
     raise SystemExit(f"refusing to overwrite unmanaged directory: {dst}")
 dst.parent.mkdir(parents=True, exist_ok=True)
 stage = Path(tempfile.mkdtemp(prefix=".kimi-kapi-stage-", dir=str(dst.parent)))
