@@ -751,14 +751,19 @@ def test_pass2_self_review_regressions_warm_retry_turn_id_quota_and_atomic_swap(
     ul_info = _prov.classify_usage_limit(dec_ul.failure, payload=dec_ul.usage_limit_event)
     assert ul_info.auto_resumable is True and ul_info.reset_at == float(future_reset)
 
-    two_ev_stream = "\n".join([
-        json.dumps({"type": "error", "error": {"code": "usage_limit_reached", "message": "Usage limit reached"}}),
-        json.dumps({"type": "turn.failed", "error": {"code": "usage_limit_reached"}, "data": {"resetAt": future_reset}}),
-    ]) + "\n"
-    dec_two = _ce.decode("codex", two_ev_stream)
-    assert dec_two.usage_limit_event is not None
-    ul_two = _prov.classify_usage_limit(dec_two.failure, payload=dec_two.usage_limit_event)
-    assert ul_two.auto_resumable is True and ul_two.reset_at == float(future_reset)
+    # Two-event sequence where event 1 ONLY carries quota code (and empty/zero/malformed resetAt) and event 2 ONLY carries valid data.resetAt
+    for bad_reset in (None, "", 0, "soon"):
+        ev1_err = {"code": "usage_limit_reached", "message": "Usage limit reached"}
+        if bad_reset is not None:
+            ev1_err["resetAt"] = bad_reset
+        two_ev_stream = "\n".join([
+            json.dumps({"type": "error", "error": ev1_err}),
+            json.dumps({"type": "turn.failed", "data": {"resetAt": future_reset}}),
+        ]) + "\n"
+        dec_two = _ce.decode("codex", two_ev_stream)
+        assert dec_two.usage_limit_event is not None
+        ul_two = _prov.classify_usage_limit(dec_two.failure, payload=dec_two.usage_limit_event)
+        assert ul_two.auto_resumable is True and ul_two.reset_at == float(future_reset), (bad_reset, ul_two)
 
     # 2b. CodexWorker.build_fork_argv preserves --sandbox workspace-write BEFORE fork
     fk_argv = _prov.CodexWorker().build_fork_argv(

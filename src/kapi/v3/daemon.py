@@ -4404,13 +4404,9 @@ def run_tick(
         if wt_path is not None and wt_path.exists() and (has_tree_change or not exec_res.ok):
             try:
                 from . import providers as _providers
-                _sealed_sha = cand_commit if (exec_res.ok and has_tree_change and cand_commit != "no-git-commit") else None
                 _providers.create_attempt_checkpoint(
-                    wt_path,
-                    goal_id=goal_id,
-                    attempt_id=aid,
-                    message=f"kapi attempt checkpoint {aid}",
-                    commit_sha=_sealed_sha,
+                    wt_path, goal_id=goal_id, attempt_id=aid, message=f"kapi attempt checkpoint {aid}",
+                    commit_sha=cand_commit if (exec_res.ok and has_tree_change and cand_commit != "no-git-commit") else None,
                 )
             except Exception:
                 pass

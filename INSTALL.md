@@ -1,4 +1,4 @@
-# Installing Kapi (`v2.0.1`)
+# Installing Kapi (`v2.0.2`)
 
 Kapi ships a single CLI (`kapi`) plus optional native host plugins. All hosts share the exact same CLI and SQLite goal store.
 
@@ -26,7 +26,7 @@ Requires **Python 3.11+**, **Git**, and **[uv](https://docs.astral.sh/uv/)**:
 
 ```bash
 uv tool install git+https://github.com/cmzz/kapi.git
-kapi --version   # kapi 2.0.1
+kapi --version   # kapi 2.0.2
 kapi doctor      # check git, openspec, and available agent CLIs
 kapi goal env    # probe current host & runtime
 ```
