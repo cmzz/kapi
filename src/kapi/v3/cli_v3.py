@@ -63,12 +63,11 @@ def _registry_from_args(args: argparse.Namespace) -> _registry.ToolRegistry:
 def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     """Attach Kapi command groups to the root ``kapi`` parser."""
 
-    from . import collaboration, learn_cli
+    from . import collaboration
     collaboration.register(sub)
-    learn_cli.register(sub)
 
     # ===== goal =====
-    p_goal = sub.add_parser("goal", help="Durable 6-stage goals, version series, and Orca multi-harness orchestration")
+    p_goal = sub.add_parser("goal", help="Durable goals and Orca multi-harness orchestration")
     p_goal.add_argument("--db", default=None, help="Override SQLite goal store path")
     sub_goal = p_goal.add_subparsers(dest="goal_cmd", required=True)
 
@@ -76,10 +75,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gc.add_argument("--repo", default=".")
     p_gc.add_argument("--change", help="Bind to a single OpenSpec change ID")
     p_gc.add_argument("--request-id", help="Idempotency key reused across retries and hosts")
-    parent = p_gc.add_mutually_exclusive_group()
-    parent.add_argument("--parent-goal", help="Link to a separate goal without inheriting delivery or ledger")
-    parent.add_argument("--continue-from", help="Continue a version series from a verified or paused goal")
-    p_gc.add_argument("--accept-replacements", action="store_true", help="Explicitly accept retired or replaced commitments shown in preview")
+    p_gc.add_argument("--parent-goal", help="Link to a separate goal without inheriting delivery or ledger")
     confirm = p_gc.add_mutually_exclusive_group()
     confirm.add_argument("--preview", action="store_true")
     confirm.add_argument("--expect-digest")
@@ -199,10 +195,6 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_grl.add_argument("--receipts-file", default=None, help="Override ~/.kapi/remote-receipts.json path")
     p_grl.set_defaults(handler=cmd_goal_remote_list, _cmd_path="goal remote-list")
 
-    p_series = sub_goal.add_parser("series", help="Inspect cross-change version series and verification evidence")
-    p_series.add_argument("--goal-id", required=True, help="Goal ID of any version in the series")
-    p_series.set_defaults(handler=cmd_goal_series, _cmd_path="goal series")
-
     p_ch = sub_goal.add_parser("challenge", help="Re-verify a delivered version and candidate against hold-out cases")
     p_ch.add_argument("--goal-id", required=True, help="Verified goal version to challenge")
     p_ch.add_argument("--candidate", required=True, help="Candidate commit or Git ref")
@@ -247,7 +239,6 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_start.add_argument("--goal-id", required=True)
     p_start.add_argument("--plan-digest", required=True)
     p_start.add_argument("--start-key", required=True)
-    p_start.add_argument("--adopted-offer", default=None, help="Explicitly confirm adopted planning offer_id (or none)")
     p_start.set_defaults(handler=cmd_goal_start, _cmd_path="goal start")
 
     p_worker = sub_goal.add_parser("set-worker", help="Preview and confirm switching a goal's executor profile")
@@ -346,7 +337,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_or.add_argument("--blocker", default=None)
     p_or.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca reply")
 
-    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gfetch, p_grl, p_gt, p_gat, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_series, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
+    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gfetch, p_grl, p_gt, p_gat, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
         cmd.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
     for cmd in (p_gp, p_gr, p_ga):
         cmd.add_argument("--revision", type=int, help="Current revision from goal show")
@@ -779,29 +770,8 @@ def cmd_goal_create(args: argparse.Namespace) -> None:
                 raise ValueError("confirm --change using --expect-digest and --request-id")
         elif any((args.preview, args.expect_digest, args.request_id, args.write_scope, args.parent_goal)):
             raise ValueError("OpenSpec options require --change")
-        if args.accept_replacements and (args.preview or not args.continue_from):
-            raise ValueError("--accept-replacements is only for confirming a continuation")
         store = parent = None
-        extra = {}
-        if args.continue_from is not None:
-            if not args.change or not args.continue_from.strip():
-                raise ValueError("--continue-from requires a parent ID and --change")
-            db = _resolve_db_path(args, root)
-            if not db.is_file():
-                raise NotFoundError("no existing goal database for continuation")
-            store = _store_from_args(args)
-            request = host.continuation_request(args)
-            try:
-                parent = store.series_parent(args.continue_from)
-            except ConflictError:
-                replay = host.confirmed_continuation(store, root, args, request)
-                if not replay:
-                    raise
-                _io.emit({"ok": True, "goal": replay, "replayed": True})
-                return
-            host.inherit_continuation(root, args, parent)
-            extra = {"continuation_request": request}
-        elif args.parent_goal:
+        if args.parent_goal:
             store = _store_from_args(args)
             parent = store.get_goal(args.parent_goal)
         profiles = host.resolve_defaults(args, root, parent)
@@ -838,24 +808,21 @@ def cmd_goal_create(args: argparse.Namespace) -> None:
         if args.change is not None:
             contract = contracts.compile_contract(
                 root, args.change, base_branch=args.base_branch, **common, write_scopes=args.write_scope,
-                expect_digest=args.expect_digest, predecessor=parent if args.continue_from else None,
-                policy={**policy, **extra, "roles": roles, "repo_root": str(root),
+                expect_digest=args.expect_digest,
+                policy={**policy, "roles": roles, "repo_root": str(root),
                     "holdout_reference": contracts.digest(args.holdout_dir) if args.holdout_dir else None},
             )
             if args.preview:
                 preview = {k: v for k, v in contract.items() if k != "sources"}
-                if args.continue_from:
-                    preview["series_budget"] = store.get_budget_snapshot(args.continue_from).to_dict()
                 _io.emit({"ok": True, "preview": preview, "digest": contract["contract_digest"],
                           "request_id": args.request_id, "readiness": readiness,
                           "host": _resolved_caller(args), "environment": host.detect_environment()})
                 return
-            host.require_replacement_consent(args, contract)
             common["protected_paths"] = contract["protected_paths"]
         elif args.protected_path:
             hashes = _oracle.snapshot_protected_hashes(root, args.protected_path)
         store = store or _store_from_args(args)
-        if parent and not args.continue_from:
+        if parent:
             store.parent_revision = (parent["goal_id"], parent["revision"])
         goal_kwargs = dict(policy)
         goal_kwargs["execution_runtime"] = exec_rt
@@ -863,7 +830,6 @@ def cmd_goal_create(args: argparse.Namespace) -> None:
         goal = store.create_goal(
             repo_root=root, **common, **goal_kwargs, protected_hashes=hashes, contract=contract,
             request_id=args.request_id, profile_hash=roles["worker"]["fingerprint"], host=_resolved_caller(args),
-            accept_replacements=args.accept_replacements,
         )
         _io.emit({"ok": True, "goal": goal, "readiness": readiness})
     except Exception as exc:
@@ -992,7 +958,6 @@ def cmd_goal_start(args):
             args.plan_digest,
             args.start_key,
             _resolved_caller(args),
-            adopted_offer=getattr(args, "adopted_offer", None),
         )
         _io.emit({"ok": True, "goal": goal})
     except Exception as exc:
@@ -1061,16 +1026,6 @@ def cmd_goal_remote_list(args: argparse.Namespace) -> None:
         _io.emit_error(exc.code, str(exc), exit_code=1)
     except Exception as exc:
         _io.emit_error("goal_remote_list_failed", str(exc), exit_code=1)
-
-
-def cmd_goal_series(args: argparse.Namespace) -> None:
-    try:
-        store = _store_from_args(args)
-        report = _digest.series_report(store, args.goal_id)
-        store.viewed(args.goal_id, "series")
-        _io.emit({"ok": True, **report})
-    except Exception as exc:
-        _io.emit_error("series_failed", str(exc), exit_code=1)
 
 
 def cmd_goal_challenge(args: argparse.Namespace) -> None:

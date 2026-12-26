@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from kapi import __version__
-from . import oracle, policy, series
+from . import oracle, policy
 from .store import NotFoundError, KapiStore
 
 
@@ -129,12 +129,6 @@ def build_digest_data(store: KapiStore, goal_id: str) -> dict[str, Any]:
     with store._ro() as conn:
         conn.execute("BEGIN")
         return _snapshot(_Snapshot(conn), goal_id)
-
-
-def series_report(store: KapiStore, goal_id: str) -> dict[str, Any]:
-    with store._ro() as conn:
-        conn.execute("BEGIN")
-        return series.report(_Snapshot(conn), goal_id)
 
 
 class _Snapshot(KapiStore):
@@ -285,7 +279,6 @@ def render_digest_markdown(store: KapiStore, goal_id: str) -> str:
     g = d["goal"]
     b = d["budget"]
     s = d["summary"]
-    history = (g["contract"] or {}).get("series")
     cum_note = (
         f" (cumulative: {s['cumulative_passed']}/{s['required']})"
         if s["required"] is not None
@@ -309,8 +302,6 @@ def render_digest_markdown(store: KapiStore, goal_id: str) -> str:
     ]
     if notice := _lease_notice(s):
         lines.insert(4, "- " + notice)
-    if history:
-        lines.insert(3, "- **Changes** " + " → ".join(history["changes"]))
     for st, cnt in sorted(d["task_counts"].items()):
         lines.append(f"- `{st}`: {cnt}")
 
@@ -398,42 +389,6 @@ def _render_svg_chart(checkpoints: list[dict[str, Any]]) -> str:
     )
 
 
-def _render_compounding_card_html(store: KapiStore, repo_root: str) -> str:
-    """Render read-only project compounding & learning summary without mutating DB."""
-    from . import experience, learning, outcomes
-
-    repo_out = outcomes.project_repo_outcomes(store, repo_root)["summary"]
-    learn_stat = learning.status(store, repo_root)
-    exps = experience.list_experiences(store, repo_root)
-    active_exps = sum(1 for e in exps if e.get("state") in ("active", "canary"))
-    shadow_exps = sum(1 for e in exps if e.get("state") == "shadow")
-    active_skills = sum(1 for c in learn_stat.get("candidates", []) if c.get("state") == "active")
-    c_eff = (
-        f"${repo_out['effective_cost_per_accepted_usd']:.4f}"
-        if repo_out["effective_cost_per_accepted_usd"] is not None
-        else "unsettled / pending"
-    )
-    med_t = (
-        f"{repo_out['median_time_to_verified_sec']:.1f}s"
-        if repo_out["median_time_to_verified_sec"] is not None
-        else "—"
-    )
-    fp_pct = f"{repo_out['first_pass_rate'] * 100:.1f}%"
-    return (
-        "<div class='card'><h3>Project Compounding &amp; Learning Ledger</h3>"
-        "<div class='metrics-row'>"
-        f"<div><span class='meta'>Accepted Goals</span><div class='stat'>{repo_out['accepted_count']}/{repo_out['goal_count']}</div></div>"
-        f"<div><span class='meta'>First-Pass Rate</span><div class='stat'>{html.escape(fp_pct)}</div></div>"
-        f"<div><span class='meta'>Effective Cost / Accepted</span><div class='stat'>{html.escape(c_eff)}</div></div>"
-        f"<div><span class='meta'>Median Time to Verified</span><div class='stat'>{html.escape(med_t)}</div></div>"
-        "</div>"
-        f"<p class='meta'>Active/Canary Experiences: <b>{active_exps}</b> · Shadow: <b>{shadow_exps}</b> · "
-        f"Active Skills: <b>{active_skills}</b> · Learning Overhead: <b>${repo_out['total_learning_overhead_usd']:.4f}</b> · "
-        f"Challenge Regressions: <b>{repo_out['challenge_regressions']}</b></p>"
-        "</div>"
-    )
-
-
 def render_dashboard_html(store: KapiStore, goal_id: str | None = None) -> str:
     with store._ro() as conn:
         if not conn.in_transaction:
@@ -445,11 +400,6 @@ def render_dashboard_html(store: KapiStore, goal_id: str | None = None) -> str:
             selected = _snapshot(snap, goal_id)
         elif goals:
             selected = _snapshot(snap, goals[0]["goal_id"])
-        compounding_html = (
-            _render_compounding_card_html(snap, str(selected["goal"]["repo_root"]))
-            if selected is not None
-            else ""
-        )
 
     if selected is None:
         body = "<div class='card'><p>No Kapi goals yet. Run <code>kapi goal create ...</code> to start.</p></div>"
@@ -506,7 +456,6 @@ def render_dashboard_html(store: KapiStore, goal_id: str | None = None) -> str:
             <p class='meta'>Today ({html.escape(str(b['utc_day']))}): ${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}</p>
           </div>
         </div>
-        {compounding_html}
         <details class="card"><summary>Evidence, worker and host history</summary><pre>{trace}</pre></details>
         <div class='card'><h3>Hill-Climbing Trajectory (Best: {html.escape(str(g['best_metric']))})</h3>{chart}</div>
         <div class='card'><h3>Pending Human Sign-Off</h3>{approvals_html}</div>

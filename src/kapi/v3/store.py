@@ -55,14 +55,6 @@ class ConflictError(StoreError):
     """Raised on CAS revision mismatch, stale lease, or duplicate idempotency."""
 
 
-class CapabilityCommitRejectedError(ConflictError):
-    """Raised when a dispatch-bound capability records a terminal/failed observation prior to commit."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
-
-
 class BudgetExceededError(StoreError):
     """Raised when reserving budget would breach total or daily USD cap."""
 
@@ -419,10 +411,10 @@ class KapiStore:
         )
         conn.row_factory = sqlite3.Row
         conn.create_function(_legacy.SQL_WRITER_FN, 0, lambda: policy.WRITER_VERSION)
-        conn.create_function(_legacy.SQL_SERIES_FN, 0, lambda: policy.SERIES_VERSION)
+        conn.create_function(_legacy.SQL_SERIES_FN, 0, lambda: policy._LEGACY_SERIES_VERSION)
         # Databases from Kapi <= 1.0.0 keep legacy-named triggers until _init_db migrates them.
         conn.create_function(_legacy.LEGACY_SQL_WRITER_FN, 0, lambda: policy.WRITER_VERSION)
-        conn.create_function(_legacy.LEGACY_SQL_SERIES_FN, 0, lambda: policy.SERIES_VERSION)
+        conn.create_function(_legacy.LEGACY_SQL_SERIES_FN, 0, lambda: policy._LEGACY_SERIES_VERSION)
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
@@ -489,8 +481,6 @@ class KapiStore:
                 if self._has_remote_tables_in_conn(conn):
                     self._ensure_remote_tables_in_conn(conn)
                 policy.migrate(conn)
-                from . import remember
-                remember.install(conn)
                 conn.execute("COMMIT;")
             except Exception:
                 try:
@@ -659,29 +649,12 @@ class KapiStore:
             )
         now = _utc_now()
         with self._tx() as conn:
-            continuation = contract is not None and "series" in contract
-            if continuation:
-                if not parent_goal or not request_id or not request_id.strip():
-                    raise ValueError("continuation requires parent and request id")
-                series = contract["series"]
-                if not isinstance(series, dict) or not isinstance(series.get("requires_acceptance"), bool):
-                    raise ValueError("invalid continuation acceptance requirement")
-                if series["requires_acceptance"] and accept_replacements is not True:
-                    raise ConflictError("confirm changed obligations with --accept-replacements")
             if request_id:
                 previous = conn.execute("SELECT * FROM goals WHERE goal_id=?", (gid,)).fetchone()
                 if previous:
                     if previous["creation_digest"] != create_hash:
                         raise ConflictError("request id reused with different authorization")
                     return self._row_to_goal(previous)
-            if continuation:
-                parent = self._series_parent_in_conn(conn, parent_goal)
-                from .series_store import validate_successor
-                validate_successor(
-                    parent, contract, str(resolved_repo), resolved_holdout,
-                    total_budget_usd, daily_budget_usd, budget_policy,
-                )
-                policy.enable_series(conn)
             if parent_goal:
                 old = conn.execute("SELECT * FROM goals WHERE goal_id=?",(parent_goal,)).fetchone()
                 if (not old or old["repo_root"] != str(resolved_repo) or old["phase"] not in ("paused","verified","aborted")
@@ -731,7 +704,7 @@ class KapiStore:
                          execution_runtime=?,max_concurrency=?
                          WHERE goal_id=?""",
                          (json.dumps(contract) if contract else None,base_sha,planner_profile,create_hash,
-                          profile_hash,host,policy.SERIES_VERSION if continuation else policy.WRITER_VERSION,
+                          profile_hash,host,policy.WRITER_VERSION,
                           parent_goal,execution_runtime,int(max_concurrency),gid))
             self._append_event(
                 conn,
@@ -743,7 +716,6 @@ class KapiStore:
                     "daily_budget_usd": daily_budget_usd,
                     "generator_profile": generator_profile,
                     "verifier_profile": verifier_profile,
-                    **({"accept_replacements": accept_replacements is True} if continuation else {}),
                 },
             )
         return self.get_goal(gid)
@@ -765,39 +737,12 @@ class KapiStore:
                 raise NotFoundError(f"goal not found: {goal_id}")
             return self._row_to_goal(row)
 
-    def series_ids(self, goal_id: str) -> list[str]:
-        """All versions in order. A 3.2 lifecycle link is not a continuation."""
-        with self._ro() as conn:
-            return self._series_ids_in_conn(conn, goal_id)
-
     @staticmethod
     def _series_ids_in_conn(conn: sqlite3.Connection, goal_id: str) -> list[str]:
-        from .series_store import version_ids
-        return version_ids(conn, goal_id)
-
-    def series_parent(self, goal_id: str) -> dict[str, Any]:
-        with self._ro() as conn:
-            if not conn.in_transaction:
-                conn.execute("BEGIN")
-            return self._series_parent_in_conn(conn, goal_id)
-
-    def _series_parent_in_conn(self, conn: sqlite3.Connection, goal_id: str) -> dict[str, Any]:
-        from .series_store import validate_parent_evidence
-
-        if self._series_ids_in_conn(conn, goal_id)[-1] != goal_id:
-            raise ConflictError("parent already has a successor")
-        row = conn.execute("SELECT * FROM goals WHERE goal_id=?", (goal_id,)).fetchone()
-        if not row["contract_json"] or row["phase"] not in ("paused", "verified"):
-            raise ConflictError("continuation requires a paused or verified OpenSpec parent")
-        if self._inflight_budget(conn, goal_id) or self._pending_approval(conn, goal_id):
-            raise ConflictError("parent has unsettled work or pending approval")
-        snapshot = self._budget_snapshot_in_conn(conn, goal_id, _utc_day(_utc_now()))
-        if snapshot.total_reserved_usd > continuity.EPS or continuity.classify(snapshot, 0) != "available":
-            raise ConflictError("parent has unsettled spend or budget overrun")
-        parent = self._row_to_goal(row)
-        parent["working_sha"] = policy.working_sha(conn, goal_id)
-        validate_parent_evidence(conn, parent)
-        return parent
+        row = conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"goal not found: {goal_id}")
+        return [goal_id]
 
     def list_goals(self, phase: str | None = None) -> list[dict[str, Any]]:
         with self._ro() as conn:
@@ -1271,8 +1216,6 @@ class KapiStore:
         plan_digest: str,
         start_key: str,
         host: str = "cli",
-        *,
-        adopted_offer: str | None = None,
     ):
         with self._tx() as conn:
             goal = conn.execute("SELECT * FROM goals WHERE goal_id=?", (goal_id,)).fetchone()
@@ -1281,174 +1224,9 @@ class KapiStore:
             if goal["start_key"]:
                 if goal["start_key"] != start_key or goal["initial_digest"] != plan_digest:
                     raise ConflictError("initial plan already sealed")
-                if adopted_offer is not None:
-                    raw_retry_off = str(adopted_offer).strip()
-                    norm_retry_off = "none" if raw_retry_off.lower() in ("", "none") else raw_retry_off
-                    ev_row = conn.execute(
-                        "SELECT payload_json FROM events WHERE goal_id=? AND kind='goal.started' ORDER BY seq DESC LIMIT 1",
-                        (goal_id,),
-                    ).fetchone()
-                    if ev_row is not None and ev_row["payload_json"]:
-                        try:
-                            ev_payload = json.loads(ev_row["payload_json"])
-                        except (ValueError, TypeError):
-                            ev_payload = None
-                        if (
-                            isinstance(ev_payload, dict)
-                            and "adopted_offer" in ev_payload
-                            and ev_payload["adopted_offer"] is not None
-                        ):
-                            raw_sealed_off = str(ev_payload["adopted_offer"]).strip()
-                            norm_sealed_off = (
-                                "none" if raw_sealed_off.lower() in ("", "none") else raw_sealed_off
-                            )
-                            if norm_retry_off != norm_sealed_off:
-                                raise ConflictError("initial plan already sealed")
             else:
                 if policy.plan_digest(conn, goal_id) != plan_digest or goal["phase"] != "active":
                     raise ConflictError("plan incomplete or changed")
-                pre_rev = int(goal["revision"])
-                repo_root = str(goal["repo_root"])
-                has_exp_uses = (
-                    conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_experience_uses'"
-                    ).fetchone()
-                    is not None
-                )
-                has_legacy_uses = (
-                    conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_uses'"
-                    ).fetchone()
-                    is not None
-                )
-                resolved_adopted = "none"
-                if adopted_offer is not None:
-                    raw_off = str(adopted_offer).strip()
-                    if raw_off.lower() in ("", "none"):
-                        if has_exp_uses:
-                            conn.execute(
-                                """UPDATE learn_experience_uses
-                                   SET phase='not_sent'
-                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
-                                (repo_root, goal_id),
-                            )
-                        if has_legacy_uses:
-                            conn.execute(
-                                """UPDATE learn_uses
-                                   SET phase='not_sent'
-                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
-                                (repo_root, goal_id),
-                            )
-                        resolved_adopted = "none"
-                    else:
-                        exp_off_row = (
-                            conn.execute(
-                                """SELECT dispatch FROM learn_experience_uses
-                                   WHERE project=? AND goal_id=? AND role='planner'
-                                     AND phase='offered' AND dispatch=?""",
-                                (repo_root, goal_id, raw_off),
-                            ).fetchone()
-                            if has_exp_uses
-                            else None
-                        )
-                        leg_off_row = (
-                            conn.execute(
-                                """SELECT dispatch FROM learn_uses
-                                   WHERE project=? AND goal=? AND role='planner'
-                                     AND phase='offered' AND dispatch=?""",
-                                (repo_root, goal_id, raw_off),
-                            ).fetchone()
-                            if has_legacy_uses
-                            else None
-                        )
-                        if exp_off_row is None and leg_off_row is None:
-                            raise ConflictError("unknown or superseded adopted_offer")
-                        if has_exp_uses:
-                            conn.execute(
-                                """UPDATE learn_experience_uses
-                                   SET phase = CASE WHEN dispatch=? THEN 'matched' ELSE 'not_sent' END
-                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
-                                (raw_off, repo_root, goal_id),
-                            )
-                        if has_legacy_uses:
-                            conn.execute(
-                                """UPDATE learn_uses
-                                   SET phase = CASE WHEN dispatch=? THEN 'offered' ELSE 'not_sent' END
-                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
-                                (raw_off, repo_root, goal_id),
-                            )
-                        resolved_adopted = raw_off
-                elif has_exp_uses or has_legacy_uses:
-                    from . import contracts as _contracts
-
-                    off_rows = (
-                        conn.execute(
-                            """SELECT dispatch, experience_id, created FROM learn_experience_uses
-                               WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'
-                               ORDER BY created DESC, rowid DESC""",
-                            (repo_root, goal_id),
-                        ).fetchall()
-                        if has_exp_uses
-                        else []
-                    )
-                    leg_rows = (
-                        conn.execute(
-                            """SELECT dispatch, skill, created FROM learn_uses
-                               WHERE project=? AND goal=? AND role='planner' AND phase='offered'
-                               ORDER BY created DESC, rowid DESC""",
-                            (repo_root, goal_id),
-                        ).fetchall()
-                        if has_legacy_uses
-                        else []
-                    )
-                    latest_exp = off_rows[0] if off_rows else None
-                    latest_leg = leg_rows[0] if leg_rows else None
-                    chosen_disp: str | None = None
-                    if latest_exp is not None and (
-                        latest_leg is None or float(latest_exp["created"]) >= float(latest_leg["created"])
-                    ):
-                        expected_disp = "plan-" + _contracts.digest(
-                            [goal_id, f"exp:{latest_exp['experience_id']}", pre_rev]
-                        )
-                        if str(latest_exp["dispatch"]) == expected_disp:
-                            chosen_disp = str(latest_exp["dispatch"])
-                    elif latest_leg is not None:
-                        expected_leg_disp = "plan-" + _contracts.digest(
-                            [goal_id, str(latest_leg["skill"]), pre_rev]
-                        )
-                        if str(latest_leg["dispatch"]) == expected_leg_disp:
-                            chosen_disp = str(latest_leg["dispatch"])
-                    if chosen_disp is not None:
-                        if has_exp_uses:
-                            conn.execute(
-                                """UPDATE learn_experience_uses
-                                   SET phase = CASE WHEN dispatch=? THEN 'matched' ELSE 'not_sent' END
-                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
-                                (chosen_disp, repo_root, goal_id),
-                            )
-                        if has_legacy_uses:
-                            conn.execute(
-                                """UPDATE learn_uses
-                                   SET phase = CASE WHEN dispatch=? THEN 'offered' ELSE 'not_sent' END
-                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
-                                (chosen_disp, repo_root, goal_id),
-                            )
-                        resolved_adopted = chosen_disp
-                    else:
-                        if has_exp_uses:
-                            conn.execute(
-                                """UPDATE learn_experience_uses
-                                   SET phase='not_sent'
-                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
-                                (repo_root, goal_id),
-                            )
-                        if has_legacy_uses:
-                            conn.execute(
-                                """UPDATE learn_uses
-                                   SET phase='not_sent'
-                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
-                                (repo_root, goal_id),
-                            )
                 conn.execute(
                     "UPDATE goals SET initial_digest=?,start_key=?,revision=revision+1 WHERE goal_id=?",
                     (plan_digest, start_key, goal_id),
@@ -1457,7 +1235,7 @@ class KapiStore:
                     conn,
                     goal_id,
                     "goal.started",
-                    {"host": host, "digest": plan_digest, "adopted_offer": resolved_adopted},
+                    {"host": host, "digest": plan_digest},
                 )
         return self.get_goal(goal_id)
 
@@ -2181,39 +1959,6 @@ class KapiStore:
                 raise ConflictError(f"lease expired for {attempt_id}")
             if row["status"] not in ("reserved", "running"):
                 raise ConflictError(f"attempt {attempt_id} cannot commit from status={row['status']}")
-
-            if (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_experience_uses'"
-                ).fetchone()
-                is not None
-            ):
-                for urow in conn.execute(
-                    """SELECT deployed_mode, observably_used, outcome
-                       FROM learn_experience_uses
-                       WHERE dispatch = ? AND role = 'worker'
-                         AND phase IN ('matched', 'loaded', 'uncertain')""",
-                    (attempt_id,),
-                ).fetchall():
-                    u_obs = int(urow["observably_used"] or 0)
-                    u_out = str(urow["outcome"] or "")
-                    if u_obs == -2 or u_out in ("counterexample", "duplicate_effect", "cost_overrun"):
-                        cap_rej = (
-                            "tool_failed:orphan_receipt_binding"
-                            if u_out == "counterexample"
-                            else (
-                                "budget_cap_exceeded"
-                                if u_out == "cost_overrun"
-                                else "tool_failed:duplicate_durable_effect"
-                            )
-                        )
-                        raise CapabilityCommitRejectedError(cap_rej)
-                    if u_obs == -3:
-                        raise CapabilityCommitRejectedError("tool_unavailable:os_sandbox_unavailable")
-                    if u_obs == -1:
-                        raise CapabilityCommitRejectedError("tool_failed:cli_capability_check_failed")
-                    if str(urow["deployed_mode"] or "") == "skill_tool" and u_obs <= 0:
-                        raise CapabilityCommitRejectedError("tool_incomplete:cli_capability_not_invoked")
 
             from . import external_backend as _ext_backend
 
@@ -4886,12 +4631,10 @@ class KapiStore:
             """
         )
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version in (policy.WRITER_VERSION, policy.SERIES_VERSION):
-            check = _legacy.SQL_SERIES_FN if version == policy.SERIES_VERSION else _legacy.SQL_WRITER_FN
+        if version == policy.WRITER_VERSION:
+            check = _legacy.SQL_WRITER_FN
             tbl = "notification_outbox"
             for op in ("INSERT", "UPDATE", "DELETE"):
-                if version == policy.SERIES_VERSION:
-                    conn.execute(f"DROP TRIGGER IF EXISTS writer{policy.WRITER_VERSION}_{tbl}_{op}")
                 trig_name = f"writer{version}_{tbl}_{op}"
                 existing = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
@@ -5092,12 +4835,10 @@ class KapiStore:
             conn.execute("ALTER TABLE orca_bindings ADD COLUMN disconnected_revision INTEGER")
         # Enforce writer-version triggers on all three Orca tables using v1.0.1 kapi_* guard names.
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version in (policy.WRITER_VERSION, policy.SERIES_VERSION):
-            check = _legacy.SQL_SERIES_FN if version == policy.SERIES_VERSION else _legacy.SQL_WRITER_FN
+        if version == policy.WRITER_VERSION:
+            check = _legacy.SQL_WRITER_FN
             for tbl in ("external_dispatches", "orca_bindings", "orca_gates"):
                 for op in ("INSERT", "UPDATE", "DELETE"):
-                    if version == policy.SERIES_VERSION:
-                        conn.execute(f"DROP TRIGGER IF EXISTS writer{policy.WRITER_VERSION}_{tbl}_{op}")
                     trig_name = f"writer{version}_{tbl}_{op}"
                     existing = conn.execute(
                         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
@@ -5830,12 +5571,10 @@ class KapiStore:
             "CREATE INDEX IF NOT EXISTS idx_remote_sub_goal ON remote_submissions(goal_id)"
         )
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version in (policy.WRITER_VERSION, policy.SERIES_VERSION):
-            check = _legacy.SQL_SERIES_FN if version == policy.SERIES_VERSION else _legacy.SQL_WRITER_FN
+        if version == policy.WRITER_VERSION:
+            check = _legacy.SQL_WRITER_FN
             tbl = "remote_submissions"
             for op in ("INSERT", "UPDATE", "DELETE"):
-                if version == policy.SERIES_VERSION:
-                    conn.execute(f"DROP TRIGGER IF EXISTS writer{policy.WRITER_VERSION}_{tbl}_{op}")
                 trig_name = f"writer{version}_{tbl}_{op}"
                 existing = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",

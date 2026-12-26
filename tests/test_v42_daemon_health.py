@@ -63,7 +63,6 @@ def _mock_goals(monkeypatch, ids):
     goals = [{"goal_id": gid} for gid in ids]
     store = SimpleNamespace(list_goals=lambda **_: goals)
     monkeypatch.setattr(daemon, "reconcile_goal", lambda *a, **kw: {})
-    monkeypatch.setattr(daemon.learning, "optional", lambda *a, **kw: None)
     return store
 
 

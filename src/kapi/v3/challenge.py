@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import contracts, digest, oracle, policy, remember
+from . import contracts, digest, oracle, policy
 
 _ENTRY = "python -I -B judge.py"
 _MAX_REPLAY_BUNDLE_BYTES = 4 * 1024 * 1024
@@ -260,13 +260,12 @@ def _plan(
     if not contracts._NAME.fullmatch(change) or change == "archive":
         raise ValueError("challenge_invalid_change")
     goal = store.get_goal(gid)
-    version = next(
-        v for v in digest.series_report(store, gid)["versions"] if v["goal_id"] == gid
-    )
-    base = version["delivery_sha"]
+    d = digest.build_digest_data(store, gid)
+    base = d["summary"]["delivery_sha"]
     original = goal["contract"]
-    if not base or original["contract_digest"] != version["digest"]:
+    if not base or not isinstance(original, dict) or not original.get("contract_digest"):
         raise ValueError("challenge_requires_verified_delivery")
+    orig_digest = original["contract_digest"]
     repo = Path(goal["repo_root"]).resolve()
     if suite.is_relative_to(repo) or repo.is_relative_to(suite):
         raise ValueError("challenge_requires_external_suite")
@@ -306,7 +305,7 @@ def _plan(
         "oracle_digest": contracts.digest(criteria),
         "goal_id": gid,
         "revision": goal["revision"],
-        "original_digest": version["digest"],
+        "original_digest": orig_digest,
         "base_sha": base,
         "candidate_sha": target,
         "change": change,
@@ -448,12 +447,6 @@ def compare(
     }
     if repeat > 1:
         observation["rounds"] = rounds
-    # Capture optional replay snapshot outside the writer lock ONLY when learning/remember is actively enabled (`R27-P1-01` & `R27-P2-05`)
-    should_capture_bundle = False
-    with store._ro() as ro_conn:
-        if remember._installed(ro_conn) and remember.enabled(ro_conn, str(repo)):
-            should_capture_bundle = True
-    captured_suite_files = _capture_suite_files(suite) if should_capture_bundle else None
     # Do not hold the writer lock across external checks. Revalidate on publication.
     with store._tx() as conn:
         current = conn.execute(
@@ -467,16 +460,4 @@ def compare(
         ):
             raise ValueError("challenge_delivery_changed")
         store._append_event(conn, goal_id, "goal.challenged", observation)
-        remember._record_challenge(conn, goal_id, observation)
-        if remember._installed(conn) and remember.enabled(conn, str(repo)):
-            if captured_suite_files is None and not should_capture_bundle:
-                captured_suite_files = _capture_suite_files(suite)
-            if captured_suite_files is not None:
-                save_replay_bundle_in_conn(
-                    conn,
-                    repo_root=repo,
-                    goal_id=goal_id,
-                    contract=contract,
-                    suite_files=captured_suite_files,
-                )
     return {"ok": observation["candidate_passed"], "goal_id": goal_id, **observation}

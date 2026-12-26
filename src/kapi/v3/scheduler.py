@@ -29,7 +29,6 @@ from . import oracle as _oracle
 from . import router as _router
 from .store import (
     BudgetExceededError,
-    CapabilityCommitRejectedError,
     ConflictError,
     KapiStore,
     NotFoundError,
@@ -561,22 +560,6 @@ def _run_local_attempt_worker(
                     input_tokens=exec_res.input_tokens,
                     output_tokens=exec_res.output_tokens,
                 )
-            except CapabilityCommitRejectedError as cap_exc:
-                store.fail_attempt(
-                    attempt_id=aid,
-                    reason=cap_exc.reason,
-                    actual_usd=settle_actual,
-                    usage_source=exec_usage_src,
-                )
-                event = {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "task_id": task_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "error": cap_exc.reason,
-                }
-                return event
             except ConflictError:
                 event = {
                     "ok": True,

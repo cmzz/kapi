@@ -37,7 +37,6 @@ from kapi.v3 import (
     contracts as _contracts,
     daemon as _daemon,
     hub as _hub,
-    learning as _learning,
     mcp_server as _mcp,
     oracle as _oracle,
     router as _router,
@@ -441,7 +440,7 @@ def test_p1_03_async_prep_reconcile_and_baseline_do_not_block_sibling_goal(
 
 
 # ---------------------------------------------------------------------------
-# P1-04: KAPI_ENABLE_SELF_EVOLUTION unset makes ZERO optional learning calls
+# P1-04: Self-evolution permanently removed from hot path in v2.0
 # ---------------------------------------------------------------------------
 
 
@@ -449,14 +448,12 @@ def test_p1_04_self_evolution_disabled_makes_zero_learning_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("KAPI_ENABLE_SELF_EVOLUTION", raising=False)
-
     repo = _init_repo(tmp_path)
     store = KapiStore(tmp_path / "nolearn.db")
     profiles = _mock_profiles()
     g = store.create_goal(
         title="No Learning Hot Path",
-        objective="Verify zero learning hooks run when disabled",
+        objective="Verify zero learning hooks exist on hot path",
         repo_root=repo,
         oracle_cmd="python3 judge.py",
         protected_paths=["judge.py"],
@@ -467,19 +464,6 @@ def test_p1_04_self_evolution_disabled_makes_zero_learning_calls(
         budget_policy="observe",
     )
     store.add_task(g["goal_id"], subject="Edit a.txt", description="a", write_scopes=["a.txt"])
-
-    calls: list[str] = []
-
-    def boom(name: str):
-        def _fn(*_a: Any, **_kw: Any) -> Any:
-            calls.append(name)
-            raise AssertionError(f"optional learning.{name} MUST NOT be called when KAPI_ENABLE_SELF_EVOLUTION is unset")
-        return _fn
-
-    monkeypatch.setattr(_learning, "selection", boom("selection"))
-    monkeypatch.setattr(_learning, "inject", boom("inject"))
-    monkeypatch.setattr(_learning, "observe", boom("observe"))
-    monkeypatch.setattr(_learning, "drain", boom("drain"))
 
     def ok_dispatch(profile: _router.ModelProfile, *, prompt: str, cwd: Path, **kw: Any):
         (Path(cwd) / "a.txt").write_text("clean\n", encoding="utf-8")
@@ -493,7 +477,6 @@ def test_p1_04_self_evolution_disabled_makes_zero_learning_calls(
         worktree_base=tmp_path / "wts",
     )
     assert res["ok"] is True
-    assert calls == [], f"unexpected learning calls on hot path: {calls}"
 
 
 # ---------------------------------------------------------------------------

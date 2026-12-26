@@ -25,7 +25,6 @@ _SHELL_TRUE_ALLOWLIST = frozenset({
 _GIT_ADD_ALL_ALLOWLIST = frozenset({
     "src/kapi/git_ops.py",
     "src/kapi/v3/daemon.py",
-    "src/kapi/v3/evaluation.py",
 })
 
 

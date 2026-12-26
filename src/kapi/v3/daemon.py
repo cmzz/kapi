@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from .. import _legacy
-from . import cli_events, contracts, policy, learning
+from . import cli_events, contracts, policy
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
@@ -33,48 +33,6 @@ from typing import Any, Callable, Iterator, NamedTuple
 _GOAL_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _GOAL_THREAD_LOCKS_GUARD = threading.Lock()
 _MEM_PENDING_VIOLATIONS: dict[tuple[int, str], list[dict[str, Any]]] = {}
-
-
-def self_evolution_hot_path_enabled() -> bool:
-    """Return True ONLY when KAPI_ENABLE_SELF_EVOLUTION is explicitly opted in."""
-    return os.environ.get("KAPI_ENABLE_SELF_EVOLUTION", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
-def _should_drain_learning_hot_path(store: KapiStore, repo_root: str | None = None) -> bool:
-    """Return True when self-evolution hot-path is opted in OR an active skill use awaits settlement."""
-    if self_evolution_hot_path_enabled():
-        return True
-    connect = getattr(store, "_connect", None)
-    if not callable(connect):
-        return False
-    try:
-        conn = connect()
-        try:
-            tbl = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_uses'"
-            ).fetchone()
-            if tbl is None:
-                return False
-            if repo_root:
-                proj = str(Path(repo_root).resolve())
-                row = conn.execute(
-                    "SELECT 1 FROM learn_uses WHERE project = ? AND outcome = 'unknown' LIMIT 1",
-                    (proj,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT 1 FROM learn_uses WHERE outcome = 'unknown' LIMIT 1"
-                ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
-    except Exception:
-        return False
 
 
 def _finite_nonneg_usd(val: Any, fallback: float) -> float:
@@ -318,7 +276,6 @@ from . import oracle as _oracle
 from . import router as _router
 from .store import (
     BudgetExceededError,
-    CapabilityCommitRejectedError,
     ConflictError,
     KapiStore,
     NotFoundError,
@@ -1502,14 +1459,6 @@ def reconcile_goal(
 
     terminal_transitioned = False
 
-    def _audit_experiences_if_needed() -> None:
-        if not self_evolution_hot_path_enabled():
-            return
-        if actions or terminal_transitioned:
-            from . import experience as _exp_rec
-
-            learning.optional(_exp_rec.audit_repo_experiences, store, str(repo_root))
-
     # Pass 2: process in-flight attempts (Fault Points 3, 2, 1 and committed verification)
     for att in store.list_attempts(goal_id):
         aid = att["attempt_id"]
@@ -1563,7 +1512,6 @@ def reconcile_goal(
                         details={"attempt_id": aid, "candidate_commit": cand_sha, "error": str(r_exc)},
                     )
                     actions.append({"attempt_id": aid, "reconciled": "fault_point_3_verifier_config_error", "error": str(r_exc)})
-                    _audit_experiences_if_needed()
                     return {"goal_id": goal_id, "actions": actions, "branch_clean": False}
                 rec_obj = _oracle.OracleReceipt.from_dict(receipt) if goal.get("contract") else _oracle.OracleReceipt(
                     passed=fp3_passed,
@@ -1589,7 +1537,6 @@ def reconcile_goal(
                 )
                 if rev_status == "defer":
                     actions.append({"attempt_id": aid, "reconciled": "fault_point_3_milestone_review_deferred", "reason": rev_reason})
-                    _audit_experiences_if_needed()
                     return {"goal_id": goal_id, "actions": actions, "branch_clean": False}
                 if rev_status != "stale" and isinstance(receipt, dict):
                     receipt = dict(receipt)
@@ -1623,7 +1570,6 @@ def reconcile_goal(
                         _cleanup_worktree(repo_root, Path(att["worktree_path"]), att.get("attempt_branch"))
             actions.append({"attempt_id": aid, "reconciled": "fault_point_3_finalized", "status": fin["status"]})
             if not synced:
-                _audit_experiences_if_needed()
                 return {"goal_id": goal_id, "actions": actions, "branch_clean": False}
             continue
 
@@ -1648,23 +1594,6 @@ def reconcile_goal(
                 observed = _seal_snapshot(repo_root, tree, current["attempt_branch"])
                 if (not isinstance(proof, dict) or not observed or observed["tree"] != proof.get("tree")
                         or current["goal_revision"] != goal["revision"]):
-                    if tree.is_dir():
-                        wt_h = (
-                            _git_head(tree)
-                            if _verify_isolated_worktree_gitdir(repo_root, tree, current.get("attempt_branch"))[0]
-                            else None
-                        )
-                        learning.optional(
-                            learning.verify_dispatch_capability_for_attempt,
-                            store,
-                            goal["repo_root"],
-                            aid,
-                            tree,
-                            current["base_commit"],
-                            candidate_commit=(
-                                wt_h if (wt_h and wt_h != current["base_commit"]) else None
-                            ),
-                        )
                     store.fail_attempt(attempt_id=aid, reason="seal_snapshot_unconfirmed",
                                        actual_usd=current["actual_usd"],outcome_unknown=True)
                     terminal_transitioned = True
@@ -1680,23 +1609,6 @@ def reconcile_goal(
                     continue
                 head = sealed or (None if invalid else _git_head(tree))
                 if not head or head == current["base_commit"]:
-                    if tree.is_dir():
-                        wt_h_inv = (
-                            _git_head(tree)
-                            if _verify_isolated_worktree_gitdir(repo_root, tree, current.get("attempt_branch"))[0]
-                            else None
-                        )
-                        learning.optional(
-                            learning.verify_dispatch_capability_for_attempt,
-                            store,
-                            goal["repo_root"],
-                            aid,
-                            tree,
-                            current["base_commit"],
-                            candidate_commit=(
-                                wt_h_inv if (wt_h_inv and wt_h_inv != current["base_commit"]) else None
-                            ),
-                        )
                     fail_reason = invalid or "no_code_diff_produced"
                     store.fail_attempt(attempt_id=aid, reason=fail_reason,
                                        actual_usd=current["actual_usd"])
@@ -1704,58 +1616,17 @@ def reconcile_goal(
                     actions.append({"attempt_id": aid, "reconciled": "seal_failed", "reason": fail_reason})
                     continue
                 if not _seal_commit_matches(repo_root, head, proof):
-                    if tree.is_dir():
-                        learning.optional(
-                            learning.verify_dispatch_capability_for_attempt,
-                            store,
-                            goal["repo_root"],
-                            aid,
-                            tree,
-                            current["base_commit"],
-                            candidate_commit=head,
-                        )
                     store.fail_attempt(attempt_id=aid, reason="seal_snapshot_unconfirmed",
                                        actual_usd=current["actual_usd"], outcome_unknown=True)
                     terminal_transitioned = True
                     actions.append({"attempt_id": aid, "reconciled": "seal_snapshot_unconfirmed"})
                     continue
-                cap_err_rec = learning.verify_dispatch_capability_for_attempt(
-                    store,
-                    goal["repo_root"],
-                    aid,
-                    tree,
-                    current["base_commit"],
-                    candidate_commit=head,
-                )
-                if cap_err_rec:
-                    store.fail_attempt(
-                        attempt_id=aid,
-                        reason=cap_err_rec,
-                        actual_usd=current["actual_usd"],
-                        usage_source=str(current.get("usage_source") or ""),
-                    )
-                    terminal_transitioned = True
-                    _cleanup_worktree(repo_root, tree, current.get("attempt_branch"))
-                    actions.append({"attempt_id": aid, "reconciled": "capability_rejected", "error": cap_err_rec})
-                    continue
                 cost = current["actual_usd"] if current["actual_usd"] is not None else current["reserved_usd"]
-                try:
-                    att = store.record_attempt_committed(
-                        attempt_id=aid, lease_token=current["lease_token"], candidate_commit=head,
-                        artifact_hash=hashlib.sha256(head.encode()).hexdigest()[:16],
-                        actual_usd=cost, allow_expired_recovery=True,
-                    )
-                except CapabilityCommitRejectedError as cap_exc_rec:
-                    store.fail_attempt(
-                        attempt_id=aid,
-                        reason=cap_exc_rec.reason,
-                        actual_usd=current["actual_usd"],
-                        usage_source=str(current.get("usage_source") or ""),
-                    )
-                    terminal_transitioned = True
-                    _cleanup_worktree(repo_root, tree, current.get("attempt_branch"))
-                    actions.append({"attempt_id": aid, "reconciled": "capability_rejected", "error": cap_exc_rec.reason})
-                    continue
+                att = store.record_attempt_committed(
+                    attempt_id=aid, lease_token=current["lease_token"], candidate_commit=head,
+                    artifact_hash=hashlib.sha256(head.encode()).hexdigest()[:16],
+                    actual_usd=cost, allow_expired_recovery=True,
+                )
                 status = "committed"
                 actions.append({"attempt_id": aid, "reconciled": "seal_recovered"})
         from . import external_backend as _ext_backend
@@ -1832,18 +1703,6 @@ def reconcile_goal(
                             transient_git_err = True
 
             if recovered_commit and (goal.get("contract") or att.get("profile_hash")):
-                # A stranded HEAD cannot attest to a dispatched call's completion or identity,
-                # but dispatch-bound capability checks MUST still audit the worktree & commit for counterexamples!
-                if wt_str and Path(wt_str).is_dir():
-                    learning.optional(
-                        learning.verify_dispatch_capability_for_attempt,
-                        store,
-                        goal["repo_root"],
-                        aid,
-                        Path(wt_str),
-                        base_commit,
-                        candidate_commit=recovered_commit,
-                    )
                 store.fail_attempt(attempt_id=aid,reason="unconfirmed_expired_commit",timed_out=True,
                     actual_usd=att["actual_usd"],outcome_unknown=True)
                 terminal_transitioned = True
@@ -1866,55 +1725,22 @@ def reconcile_goal(
                 )
                 continue
             if recovered_commit is not None:
-                if wt_str and Path(wt_str).is_dir():
-                    cap_err_fp2 = learning.verify_dispatch_capability_for_attempt(
-                        store,
-                        goal["repo_root"],
-                        aid,
-                        Path(wt_str),
-                        base_commit,
-                        candidate_commit=recovered_commit,
-                    )
-                    if cap_err_fp2:
-                        store.fail_attempt(
-                            attempt_id=aid,
-                            reason=cap_err_fp2,
-                            actual_usd=att["actual_usd"],
-                            usage_source=str(att.get("usage_source") or ""),
-                        )
-                        terminal_transitioned = True
-                        _cleanup_worktree(repo_root, Path(wt_str), att.get("attempt_branch"))
-                        actions.append({"attempt_id": aid, "reconciled": "capability_rejected", "error": cap_err_fp2})
-                        continue
                 art_hash = hashlib.sha256(recovered_commit.encode("utf-8")).hexdigest()[:16]
                 rec_cost = (
                     float(att["actual_usd"])
                     if att.get("actual_usd") is not None
                     else float(att.get("reserved_usd") or 0.0)
                 )
-                try:
-                    store.record_attempt_committed(
-                        attempt_id=aid,
-                        lease_token=att["lease_token"],
-                        candidate_commit=recovered_commit,
-                        artifact_hash=art_hash,
-                        input_tokens=int(att.get("input_tokens") or 0),
-                        output_tokens=int(att.get("output_tokens") or 0),
-                        actual_usd=rec_cost,
-                        allow_expired_recovery=True,
-                    )
-                except CapabilityCommitRejectedError as cap_exc_fp2:
-                    store.fail_attempt(
-                        attempt_id=aid,
-                        reason=cap_exc_fp2.reason,
-                        actual_usd=att["actual_usd"],
-                        usage_source=str(att.get("usage_source") or ""),
-                    )
-                    terminal_transitioned = True
-                    if wt_str:
-                        _cleanup_worktree(repo_root, Path(wt_str), att.get("attempt_branch"))
-                    actions.append({"attempt_id": aid, "reconciled": "capability_rejected", "error": cap_exc_fp2.reason})
-                    continue
+                store.record_attempt_committed(
+                    attempt_id=aid,
+                    lease_token=att["lease_token"],
+                    candidate_commit=recovered_commit,
+                    artifact_hash=art_hash,
+                    input_tokens=int(att.get("input_tokens") or 0),
+                    output_tokens=int(att.get("output_tokens") or 0),
+                    actual_usd=rec_cost,
+                    allow_expired_recovery=True,
+                )
                 status = "committed"
                 att = store.get_attempt(aid)
                 actions.append(
@@ -1935,16 +1761,6 @@ def reconcile_goal(
                 )
                 terminal_transitioned = True
                 if wt_str:
-                    if Path(wt_str).is_dir():
-                        learning.optional(
-                            learning.verify_dispatch_capability_for_attempt,
-                            store,
-                            goal["repo_root"],
-                            aid,
-                            Path(wt_str),
-                            base_commit,
-                            candidate_commit=wt_head_cand,
-                        )
                     _cleanup_worktree(repo_root, Path(wt_str), att.get("attempt_branch"))
                 actions.append({"attempt_id": aid, "reconciled": "fault_point_1_lease_reclaimed"})
                 continue
@@ -1985,7 +1801,6 @@ def reconcile_goal(
                             _cleanup_worktree(repo_root, Path(att["worktree_path"]), att.get("attempt_branch"))
                 actions.append({"attempt_id": aid, "reconciled": "merge_queue_verified", "status": fin["status"]})
                 if not synced:
-                    _audit_experiences_if_needed()
                     return {"goal_id": goal_id, "actions": actions, "branch_clean": False}
                 continue
             vtoken = store.claim_attempt_for_verification(aid)
@@ -2144,10 +1959,8 @@ def reconcile_goal(
                         _cleanup_worktree(repo_root, Path(att["worktree_path"]), att.get("attempt_branch"))
             actions.append({"attempt_id": aid, "reconciled": "verified_committed_attempt", "status": fin["status"]})
             if not synced:
-                _audit_experiences_if_needed()
                 return {"goal_id": goal_id, "actions": actions, "branch_clean": False}
 
-    _audit_experiences_if_needed()
     return {"goal_id": goal_id, "actions": actions}
 
 
@@ -2497,7 +2310,6 @@ def _autonomous_replan_with_cost(
     reservation_id: str | None = None,
     expected_revision: int | None = None,
     reservation_created_at: float | None = None,
-    frozen_skill: str | None = None,
 ) -> tuple[list[dict[str, Any]], float | None, bool, str]:
     """Run the replanner model in an isolated scratch dir and return (proposed_tasks, actual_usd, budget_viol, usage_source)."""
     if (
@@ -2572,29 +2384,10 @@ def _autonomous_replan_with_cost(
                 goal["goal_id"], reservation_id, expected_revision=expected_revision, mark_dispatched=True
             ):
                 return [], 0.0, False, ""
-            if frozen_skill:
-                kwargs["prompt"] = learning.optional(
-                    learning.inject, store, goal,
-                    learning.planner_task_for_goal(goal),
-                    profile, "planner", reservation_id, prompt, frozen_skill, default=prompt,
-                )
             did_dispatch = True
             res = dispatch_fn(profile, **kwargs)
     except Exception:
         if res is None:
-            if did_dispatch and frozen_skill and reservation_id is not None:
-                from . import experience as _exp_plan
-
-                learning.optional(
-                    _exp_plan.observe_experience_dispatch,
-                    store,
-                    goal["repo_root"],
-                    reservation_id,
-                    dispatched=True,
-                    uncertain=True,
-                    actual_usd=None,
-                    outcome="failed",
-                )
             return [], (None if did_dispatch else 0.0), False, ("reserved" if did_dispatch else "")
     actual_usd = res.actual_usd if res is not None else None
     usage_src = _router.resolve_exec_usage_source_for_store(res, actual_usd=actual_usd)
@@ -2613,20 +2406,6 @@ def _autonomous_replan_with_cost(
         if (res is not None and res.ok and not is_budget_viol)
         else []
     )
-    if frozen_skill and res is not None:
-        plan_outcome: str | None = None
-        if is_budget_viol:
-            plan_outcome = "cost_overrun"
-        elif res.dispatched and (not res.ok or not proposed_tasks):
-            plan_outcome = "failed"
-        learning.optional(
-            learning.observe,
-            store,
-            goal["repo_root"],
-            reservation_id,
-            res,
-            outcome=plan_outcome,
-        )
     return proposed_tasks, actual_usd, is_budget_viol, usage_src
 
 
@@ -2765,12 +2544,6 @@ def _try_autonomous_replan(
     if is_builtin_replan and not _router.profile_allowed_for_budget_policy(profile, goal.get("budget_policy", "hard")):
         return None
     if is_builtin_replan:
-        plan_input = learning.planner_task_for_goal(goal)
-        frozen = (
-            learning.optional(learning.selection, store, goal, plan_input, profile, "planner")
-            if self_evolution_hot_path_enabled()
-            else None
-        )
         est = _router.estimate_max_reservation_usd(profile)
         try:
             reservation = store.reserve_auxiliary_budget(
@@ -2802,7 +2575,6 @@ def _try_autonomous_replan(
                 reservation_id=reservation["reservation_id"],
                 expected_revision=pre_revision,
                 reservation_created_at=reservation.get("created_at"),
-                frozen_skill=frozen,
             )
         except Exception:
             proposed = []
@@ -2825,35 +2597,7 @@ def _try_autonomous_replan(
                 known_task_ids=known_task_ids,
                 reservation_id=reservation["reservation_id"] if reservation is not None else None,
             )
-        except ConflictError:
-            if is_builtin_replan and frozen and reservation is not None:
-                from . import experience as _exp_conf_plan
-
-                learning.optional(
-                    _exp_conf_plan.observe_experience_dispatch,
-                    store,
-                    goal["repo_root"],
-                    reservation["reservation_id"],
-                    dispatched=True,
-                    uncertain=(aux_usage_src == "reserved" or aux_actual_usd is None),
-                    actual_usd=aux_actual_usd,
-                    outcome="superseded",
-                )
-            return None
-        except (ValueError, TypeError, OverflowError):
-            if is_builtin_replan and frozen and reservation is not None:
-                from . import experience as _exp_bad_plan
-
-                learning.optional(
-                    _exp_bad_plan.observe_experience_dispatch,
-                    store,
-                    goal["repo_root"],
-                    reservation["reservation_id"],
-                    dispatched=True,
-                    uncertain=False,
-                    actual_usd=aux_actual_usd,
-                    outcome="failed",
-                )
+        except (ConflictError, ValueError, TypeError, OverflowError):
             return None
         return {
             "ok": True,
@@ -3818,8 +3562,6 @@ def run_tick(
             dispatch_fn=dispatch_fn,
             orca_client=orca_client,
         )
-    if _should_drain_learning_hot_path(store, str(store.get_goal(goal_id)["repo_root"])):
-        learning.optional(learning.drain, store, str(store.get_goal(goal_id)["repo_root"]))
     if profiles is None:
         profiles = _router.load_goal_profiles(store.get_goal(goal_id)["repo_root"])
     reconcile_res = reconcile_goal(
@@ -4117,11 +3859,6 @@ def run_tick(
         and _dispatch_accepts_kw(dispatch_fn, "progress_callback")
         and lease_ttl_sec >= 30
     )
-    frozen_skill = (
-        learning.optional(learning.selection, store, goal, task, gen_profile, "worker")
-        if self_evolution_hot_path_enabled()
-        else None
-    )
     window = lease_ttl_sec * 2 / 3 if can_observe else lease_ttl_sec
     try:
         attempt = store.reserve_attempt(
@@ -4276,108 +4013,7 @@ def run_tick(
                 "attempt_id": aid,
                 "action": "lease_expired_before_dispatch",
             }
-        def _audit_early_exit_capability(
-            *,
-            dispatched: bool,
-            uncertain: bool,
-            actual_usd: float | None,
-            budget_overrun: bool = False,
-        ) -> None:
-            nonlocal snapshot_exposed
-            if not (dispatched and isinstance(frozen_skill, str) and frozen_skill.startswith("exp:")):
-                return
-            if use_worktree and not _verify_isolated_worktree_gitdir(repo_root, exec_cwd, attempt_branch)[0]:
-                from . import experience as _exp
-
-                learning.optional(
-                    _exp.observe_experience_dispatch,
-                    store,
-                    goal["repo_root"],
-                    aid,
-                    dispatched=True,
-                    uncertain=uncertain,
-                    actual_usd=actual_usd,
-                    outcome="counterexample",
-                )
-                return
-            if snapshot_exposed and goal.get("contract"):
-                snapshot_exposed = False
-                try:
-                    contracts.verify_and_remove_exposed_snapshot(goal["contract"], exec_cwd)
-                except contracts.SnapshotCleanupError:
-                    from . import experience as _exp
-
-                    learning.optional(
-                        _exp.observe_experience_dispatch,
-                        store,
-                        goal["repo_root"],
-                        aid,
-                        dispatched=True,
-                        uncertain=uncertain if budget_overrun else True,
-                        actual_usd=actual_usd,
-                        outcome="cost_overrun" if budget_overrun else "failed",
-                    )
-                    return
-                except (ValueError, OSError):
-                    from . import experience as _exp
-
-                    learning.optional(
-                        _exp.observe_experience_dispatch,
-                        store,
-                        goal["repo_root"],
-                        aid,
-                        dispatched=True,
-                        uncertain=uncertain,
-                        actual_usd=actual_usd,
-                        outcome="counterexample",
-                    )
-                    return
-            learning.optional(
-                learning.verify_worktree_capability,
-                store,
-                goal["repo_root"],
-                frozen_skill,
-                aid,
-                exec_cwd,
-                base_sha,
-            )
-            if budget_overrun:
-                from . import experience as _exp
-
-                learning.optional(
-                    _exp.observe_experience_dispatch,
-                    store,
-                    goal["repo_root"],
-                    aid,
-                    dispatched=True,
-                    uncertain=uncertain,
-                    actual_usd=actual_usd,
-                    outcome="cost_overrun",
-                )
-
-        if frozen_skill:
-            dispatch_kwargs["prompt"] = learning.optional(
-                learning.inject, store, goal, task, gen_profile, "worker", aid,
-                prompt, frozen_skill, default=prompt,
-            )
         if not store.dispatch_owned(aid, lease):
-            if frozen_skill:
-                learning.optional(
-                    learning.observe,
-                    store,
-                    goal["repo_root"],
-                    aid,
-                    _router.ExecutionResult(
-                        False,
-                        "",
-                        1,
-                        gen_profile.name,
-                        gen_profile.model,
-                        error="lease_expired_before_dispatch",
-                        actual_usd=0.0,
-                        dispatched=False,
-                    ),
-                )
             store.fail_attempt(
                 attempt_id=aid,
                 reason="lease_expired_before_dispatch",
@@ -4394,32 +4030,10 @@ def run_tick(
         scratch_cleaned = True
         try:
             exec_res = dispatch_fn(gen_profile, **dispatch_kwargs)
-        except Exception:
-            if isinstance(frozen_skill, str) and frozen_skill.startswith("exp:"):
-                from . import experience as _exp_exc
-
-                learning.optional(
-                    _exp_exc.observe_experience_dispatch,
-                    store,
-                    goal["repo_root"],
-                    aid,
-                    dispatched=True,
-                    uncertain=True,
-                    actual_usd=None,
-                )
-                _audit_early_exit_capability(
-                    dispatched=True,
-                    uncertain=True,
-                    actual_usd=None,
-                    budget_overrun=False,
-                )
-            raise
         finally:
             # Zero-Trust invariant: ALWAYS destroy $KAPI_SCRATCH_DIR BEFORE Oracle runs
             # and verify complete removal (fail-closed checked right after budget/lease guards).
             scratch_cleaned = _destroy_scratch_dir(scratch_dir)
-        if frozen_skill:
-            learning.optional(learning.observe, store, goal["repo_root"], aid, exec_res)
 
         # Evaluate budget violation & persist measured usage IMMEDIATELY BEFORE any Git inspection
         # so a Git exception can never discard an overrun or measured spend.
@@ -4475,12 +4089,6 @@ def run_tick(
                 usage_source=exec_usage_src,
             )
             pending_budget_viol = None
-            _audit_early_exit_capability(
-                dispatched=bool(exec_res.dispatched),
-                uncertain=bool(getattr(exec_res, "uncertain", False)),
-                actual_usd=settle_actual,
-                budget_overrun=True,
-            )
             if use_worktree:
                 reconcile_goal(store, goal_id, oracle_runner=oracle_fn)
             return {
@@ -4495,11 +4103,6 @@ def run_tick(
             store.fail_attempt(attempt_id=aid, reason=exec_res.error, actual_usd=settle_actual,
                 input_tokens=exec_res.input_tokens, output_tokens=exec_res.output_tokens,
                 usage_source=exec_usage_src)
-            _audit_early_exit_capability(
-                dispatched=bool(exec_res.dispatched),
-                uncertain=bool(getattr(exec_res, "uncertain", False)),
-                actual_usd=settle_actual,
-            )
             return {"ok":False,"goal_id":goal_id,"action":"worker_failed","error":exec_res.error}
         if exec_res.dispatched and (getattr(exec_res, "uncertain", False)
                                     or not store.dispatch_owned(aid, lease)):
@@ -4512,11 +4115,6 @@ def run_tick(
                 outcome_unknown=unknown, timed_out=not (thread and unknown),
                 input_tokens=exec_res.input_tokens, output_tokens=exec_res.output_tokens,
                 usage_source=exec_usage_src,
-            )
-            _audit_early_exit_capability(
-                dispatched=True,
-                uncertain=unknown,
-                actual_usd=settle_actual,
             )
             return {"ok": True, "goal_id": goal_id, "attempt_id": aid,
                     "action": "needs_human" if unknown else "lease_expired_deferred", "reason": reason}
@@ -4556,11 +4154,6 @@ def run_tick(
                 budget_violation=False,
                 usage_source="" if was_preflight_skip else exec_usage_src,
             )
-            _audit_early_exit_capability(
-                dispatched=bool(exec_res.dispatched),
-                uncertain=bool(getattr(exec_res, "uncertain", False)),
-                actual_usd=0.0 if was_preflight_skip else settle_actual,
-            )
             return {
                 "ok": True,
                 "goal_id": goal_id,
@@ -4588,11 +4181,6 @@ def run_tick(
                     actual_usd=settle_actual,
                     usage_source=exec_usage_src,
                 )
-                _audit_early_exit_capability(
-                    dispatched=bool(exec_res.dispatched),
-                    uncertain=bool(getattr(exec_res, "uncertain", False)),
-                    actual_usd=settle_actual,
-                )
                 return {
                     "ok": True,
                     "goal_id": goal_id,
@@ -4606,70 +4194,13 @@ def run_tick(
             raw_head = _git_head(exec_cwd)
 
         # Validate complete inventory/contents and remove framework-owned `.kapi-spec/` contract snapshot
-        # BEFORE capability verification so neither deletion/symlink tampering nor false out-of-scope flags escape!
         if snapshot_exposed and goal.get("contract"):
             snapshot_exposed = False
             try:
                 contracts.verify_and_remove_exposed_snapshot(goal["contract"], exec_cwd)
-            except contracts.SnapshotCleanupError as exc:
+            except (contracts.SnapshotCleanupError, ValueError, OSError) as exc:
                 store.fail_attempt(attempt_id=aid, reason=str(exc), actual_usd=settle_actual, usage_source=exec_usage_src)
-                if (
-                    exec_res.dispatched
-                    and isinstance(frozen_skill, str)
-                    and frozen_skill.startswith("exp:")
-                ):
-                    from . import experience as _exp_snap
-
-                    learning.optional(
-                        _exp_snap.observe_experience_dispatch,
-                        store,
-                        goal["repo_root"],
-                        aid,
-                        dispatched=True,
-                        uncertain=False,
-                        actual_usd=settle_actual,
-                        outcome="failed",
-                    )
                 return {"ok": True, "goal_id": goal_id, "attempt_id": aid, "action": "worker_failed", "error": str(exc)}
-            except (ValueError, OSError) as exc:
-                store.fail_attempt(attempt_id=aid, reason=str(exc), actual_usd=settle_actual, usage_source=exec_usage_src)
-                if (
-                    exec_res.dispatched
-                    and isinstance(frozen_skill, str)
-                    and frozen_skill.startswith("exp:")
-                ):
-                    from . import experience as _exp_snap
-
-                    learning.optional(
-                        _exp_snap.observe_experience_dispatch,
-                        store,
-                        goal["repo_root"],
-                        aid,
-                        dispatched=True,
-                        uncertain=False,
-                        actual_usd=settle_actual,
-                        outcome="counterexample",
-                    )
-                return {"ok": True, "goal_id": goal_id, "attempt_id": aid, "action": "worker_failed", "error": str(exc)}
-
-        if not exec_res.ok and exec_res.dispatched and isinstance(frozen_skill, str) and frozen_skill.startswith("exp:"):
-            cap_err = learning.verify_worktree_capability(
-                store,
-                goal["repo_root"],
-                frozen_skill,
-                aid,
-                exec_cwd,
-                base_sha,
-            )
-            if cap_err:
-                store.fail_attempt(attempt_id=aid, reason=cap_err, actual_usd=settle_actual, usage_source=exec_usage_src)
-                return {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "error": cap_err,
-                }
 
         if goal.get("contract"):
             try:
@@ -4681,11 +4212,6 @@ def run_tick(
                 contracts.check_paths(goal["contract"],paths,task["write_scopes"])
             except (ValueError, OSError) as exc:
                 store.fail_attempt(attempt_id=aid, reason=str(exc), actual_usd=settle_actual, usage_source=exec_usage_src)
-                _audit_early_exit_capability(
-                    dispatched=bool(exec_res.dispatched),
-                    uncertain=bool(getattr(exec_res, "uncertain", False)),
-                    actual_usd=settle_actual,
-                )
                 return {"ok":True,"goal_id":goal_id,"attempt_id":aid,"action":"worker_failed","error":str(exc)}
         if exec_res.ok and use_worktree and base_sha and (raw_head == base_sha or goal.get("contract")):
             sealed_sha, seal_err, seal_git_err = _seal_uncommitted_worktree_candidate(
@@ -4703,11 +4229,6 @@ def run_tick(
                     reason=seal_err,
                     actual_usd=settle_actual,
                     usage_source=exec_usage_src,
-                )
-                _audit_early_exit_capability(
-                    dispatched=bool(exec_res.dispatched),
-                    uncertain=bool(getattr(exec_res, "uncertain", False)),
-                    actual_usd=settle_actual,
                 )
                 return {
                     "ok": True,
@@ -4733,31 +4254,6 @@ def run_tick(
             if sealed_sha:
                 raw_head = sealed_sha
         cand_commit = raw_head or (base_sha or "no-git-commit")
-
-        # Authoritative post-seal capability verification against the EXACT sealed candidate commit tree!
-        if exec_res.dispatched and isinstance(frozen_skill, str) and frozen_skill.startswith("exp:"):
-            cap_err = learning.verify_worktree_capability(
-                store,
-                goal["repo_root"],
-                frozen_skill,
-                aid,
-                exec_cwd,
-                base_sha,
-                candidate_commit=(
-                    cand_commit
-                    if (use_worktree and cand_commit and cand_commit != "no-git-commit")
-                    else None
-                ),
-            )
-            if cap_err:
-                store.fail_attempt(attempt_id=aid, reason=cap_err, actual_usd=settle_actual, usage_source=exec_usage_src)
-                return {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "error": cap_err,
-                }
         has_new_commit = bool(base_sha and raw_head and raw_head != base_sha and raw_head != "no-git-commit")
         tree_diff: bool | None = (
             _has_real_tree_diff(exec_cwd, base_sha, raw_head)
@@ -4912,20 +4408,6 @@ def run_tick(
                 input_tokens=exec_res.input_tokens,
                 output_tokens=exec_res.output_tokens,
             )
-        except CapabilityCommitRejectedError as cap_exc:
-            store.fail_attempt(
-                attempt_id=aid,
-                reason=cap_exc.reason,
-                actual_usd=settle_actual,
-                usage_source=exec_usage_src,
-            )
-            return {
-                "ok": True,
-                "goal_id": goal_id,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": cap_exc.reason,
-            }
         except ConflictError:
             # Lease expired right before settlement; Fault Point 2 reconciler will recover the commit
             return {
@@ -5167,15 +4649,6 @@ def run_tick(
     finally:
         if scratch_dir is not None:
             _destroy_scratch_dir(scratch_dir)
-        if self_evolution_hot_path_enabled() and isinstance(frozen_skill, str) and frozen_skill.startswith("exp:"):
-            try:
-                att_now = store.get_attempt(aid)
-                if att_now.get("status") in ("verified", "rejected", "failed", "timed_out"):
-                    from . import experience as _exp_fin
-
-                    learning.optional(_exp_fin.audit_repo_experiences, store, goal["repo_root"])
-            except Exception:
-                pass
         if use_worktree and wt_path is not None:
             try:
                 final_attempt = store.get_attempt(aid)
@@ -5308,8 +4781,6 @@ def run_daemon(
             ]
         )
         if not target_ids:
-            if _should_drain_learning_hot_path(store):
-                learning.optional(learning.drain, store)
             if max_ticks is not None:
                 break
             sleep_fn(poll_sec)
@@ -5340,8 +4811,6 @@ def run_daemon(
                 has_pending_retry = True
 
         _pump_notifications_and_heartbeat()
-        if max_ticks is None and _should_drain_learning_hot_path(store):
-            learning.optional(learning.drain, store)
         if goal_id and (max_ticks is None or exit_on_block):
             try:
                 cur_goal = store.get_goal(goal_id)

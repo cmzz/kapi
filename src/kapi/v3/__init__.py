@@ -11,7 +11,6 @@ Core modules:
 - ``daemon``: Crash-recoverable autonomous outer loop & Zero-Token Waiter.
 - ``digest``: Executive Digest & local HTTP Mission Control dashboard.
 - ``contracts``: Frozen OpenSpec requirements and impact predictions.
-- ``series_store`` and ``series``: Version continuity and read-only comparisons.
 - ``cli_v3``: CLI subcommand wiring.
 """
 

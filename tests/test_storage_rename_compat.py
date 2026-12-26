@@ -20,7 +20,7 @@ from kapi import init_cmd as _init
 from kapi import migrate_legacy
 from kapi import paths as _paths
 from kapi import settings_auth
-from kapi.v3 import contracts, evolution, oracle, policy, registry
+from kapi.v3 import contracts, oracle, policy, registry
 from kapi.v3 import store as store_mod
 from kapi.v3.store import KapiStore
 
@@ -245,15 +245,50 @@ def test_legacy_trigger_migration_rolls_back_on_failure(tmp_path, monkeypatch):
     db = tmp_path / "legacy.db"
     _make_legacy_db(db, tmp_path)
     before = _trigger_sql(db)
-    from kapi.v3 import remember
 
     def boom(conn):
         raise RuntimeError("injected")
 
-    monkeypatch.setattr(remember, "install", boom)
+    monkeypatch.setattr(policy, "_guard_writes", boom)
     with pytest.raises(RuntimeError, match="injected"):
         KapiStore(db)
     assert _trigger_sql(db) == before
+
+
+def test_retired_remember_and_writer40_triggers_detached_on_open(tmp_path):
+    """Existing user DBs with v1.x remember_* / writer40_* triggers open & migrate cleanly."""
+    db = tmp_path / "retired-triggers.db"
+    store = KapiStore(db)
+    g = store.create_goal(title="t1", objective="o", repo_root=tmp_path, oracle_cmd="true")
+    with store._tx() as conn:
+        conn.execute(
+            """CREATE TRIGGER remember_task AFTER UPDATE OF status ON tasks
+               BEGIN SELECT RAISE(ABORT, 'retired_remember_trigger'); END"""
+        )
+        conn.execute(
+            """CREATE TRIGGER remember_goal_closed AFTER UPDATE OF phase ON goals
+               BEGIN SELECT RAISE(ABORT, 'retired_remember_trigger'); END"""
+        )
+        conn.execute(
+            """CREATE TRIGGER writer40_goals_UPDATE BEFORE UPDATE ON goals
+               WHEN kapi_series_writer() != 40
+               BEGIN SELECT RAISE(ABORT, 'requires Kapi writer 40'); END"""
+        )
+        conn.execute("PRAGMA user_version = 40")
+    reopened = KapiStore(db)
+    with reopened._ro() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == policy.WRITER_VERSION
+        names = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert "remember_task" not in names
+        assert "remember_goal_closed" not in names
+        assert not any(n.startswith("writer40_") for n in names)
+    # Normal goal/task mutations continue working cleanly after trigger detachment!
+    t = reopened.add_task(g["goal_id"], subject="s", description="d")
+    reopened.update_goal_phase(g["goal_id"], expected_revision=reopened.get_goal(g["goal_id"])["revision"], phase="paused")
+    assert reopened.get_task(t["task_id"])["status"] == "pending"
 
 
 def test_collaboration_db_fallback(home, monkeypatch, tmp_path):
@@ -268,47 +303,6 @@ def test_collaboration_db_fallback(home, monkeypatch, tmp_path):
     legacy.parent.mkdir(parents=True)
     legacy.touch()
     assert collab_cli._default_collab_db() == legacy
-
-
-# ---------------------------------------------------------------- persisted values
-
-
-def test_builtin_eval_protocol_accepts_legacy_receipts():
-    from kapi.v3 import learning
-
-    assert learning.BUILTIN_EVAL_PROTOCOL.startswith(_legacy.BUILTIN_EVAL_PROTOCOL_PREFIX)
-    legacy = _legacy.LEGACY_BUILTIN_EVAL_PROTOCOL_PREFIX + "-v3"
-    assert _legacy.is_builtin_eval_protocol(legacy)
-    assert _legacy.is_builtin_eval_protocol(learning.BUILTIN_EVAL_PROTOCOL)
-    assert not _legacy.is_builtin_eval_protocol("other")
-    assert legacy in _legacy.builtin_eval_protocols(learning.BUILTIN_EVAL_PROTOCOL)
-
-
-def test_evolution_runtime_new_and_legacy_digest(tmp_path):
-    candidate = {"id": "c", "method": "recovery", "actions": [], "body": "b", "evidence": ["e"]}
-    new = evolution._compile(candidate)
-    old = evolution._compile(candidate, runtime=_legacy.LEGACY_EVOLUTION_RUNTIME)
-    assert new["files"]["tool.json"]["runtime"] == _legacy.EVOLUTION_RUNTIME
-    assert new["digest"] != old["digest"]
-
-
-def test_evolution_compose_confirms_digest_previewed_before_rename(repo):
-    from test_v42_learning import source
-
-    store, _, _, key = source(repo, budget=0)
-    root = str(repo)
-    plan = evolution.compose(store, root, key)
-    assert plan["files"]["tool.json"]["runtime"] == _legacy.EVOLUTION_RUNTIME
-    counts = {r["field"]: r["target"] for r in plan["files"]["tool.json"]["rules"]}
-    from kapi.v3 import learning
-
-    with store._ro() as conn:
-        _, _, candidate, _ = learning._verified_candidate(conn, root, key)
-    legacy_digest = evolution._compile(candidate, runtime=_legacy.LEGACY_EVOLUTION_RUNTIME)["digest"]
-    out = evolution.compose(store, root, key, facts=counts, expect_digest=legacy_digest)
-    assert out["result"] == "consistent" and out["digest"] == legacy_digest
-    with pytest.raises(ValueError, match="digest_mismatch"):
-        evolution.compose(store, root, key, facts=counts, expect_digest="stale")
 
 
 from test_v3_contracts import repo as repo  # noqa: E402,F401  (fixture)

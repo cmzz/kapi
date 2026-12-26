@@ -13,11 +13,9 @@ from typing import Any
 import pytest
 
 from kapi.v3 import daemon as _daemon
-from kapi.v3 import experience as _experience
 from kapi.v3 import from_spec as _from_spec
 from kapi.v3 import host_driver as _host_driver
 from kapi.v3 import hub as _hub
-from kapi.v3 import learning as _learning
 from kapi.v3 import oracle as _oracle
 from kapi.v3 import router as _router
 from kapi.v3.store import KapiStore
@@ -124,55 +122,24 @@ def _create_seeded_goal(
 
 
 # ---------------------------------------------------------------------------
-# 1. Hot-Path Self-Evolution Gate in daemon.py
+# 1. Self-Evolution Permanently Retired in Kapi v2.0
 # ---------------------------------------------------------------------------
 
 
-def test_self_evolution_hot_path_gate_default_off_and_skips_hooks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("KAPI_ENABLE_SELF_EVOLUTION", raising=False)
-    assert _daemon.self_evolution_hot_path_enabled() is False
+def test_self_evolution_permanently_removed_from_v3(tmp_path: Path) -> None:
+    import importlib
 
-    for falsy in ("", "0", "false", "no", "off", "random"):
-        monkeypatch.setenv("KAPI_ENABLE_SELF_EVOLUTION", falsy)
-        assert _daemon.self_evolution_hot_path_enabled() is False
-
-    for truthy in ("1", "true", "TRUE", "yes", "on"):
-        monkeypatch.setenv("KAPI_ENABLE_SELF_EVOLUTION", truthy)
-        assert _daemon.self_evolution_hot_path_enabled() is True
-
-    # Verify reconcile_goal and run_tick skip learning.drain and audit_repo_experiences when disabled
-    monkeypatch.delenv("KAPI_ENABLE_SELF_EVOLUTION", raising=False)
+    for retired in ("learning", "remember", "experience", "evaluation", "outcomes", "skill_trial", "series"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(f"kapi.v3.{retired}")
+    assert not hasattr(_daemon, "self_evolution_hot_path_enabled")
     repo = _init_repo(tmp_path)
     store = KapiStore(tmp_path / "hotpath.db")
     goal = _create_seeded_goal(store, repo)
     gid = goal["goal_id"]
-    # Pause goal so run_tick returns cleanly after reconcile without calling an external LLM
     store.update_goal_phase(gid, expected_revision=goal["revision"], phase="paused", blocked_code="manual")
-
-    drain_calls: list[Any] = []
-    audit_calls: list[Any] = []
-
-    def spy_drain(*a: Any, **kw: Any) -> None:
-        drain_calls.append((a, kw))
-
-    def spy_audit(*a: Any, **kw: Any) -> None:
-        audit_calls.append((a, kw))
-
-    monkeypatch.setattr(_learning, "drain", spy_drain)
-    monkeypatch.setattr(_experience, "audit_repo_experiences", spy_audit)
-
-    # Trigger an expired auxiliary reservation so reconcile_goal has actions != []
     _daemon.reconcile_goal(store, gid)
     _daemon.run_tick(store, gid)
-    assert drain_calls == []
-    assert audit_calls == []
-
-    # Now opt in via KAPI_ENABLE_SELF_EVOLUTION=1 -> learning.drain MUST be called on run_tick
-    monkeypatch.setenv("KAPI_ENABLE_SELF_EVOLUTION", "1")
-    _daemon.run_tick(store, gid)
-    assert len(drain_calls) == 1
 
 
 # ---------------------------------------------------------------------------

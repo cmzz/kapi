@@ -35,7 +35,6 @@ category: Workflow
   - **联邦决策中心（`kapi hub` / `kapi inbox`）**：运行 `kapi hub --bind 127.0.0.1 --port 8765 --init-token [--all-nodes]` 启动零外依赖决策中心 Web UI，或用 `kapi inbox [--all-nodes] [--json]` 统一查看所有本地仓与在线远端节点的 `NEEDS YOU`（含预算缺口、`facts_digest`、非审批阻塞与 `awaiting_coordinator`）及 `DELIVERED` 交付物；人类审批通过 Hub UI 或 `kapi inbox decide --goal-id "$GOAL_ID" --decision approved|rejected --revision "$REV" --idempotency-key "$KEY"` 路由回权威单写者 SQLite（离线远端节点 Fail-Closed 拒绝写入）。
   - **超薄 Stdio MCP（`kapi mcp`）**：纯 stdlib JSON-RPC 2.0 MCP 服务，严格只暴露 5 个只读/提议工具（`kapi_inbox_list`、`kapi_decision_inspect`、`kapi_goal_status`、`kapi_task_next`、`kapi_task_submit`），**零静默审批权限**。
   - **极速本地真并发与低摩擦验收**：`kapi goal from-spec` 默认 `verifier_review="final"`（中间任务通过确定性 Oracle 后即刻晋升，终验 `final` 阶段执行一次完整跨厂商只读 LLM 复审；仍可用 `--verifier-review milestone|always|off` 覆盖）；`kapi daemon run` 与 `kapi serve` 默认启用本地 4 路异步并发调度器（`--max-goal-workers 4`，可加 `--sync` 回退串行）与独立 Outbox 选择性打扰推送。
-  - **热路径自演化解耦**：调度热路径默认关闭 `remember`/`learning`/`experience` 钩子以消除延迟抖动，需启用自演化实验时显式设置环境变量 `KAPI_ENABLE_SELF_EVOLUTION=1`。
 
 ## 1. 先识别请求
 
@@ -60,16 +59,7 @@ kapi goal create "${args[@]}" --preview
 - 只采用用户授权的预算。`hard` 为默认策略，付费且不能强制硬上限的工具需明确授权 `soft`。软策略会预留并在确认超支后停止，不能确保供应商账单事前封顶。无法计量时保留预留额。
 - 用户确认后，以相同参数和预览返回的摘要执行 `kapi goal create "${args[@]}" --expect-digest "$DIGEST"` 并记录目标标识。如摘要已变，重新展示差异。用户选择现有未绑定兼容目标时，保持其原有口径，不能追认逐项通过。
 
-### 2.1 继续同一产品目标的下一项变更
-
-- 用户要追加或调整承诺时，先从原目标运行 `kapi goal series --host "$HOST" --goal-id "$GOAL_ID"`，查看 `latest` 和累计费用。沿用原仓库与库。先核对已部署版本的 `goal create --help` 中有 `--continue-from`。首个成功接续会升级整个库到 40，先停旧进程、对账和备份。仅查看无需升级。
-- 用最新的已验或已暂停且结清的版本运行 `kapi goal create --host "$HOST" --change "$NEXT" --continue-from "$LATEST" --preview`。展示父提交、有效承诺、退出和改义、非目标、写入范围与剩余额度。判据不兼容时停下说明缺口。不得以 `--parent-goal` 或新建独立目标代替接续。
-- 用户同意后用相同参数把 `--preview` 换成 `--expect-digest "$DIGEST" --request-id "$REQUEST_ID"`。仅当 `preview.series.requires_acceptance` 为真且用户明确同意替换时追加 `--accept-replacements`。后续以返回的新目标 ID 登记和启动。
-- 预测和旧证据仅供参照。终验检查新版完整场景。汇报当前系列时只引用 `series` 顶层 `delivery_sha`，其为空时展示最新版缺口。旧版的通过记录不能用于新版结案。
-
 ## 3. 登记和启动
-
-4.2 首次规划可读取本项目已通过独立验证的建议。仅在实际规划者可确认与目标登记的执行配置完全一致时，调用 `kapi learn plan --repo "$REPO" --goal-id "$GOAL_ID" --profile "$PLANNER"` 并沿用该目标库。只在返回 `offered` 时将正文作为本次规划的参考。未启用、旧版、不匹配或无法核实均沿用原流程。材料不得扩大授权、改变验收口径或传给裁判。不要将正文复制进子任务描述。
 
 用稳定的步骤键逐项执行 `kapi goal add-task --host "$HOST" --goal-id "$GOAL_ID" --task-key "$KEY" --subject "$SUBJECT" --description "$DESC"`。按需追加可重复的 `--scenario`、`--depends-on`、`--write-scope` 或显式 `--optional`。中断后以原键重放，不能随机换键。当前版本可能已经满足要求，允许空计划验现状。
 

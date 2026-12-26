@@ -42,6 +42,4 @@ See the root [INSTALL.md](../../INSTALL.md) (or [INSTALL.zh-CN.md](../../INSTALL
 
 - [Architecture & Dual-Loop Overview](../../docs/architecture.md)
 - [Durable Goal Playbook](commands/kapi-goal.md)
-- [Evidence-Gated Self-Evolution (`kapi learn`)](../../docs/learning.md)
 - [Controlled Collaboration Probes (`kapi collaboration`)](../../docs/collaboration.md)
-- [Version Series & Challenge](../../docs/series.md)

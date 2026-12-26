@@ -12,7 +12,14 @@ from graphlib import TopologicalSorter
 from .. import _legacy
 
 WRITER_VERSION = 32
-SERIES_VERSION = 40
+_LEGACY_SERIES_VERSION = 40
+_RETIRED_CORE_TRIGGERS = (
+    "remember_task",
+    "remember_goal_closed",
+    "remember_revocation",
+    "remember_veto",
+    "remember_late_cost",
+)
 COLUMNS = {
     "goals": {
         "contract_json": "TEXT",
@@ -45,12 +52,25 @@ COLUMNS = {
 }
 
 
+def _detach_retired_triggers(conn: sqlite3.Connection) -> None:
+    """Idempotently detach retired v1.x remember/series triggers from existing user DBs."""
+    for trig in _RETIRED_CORE_TRIGGERS:
+        conn.execute(f'DROP TRIGGER IF EXISTS "{trig}"')
+    conn.execute("DROP INDEX IF EXISTS series_successor")
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'writer40_%'"
+    ).fetchall()
+    for row in rows:
+        conn.execute(f'DROP TRIGGER IF EXISTS "{row[0]}"')
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     # Old processes do not check user_version. A missing connection function
     # makes SQLite reject their DML, including writes to an existing ledger.
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > WRITER_VERSION and version != SERIES_VERSION:
+    if version > WRITER_VERSION and version != _LEGACY_SERIES_VERSION:
         raise RuntimeError("database requires a newer Kapi writer")
+    _detach_retired_triggers(conn)
     for table, columns in COLUMNS.items():
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for name, declaration in columns.items():
@@ -59,13 +79,7 @@ def migrate(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS task_item ON tasks(goal_id,item_key)"
     )
-    _guard_writes(conn, version == SERIES_VERSION)
-
-
-def enable_series(conn: sqlite3.Connection) -> None:
-    """Upgrade in the same transaction as the first committed continuation."""
-    if conn.execute("PRAGMA user_version").fetchone()[0] == WRITER_VERSION:
-        _guard_writes(conn, True)
+    _guard_writes(conn)
 
 
 def _rename_legacy_guard_functions(conn: sqlite3.Connection) -> None:
@@ -87,15 +101,10 @@ def _rename_legacy_guard_functions(conn: sqlite3.Connection) -> None:
         conn.execute(new_sql)
 
 
-def _guard_writes(conn: sqlite3.Connection, series: bool) -> None:
-    version = SERIES_VERSION if series else WRITER_VERSION
-    check = _legacy.SQL_SERIES_FN if series else _legacy.SQL_WRITER_FN
+def _guard_writes(conn: sqlite3.Connection) -> None:
+    version = WRITER_VERSION
+    check = _legacy.SQL_WRITER_FN
     _rename_legacy_guard_functions(conn)
-    if series:
-        # 3.2 parent_goal is only a link. It is neither a succession nor
-        # evidence of shared authority and can legitimately have siblings.
-        conn.execute(f"""CREATE UNIQUE INDEX IF NOT EXISTS series_successor
-            ON goals(parent_goal) WHERE policy_version={SERIES_VERSION}""")
     for table in (
         "goals",
         "tasks",
@@ -107,8 +116,6 @@ def _guard_writes(conn: sqlite3.Connection, series: bool) -> None:
         "events",
     ):
         for op in ("INSERT", "UPDATE", "DELETE"):
-            if series:
-                conn.execute(f"DROP TRIGGER IF EXISTS writer32_{table}_{op}")
             conn.execute(f"""CREATE TRIGGER IF NOT EXISTS writer{version}_{table}_{op}
                 BEFORE {op} ON {table} WHEN {check}() != {version}
                 BEGIN SELECT RAISE(ABORT,'requires Kapi writer {version}'); END""")

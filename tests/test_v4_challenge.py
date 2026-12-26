@@ -8,9 +8,36 @@ import pytest
 from kapi.cli import main
 from kapi.v3 import challenge, contracts
 from kapi.v3.store import KapiStore
-from test_v3_contracts import git, repo as repo
-from test_v3_hosts import cli as cli
-from test_v4_series import root_version
+from test_v3_contracts import SCRIPT, git, repo as repo
+from test_v3_delivery import add, start, tick
+from test_v3_hosts import _create, cli as cli
+
+_EXTRA_NAME = "names/file/unicode"
+
+
+def root_version(cli, repo):
+    call, db = cli
+    judge = SCRIPT.replace('    assert Path("score").read_text() == "10"', "")
+    judge = judge.replace(
+        'if scope == "describe":',
+        f'supported.append("{_EXTRA_NAME}")\nif scope == "describe":',
+    )
+    judge = judge.replace(
+        "valid = label == supported[0] or metric >= 30",
+        "valid = metric >= 30 and (label != supported[0] or metric != 31)",
+    )
+    (repo / "judge.py").write_text(judge)
+    git(repo, "commit", "-am", "pin judge covering planned changes")
+    first = _create(call)
+    store = KapiStore(db)
+    gid = first["goal_id"]
+    add(store, gid, "speed", first["contract"]["scenario_ids"])
+    start(store, gid)
+    tick(store, gid, score=30)
+    tick(store, gid)
+    first = store.get_goal(gid)
+    assert first["phase"] == "verified"
+    return first
 
 
 SCENARIOS = ["compat", "complete", "restore", "stable"]
@@ -92,7 +119,7 @@ def test_cross_host_comparison_preserves_delivery_and_costs(
     store = KapiStore(db)
     ledger = store.list_ledger(gid)
     attempts = store.list_attempts(gid)
-    before = call("series", "--goal-id", gid)
+    before = call("show", "--goal-id", gid)
     preview = call(*args, "--preview", "--host", "codex")
     assert not trace.exists()
     assert preview["preview"]["base_sha"] == base != git(repo, "rev-parse", "HEAD")
@@ -112,8 +139,9 @@ def test_cross_host_comparison_preserves_delivery_and_costs(
     assert result["ok"] is (score == 32)
     assert result["candidate_passed"] is (score == 32)
     assert sorted(trace.read_text().splitlines()) == ["30", str(score)]
-    after = call("series", "--goal-id", gid, "--host", "claude")
-    (record,) = after["versions"][0]["challenges"]
+    after = call("show", "--goal-id", gid, "--host", "claude")
+    challenged_evs = [e["payload"] for e in store.list_events(gid) if e["kind"] == "goal.challenged"]
+    (record,) = challenged_evs
     assert record["host"] == "agy" and record["digest"] == preview["digest"]
     for side in ("base", "candidate"):
         proof = result[side]
@@ -130,8 +158,8 @@ def test_cross_host_comparison_preserves_delivery_and_costs(
         assert sorted(data["still_passing"]) == (
             [compat, stable] if score == 32 else [stable]
         )
-    assert after["delivery_sha"] == base and after["budget"] == before["budget"]
-    assert after["versions"][0]["finals"] == before["versions"][0]["finals"]
+    assert after["summary"]["delivery_sha"] == base and after["budget"] == before["budget"]
+    assert after["goal"]["final"] == before["goal"]["final"]
     assert store.list_goals() == [original]
     assert store.list_ledger(gid) == ledger
     assert store.list_attempts(gid) == attempts
@@ -164,7 +192,7 @@ def test_revoked_delivery_invalidates_preview(cli, comparison):
         actual_usd=9,
         budget_violation=True,
     )
-    assert call("series", "--goal-id", original["goal_id"])["delivery_sha"] is None
+    assert call("show", "--goal-id", original["goal_id"])["summary"]["delivery_sha"] is None
     call(*args, "--expect-digest", digest, failed=True)
     call(*args, "--preview", failed=True)
     assert not trace.exists()
@@ -270,7 +298,7 @@ with log.with_suffix(".paths").open("a") as paths:
 
 
 def test_repeat_compares_verdicts_across_isolated_pairs(cli, repo, comparison):
-    call, _ = cli
+    call, db = cli
     original, args, suite, trace = comparison
     commit_fix(repo, "score", "32")
     vary_judge(suite, 'artifact.write_text(f"private evidence {turn}")')
@@ -282,8 +310,7 @@ def test_repeat_compares_verdicts_across_isolated_pairs(cli, repo, comparison):
     assert result["fixed"] == ["recovery/replay/complete", "recovery/replay/restore"]
     assert trace.read_text().splitlines() == ["30", "32"] * 3
     assert len(set(trace.with_suffix(".paths").read_text().splitlines())) == 6
-    report = call("series", "--goal-id", original["goal_id"], "--host", "claude")
-    (record,) = report["versions"][0]["challenges"]
+    (record,) = [e["payload"] for e in KapiStore(db).list_events(original["goal_id"]) if e["kind"] == "goal.challenged"]
     assert record["repeat"] == result["repeat"] == 3
     assert record["rounds"] == result["rounds"]
     assert len(record["rounds"]) == 3
@@ -303,7 +330,7 @@ def test_repeat_compares_verdicts_across_isolated_pairs(cli, repo, comparison):
 def test_one_unstable_scenario_invalidates_entire_comparison(
     cli, repo, comparison, side, score
 ):
-    call, _ = cli
+    call, db = cli
     original, args, suite, trace = comparison
     commit_fix(repo, "score", "32")
     # On the base side the overall verdict stays false. Check each scenario.
@@ -330,8 +357,7 @@ def test_one_unstable_scenario_invalidates_entire_comparison(
         "still_passing",
         "still_failing",
     }.intersection(result)
-    report = call("series", "--goal-id", original["goal_id"])
-    assert report["versions"][0]["challenges"] == []
+    assert [e for e in KapiStore(db).list_events(original["goal_id"]) if e["kind"] == "goal.challenged"] == []
 
 
 def test_repeat_execution_error_does_not_publish_a_partial_comparison(
@@ -347,6 +373,5 @@ def test_repeat_execution_error_does_not_publish_a_partial_comparison(
     assert result["error"] == "challenge_failed" and result["comparable"] is False
     assert "fixed" not in result and "candidate_passed" not in result
     assert trace.read_text().splitlines() == ["30", "32"] * 2
-    report = call("series", "--goal-id", original["goal_id"])
-    assert report["versions"][0]["challenges"] == []
+    assert [e for e in KapiStore(db).list_events(original["goal_id"]) if e["kind"] == "goal.challenged"] == []
     assert KapiStore(db).list_goals() == [original]
