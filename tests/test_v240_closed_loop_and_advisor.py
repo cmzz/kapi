@@ -144,6 +144,11 @@ def test_final_review_cumulative_diff_and_host_native_remediation_loop(tmp_path:
         )
 
     monkeypatch.setattr(readonly_review, "run_readonly_review", _fake_ro_review)
+    monkeypatch.setattr(
+        router,
+        "check_profile_readiness",
+        lambda p, **kw: {"ready": True, "state": "ready", "detail": "ok"},
+    )
 
     # Promote TWO separate host_native code commits on goal branch
     c1 = host_driver.checkout_task(store, gid, task_id=t1["task_id"], caller_host="claude")
