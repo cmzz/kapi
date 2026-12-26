@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
+from . import contracts as _contracts
 from . import oracle as _oracle
 from . import router as _router
 from .store import ConflictError
@@ -39,34 +40,16 @@ if TYPE_CHECKING:
 
 
 def normalize_scope(raw: str, *, strict: bool = False) -> str:
-    """Canonicalize a declared relative POSIX path scope; return '' for explicit repo wildcard.
-
-    When ``strict=True``, rejects invalid traversal/absolute declarations (such as ``../foo``
-    or ``/etc``) explicitly instead of treating them as wildcards.
-    """
-    if not isinstance(raw, str) or "\0" in raw:
-        raise ValueError(f"invalid_write_scope:{raw!r}")
-    s = raw.strip().replace("\\", "/")
-    if not s:
-        if strict:
-            raise ValueError(f"invalid_write_scope:{raw!r}")
+    """Canonicalize a declared relative POSIX path scope via canonical contracts grammar."""
+    try:
+        prefix, mode = _contracts.canonicalize_scope_rule(raw, strict=strict)
+    except ValueError as exc:
+        raise ValueError(f"invalid_write_scope:{raw!r}") from exc
+    if mode == "repo_wildcard":
         return ""
-    if s in (".", "*", "**"):
-        return ""
-    if s.startswith("/"):
-        if strict:
-            raise ValueError(f"invalid_write_scope:{raw!r}")
-        return ""
-    while s.startswith("./"):
-        s = s[2:]
-    parts = [p for p in s.split("/") if p and p != "."]
-    if any(p == ".." for p in parts):
-        if strict:
-            raise ValueError(f"invalid_write_scope:{raw!r}")
-        return ""
-    if not parts:
-        return ""
-    return "/".join(parts)
+    if mode == "direct_children":
+        return f"{prefix}/*" if prefix else "./*"
+    return prefix
 
 
 def validate_git_path(raw_path: str) -> str:
@@ -86,23 +69,11 @@ def validate_git_path(raw_path: str) -> str:
 
 
 def _single_scopes_overlap(a: str, b: str) -> bool:
-    na = normalize_scope(a)
-    nb = normalize_scope(b)
-    if not na or not nb:
-        return True
-    if na == nb:
-        return True
-    return na.startswith(nb + "/") or nb.startswith(na + "/")
+    return _contracts.scopes_overlap(a, b)
 
 
 def _git_path_in_scopes(git_path: str, scopes: list[str] | tuple[str, ...]) -> bool:
-    for raw in scopes:
-        ns = normalize_scope(raw, strict=True)
-        if not ns:
-            return True
-        if git_path == ns or git_path.startswith(ns + "/"):
-            return True
-    return False
+    return any(_contracts.scope_matches_path(raw, git_path) for raw in scopes)
 
 
 def scopes_disjoint(scopes_a: list[str] | tuple[str, ...], scopes_b: list[str] | tuple[str, ...]) -> bool:
@@ -156,15 +127,24 @@ def check_paths_against_task(
     protected_paths: list[str] | None,
 ) -> None:
     """Enforce task ``write_scopes`` and goal ``protected_paths`` for any goal (contract or not)."""
-    prot = [normalize_scope(p, strict=True) for p in (protected_paths or []) if str(p).strip()]
-    scopes = [s for s in (write_scopes or []) if str(s).strip()]
-    # Validate all declared scopes upfront (rejects '../foo', absolute paths, etc.)
-    for s in scopes:
+    prot_raw: list[str] = []
+    for p in (protected_paths or []):
+        if not isinstance(p, str) or not p.strip():
+            raise ValueError(f"invalid_protected_path:{p!r}")
+        _pf, mode = _contracts.canonicalize_scope_rule(p, strict=True)
+        if mode == "repo_wildcard":
+            raise ValueError(f"invalid_protected_path:{p!r}")
+        prot_raw.append(p)
+    scopes: list[str] = []
+    for s in (write_scopes or []):
+        if not isinstance(s, str) or not s.strip():
+            raise ValueError(f"invalid_write_scope:{s!r}")
         normalize_scope(s, strict=True)
+        scopes.append(s)
     for raw_p in paths:
         gp = validate_git_path(raw_p)
-        for npp in prot:
-            if npp and (gp == npp or gp.startswith(npp + "/")):
+        for p in prot_raw:
+            if _contracts.scope_matches_path(p, gp):
                 raise ValueError(f"protected_path_violation:{gp}")
         if scopes and not _git_path_in_scopes(gp, scopes):
             raise ValueError(f"write_scope_violation:{gp}")
@@ -687,6 +667,8 @@ def verify_and_promote_rebased_candidate(
 
         # Run cross-vendor Evidence Review when required (matching daemon.reconcile_goal).
         if passed and daemon._should_run_evidence_review(store, goal, task["task_id"], receipt_obj):
+            # Renew verification lease after long Oracle execution so review never races lease expiry
+            store.renew_verification_lease(aid, vtoken, extend_sec=600.0)
             if store.get_attempt(aid).get("oracle_receipt") is None:
                 store.record_oracle_receipt(attempt_id=aid, receipt=receipt_dict, verify_token=vtoken)
             try:
@@ -727,6 +709,9 @@ def verify_and_promote_rebased_candidate(
             store.record_oracle_receipt(attempt_id=aid, receipt=receipt_dict, verify_token=vtoken)
 
         can_retry_rebase = passed and (_round + 1 < max(1, int(max_rebase_retries)))
+        import inspect as _inspect
+
+        _pfn_kw = {"verify_token": vtoken} if "verify_token" in _inspect.signature(promote_fn).parameters else {}
         try:
             fin, synced = promote_fn(
                 store=store,
@@ -741,6 +726,7 @@ def verify_and_promote_rebased_candidate(
                 rejection_reason=rej,
                 use_worktree=True,
                 retry_on_base_advance=can_retry_rebase,
+                **_pfn_kw,
             )
         except ConflictError as exc:
             if "merge_queue_base_advanced" in str(exc) and can_retry_rebase:
@@ -793,6 +779,7 @@ def verify_and_promote_rebased_candidate(
                     use_worktree=True,
                     override_reject_reason=rej if rev_status == "reject" else None,
                     retry_on_base_advance=can_retry_rebase,
+                    **_pfn_kw,
                 )
             except ConflictError as exc2:
                 if "merge_queue_base_advanced" in str(exc2) and can_retry_rebase:

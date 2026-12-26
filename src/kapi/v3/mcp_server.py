@@ -38,9 +38,7 @@ SERVER_NAME = "kapi-mcp"
 MAX_TOOL_OUTPUT_CHARS = 12_000
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 
-HUMAN_APPROVAL_POLICY = (
-    "Approvals MUST be executed by a human in `kapi hub` or `kapi inbox decide`, never via MCP."
-)
+HUMAN_APPROVAL_POLICY = ("Approvals MUST be executed by a human in `kapi hub` or `kapi inbox decide`, never via MCP.")
 
 # JSON-RPC 2.0 standard error codes
 _ERR_PARSE = -32700
@@ -54,16 +52,10 @@ _ERR_INTERNAL = -32603
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "kapi_inbox_list",
-        "description": (
-            "List prioritized Kapi human inbox items (approvals, blockers, deliverables) "
-            "across local/remote stores. Read-only."
-        ),
+        "description": ("List prioritized Kapi human inbox items (approvals, blockers, deliverables) " "across local/remote stores. Read-only."),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "include_remote": {"type": "boolean", "default": True},
-                "include_delivered": {"type": "boolean", "default": True},
-            },
+            "properties": {"include_remote": {"type": "boolean", "default": True}, "include_delivered": {"type": "boolean", "default": True}},
             "additionalProperties": False,
         },
     },
@@ -75,30 +67,20 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "item_id": {"type": "string"},
-                "include_remote": {"type": "boolean", "default": True},
-            },
+            "properties": {"item_id": {"type": "string"}, "include_remote": {"type": "boolean", "default": True}},
             "required": ["item_id"],
             "additionalProperties": False,
         },
     },
     {
         "name": "kapi_goal_status",
-        "description": (
-            "Return authoritative Kapi goal digest (phase, budget, acceptance, tasks) "
-            "plus parallel wave/ready summary."
-        ),
+        "description": ("Return authoritative Kapi goal digest (phase, budget, acceptance, tasks) " "plus parallel wave/ready summary."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "goal_id": {"type": "string"},
                 "db_path": {"type": "string"},
-                "format": {
-                    "type": "string",
-                    "enum": ["json", "markdown"],
-                    "default": "json",
-                },
+                "format": {"type": "string", "enum": ["json", "markdown"], "default": "json"},
                 "since": {"type": "string"},
             },
             "required": ["goal_id"],
@@ -107,17 +89,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "kapi_task_next",
-        "description": (
-            "List DAG-ready selectable tasks (respecting max_concurrency and disjoint "
-            "write_scopes) and blocked ready tasks."
-        ),
+        "description": ("List DAG-ready selectable tasks (respecting max_concurrency and disjoint " "write_scopes) and blocked ready tasks."),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "goal_id": {"type": "string"},
-                "db_path": {"type": "string"},
-                "max_count": {"type": "integer", "minimum": 1},
-            },
+            "properties": {"goal_id": {"type": "string"}, "db_path": {"type": "string"}, "max_count": {"type": "integer", "minimum": 1}},
             "required": ["goal_id"],
             "additionalProperties": False,
         },
@@ -131,12 +106,7 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "goal_id": {"type": "string"},
-                "attempt_id": {"type": "string"},
-                "lease_token": {"type": "string"},
-                "db_path": {"type": "string"},
-            },
+            "properties": {"goal_id": {"type": "string"}, "attempt_id": {"type": "string"}, "lease_token": {"type": "string"}, "db_path": {"type": "string"}},
             "required": ["goal_id", "attempt_id", "lease_token"],
             "additionalProperties": False,
         },
@@ -202,15 +172,7 @@ def _jsonrpc_error(
 
 
 def _tool_text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
-    return {
-        "content": [
-            {
-                "type": "text",
-                "text": truncate_tool_output(text, MAX_TOOL_OUTPUT_CHARS),
-            }
-        ],
-        "isError": is_error,
-    }
+    return {"content": [{"type": "text", "text": truncate_tool_output(text, MAX_TOOL_OUTPUT_CHARS)}], "isError": is_error}
 
 
 def _tool_json_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
@@ -299,17 +261,11 @@ def _call_with_supported_kwargs(
     except (TypeError, ValueError):
         return fn(**candidate_kwargs), set(candidate_kwargs.keys())
 
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     if accepts_var_kw:
         accepted = {k: v for k, v in candidate_kwargs.items() if v is not None}
     else:
-        accepted = {
-            k: v
-            for k, v in candidate_kwargs.items()
-            if k in sig.parameters and (v is not None or sig.parameters[k].default is None)
-        }
+        accepted = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters and (v is not None or sig.parameters[k].default is None)}
     return fn(**accepted), set(accepted.keys())
 
 
@@ -328,13 +284,7 @@ def _fallback_collect_inbox(
     items: list[dict[str, Any]] = []
     counts = {"needs_you": 0, "delivered": 0, "running": 0, "waiting_auto": 0}
     if not resolved.is_file():
-        return {
-            "ok": True,
-            "items": items,
-            "counts": counts,
-            "node_health": {"local": "online"},
-            "fallback": True,
-        }
+        return {"ok": True, "items": items, "counts": counts, "node_health": {"local": "online"}, "fallback": True}
 
     store = KapiStore(resolved)
     for goal in store.list_goals():
@@ -388,12 +338,7 @@ def _fallback_collect_inbox(
                 )
                 counts["needs_you"] += 1
         elif phase in ("needs_human", "paused", "paused_budget"):
-            facts = {
-                "goal_id": gid,
-                "goal_revision": goal["revision"],
-                "phase": phase,
-                "blocked_code": goal.get("blocked_code"),
-            }
+            facts = {"goal_id": gid, "goal_revision": goal["revision"], "phase": phase, "blocked_code": goal.get("blocked_code")}
             items.append(
                 {
                     "item_id": f"blocker:{gid}",
@@ -438,13 +383,7 @@ def _fallback_collect_inbox(
 
     priority_rank = {"P0": 0, "P1": 1, "P2": 2}
     items.sort(key=lambda it: (priority_rank.get(str(it.get("priority")), 9), float(it.get("created_at") or 0.0)))
-    return {
-        "ok": True,
-        "items": items,
-        "counts": counts,
-        "node_health": {"local": "online"},
-        "fallback": True,
-    }
+    return {"ok": True, "items": items, "counts": counts, "node_health": {"local": "online"}, "fallback": True}
 
 
 def _collect_inbox(
@@ -566,12 +505,7 @@ def _tool_decision_inspect(
     item = _find_inbox_item(inbox.get("items") or [], item_id)
     if item is None:
         return _tool_json_result(
-            {
-                "ok": False,
-                "error": "decision_not_found",
-                "item_id": item_id,
-                "human_approval_policy": HUMAN_APPROVAL_POLICY,
-            },
+            {"ok": False, "error": "decision_not_found", "item_id": item_id, "human_approval_policy": HUMAN_APPROVAL_POLICY},
             is_error=True,
         )
 
@@ -622,12 +556,7 @@ def _tool_decision_inspect(
             parts.extend(["--node", node_val])
         if isinstance(facts_digest, str) and facts_digest.strip():
             parts.extend(["--facts-digest", facts_digest.strip()])
-        if (
-            include_budget
-            and isinstance(suggested_add_usd, (int, float))
-            and not isinstance(suggested_add_usd, bool)
-            and suggested_add_usd > 0
-        ):
+        if (include_budget and isinstance(suggested_add_usd, (int, float)) and not isinstance(suggested_add_usd, bool) and suggested_add_usd > 0):
             parts.extend(["--add-total-budget-usd", str(suggested_add_usd)])
         return " ".join(shlex.quote(p) for p in parts)
 
@@ -651,10 +580,7 @@ def _tool_decision_inspect(
     if not is_delivered and not norm_actions:
         norm_actions = ["approved", "rejected"] if has_approval_id else ["resume", "retry_failed"]
 
-    cli_commands = {
-        act: _build_cli_cmd(act, include_budget=(act in ("approved", "resume", "retry_failed")))
-        for act in norm_actions
-    }
+    cli_commands = {act: _build_cli_cmd(act, include_budget=(act in ("approved", "resume", "retry_failed"))) for act in norm_actions}
     cli_approve = cli_commands.get("approved") or cli_commands.get("resume")
     cli_reject = cli_commands.get("rejected") or cli_commands.get("pause")
 
@@ -719,10 +645,7 @@ def _tool_goal_status(
 
     resolved_db = _resolve_db_path(arg_db, db_path)
     if not resolved_db.is_file():
-        return _tool_json_result(
-            {"ok": False, "error": "db_not_found", "db_path": str(resolved_db)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
 
     store = KapiStore(resolved_db)
     try:
@@ -743,33 +666,17 @@ def _tool_goal_status(
                     ),
                 ]
                 for task in sel:
-                    wave_lines.append(
-                        f"- Selectable `{task['task_id']}`: {task['subject']} "
-                        f"(scopes: `{', '.join(task.get('write_scopes') or [])}`)"
-                    )
+                    wave_lines.append(f"- Selectable `{task['task_id']}`: {task['subject']} " f"(scopes: `{', '.join(task.get('write_scopes') or [])}`)")
                 for b in blk:
-                    wave_lines.append(
-                        f"- Blocked `{b.get('task_id')}`: {b.get('reason') or b.get('blocked_reason') or 'scope/concurrency'}"
-                    )
+                    wave_lines.append(f"- Blocked `{b.get('task_id')}`: {b.get('reason') or b.get('blocked_reason') or 'scope/concurrency'}")
                 md = md.rstrip() + "\n" + "\n".join(wave_lines) + "\n"
             return _tool_text_result(md, is_error=False)
 
         digest_data = _digest.build_incremental_digest(store, goal_id, since=since)
     except NotFoundError as exc:
-        return _tool_json_result(
-            {"ok": False, "error": "goal_not_found", "goal_id": goal_id, "detail": str(exc)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "goal_not_found", "goal_id": goal_id, "detail": str(exc)}, is_error=True)
 
-    return _tool_json_result(
-        {
-            "ok": True,
-            "goal_id": goal_id,
-            "digest": digest_data,
-            "parallel_wave": parallel_wave,
-        },
-        is_error=False,
-    )
+    return _tool_json_result({"ok": True, "goal_id": goal_id, "digest": digest_data, "parallel_wave": parallel_wave}, is_error=False)
 
 
 def _tool_task_next(
@@ -784,24 +691,15 @@ def _tool_task_next(
 
     resolved_db = _resolve_db_path(arg_db, db_path)
     if not resolved_db.is_file():
-        return _tool_json_result(
-            {"ok": False, "error": "db_not_found", "db_path": str(resolved_db)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
 
     store = KapiStore(resolved_db)
     try:
         ready = _host_driver.list_ready_tasks(store, goal_id, max_count=max_count)
     except NotFoundError as exc:
-        return _tool_json_result(
-            {"ok": False, "error": "goal_not_found", "goal_id": goal_id, "detail": str(exc)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "goal_not_found", "goal_id": goal_id, "detail": str(exc)}, is_error=True)
     except (ConflictError, ValueError) as exc:
-        return _tool_json_result(
-            {"ok": False, "error": "task_next_failed", "goal_id": goal_id, "detail": str(exc)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "task_next_failed", "goal_id": goal_id, "detail": str(exc)}, is_error=True)
     return _tool_json_result(ready, is_error=False)
 
 
@@ -818,24 +716,15 @@ def _tool_task_submit(
 
     resolved_db = _resolve_db_path(arg_db, db_path)
     if not resolved_db.is_file():
-        return _tool_json_result(
-            {"ok": False, "error": "db_not_found", "db_path": str(resolved_db)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
 
     store = KapiStore(resolved_db)
     try:
         res = _host_driver.submit_attempt(store, goal_id, attempt_id, lease_token)
     except NotFoundError as exc:
-        return _tool_json_result(
-            {"ok": False, "error": "not_found", "goal_id": goal_id, "attempt_id": attempt_id, "detail": str(exc)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "not_found", "goal_id": goal_id, "attempt_id": attempt_id, "detail": str(exc)}, is_error=True)
     except (ConflictError, ValueError) as exc:
-        return _tool_json_result(
-            {"ok": False, "error": "conflict", "goal_id": goal_id, "attempt_id": attempt_id, "detail": str(exc)},
-            is_error=True,
-        )
+        return _tool_json_result({"ok": False, "error": "conflict", "goal_id": goal_id, "attempt_id": attempt_id, "detail": str(exc)}, is_error=True)
 
     # Normalize status & next_ready_tasks even on early seal/scratch rejections.
     status = res.get("attempt_status")
@@ -910,10 +799,7 @@ def handle_jsonrpc_message(
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                "instructions": (
-                    "Ultra-thin Kapi read/propose MCP bridge (5 tools). "
-                    + HUMAN_APPROVAL_POLICY
-                ),
+                "instructions": ("Ultra-thin Kapi read/propose MCP bridge (5 tools). " + HUMAN_APPROVAL_POLICY),
             },
         )
 
@@ -937,12 +823,7 @@ def handle_jsonrpc_message(
                 req_id,
                 _ERR_METHOD_NOT_FOUND,
                 f"tool_not_found_or_forbidden: {tool_name}",
-                data={
-                    "error": "tool_not_found_or_forbidden",
-                    "tool": tool_name,
-                    "allowed_tools": [t["name"] for t in TOOLS],
-                    "policy": HUMAN_APPROVAL_POLICY,
-                },
+                data={"error": "tool_not_found_or_forbidden", "tool": tool_name, "allowed_tools": [t["name"] for t in TOOLS], "policy": HUMAN_APPROVAL_POLICY},
             )
 
         raw_args = params.get("arguments")
@@ -955,21 +836,9 @@ def handle_jsonrpc_message(
 
         try:
             if tool_name == "kapi_inbox_list":
-                res = _tool_inbox_list(
-                    arguments,
-                    db_path=db_path,
-                    registry_path=registry_path,
-                    nodes_path=nodes_path,
-                    inbox_provider=inbox_provider,
-                )
+                res = _tool_inbox_list(arguments, db_path=db_path, registry_path=registry_path, nodes_path=nodes_path, inbox_provider=inbox_provider)
             elif tool_name == "kapi_decision_inspect":
-                res = _tool_decision_inspect(
-                    arguments,
-                    db_path=db_path,
-                    registry_path=registry_path,
-                    nodes_path=nodes_path,
-                    inbox_provider=inbox_provider,
-                )
+                res = _tool_decision_inspect(arguments, db_path=db_path, registry_path=registry_path, nodes_path=nodes_path, inbox_provider=inbox_provider)
             elif tool_name == "kapi_goal_status":
                 res = _tool_goal_status(arguments, db_path=db_path)
             elif tool_name == "kapi_task_next":
@@ -977,11 +846,7 @@ def handle_jsonrpc_message(
             elif tool_name == "kapi_task_submit":
                 res = _tool_task_submit(arguments, db_path=db_path)
             else:  # pragma: no cover - guarded by _ALLOWED_TOOL_NAMES
-                return _jsonrpc_error(
-                    req_id,
-                    _ERR_METHOD_NOT_FOUND,
-                    f"tool_not_found_or_forbidden: {tool_name}",
-                )
+                return _jsonrpc_error(req_id, _ERR_METHOD_NOT_FOUND, f"tool_not_found_or_forbidden: {tool_name}")
         except _InvalidParamsError as exc:
             return _jsonrpc_error(req_id, _ERR_INVALID_PARAMS, str(exc))
         except Exception as exc:  # pragma: no cover - defensive runtime boundary
@@ -1053,11 +918,7 @@ def _read_next_raw_message(stream: Any) -> tuple[str | None, str | None]:
                 hdr_len = len(hdr_line) if hdr_is_bytes else len(hdr_line.encode("utf-8"))
                 if hdr_len > 8192 or (hdr_len == 8192 and not (hdr_line.endswith(b"\n") if hdr_is_bytes else hdr_line.endswith("\n"))):
                     return None, "Content-Length header line exceeds 8192 bytes"
-                hdr_text = (
-                    hdr_line.decode("utf-8", errors="replace")
-                    if isinstance(hdr_line, (bytes, bytearray))
-                    else hdr_line
-                )
+                hdr_text = (hdr_line.decode("utf-8", errors="replace") if isinstance(hdr_line, (bytes, bytearray)) else hdr_line)
                 if hdr_text.strip() == "":
                     break
                 cur_line = hdr_text.strip()
@@ -1114,10 +975,7 @@ def serve_stdio(
         raw_msg, frame_err = _read_next_raw_message(in_stream)
         if frame_err is not None:
             print(f"[kapi-mcp] framing error: {frame_err}", file=sys.stderr)
-            _write_jsonrpc_line(
-                out_stream,
-                _jsonrpc_error(None, _ERR_PARSE, f"Parse error: {frame_err}"),
-            )
+            _write_jsonrpc_line(out_stream, _jsonrpc_error(None, _ERR_PARSE, f"Parse error: {frame_err}"))
             continue
         if raw_msg is None:
             return 0
@@ -1126,20 +984,11 @@ def serve_stdio(
             parsed = json.loads(raw_msg)
         except json.JSONDecodeError as exc:
             print(f"[kapi-mcp] JSON parse error: {exc}", file=sys.stderr)
-            _write_jsonrpc_line(
-                out_stream,
-                _jsonrpc_error(None, _ERR_PARSE, f"Parse error: {exc.msg}"),
-            )
+            _write_jsonrpc_line(out_stream, _jsonrpc_error(None, _ERR_PARSE, f"Parse error: {exc.msg}"))
             continue
 
         try:
-            response = handle_jsonrpc_message(
-                parsed,
-                db_path=db_path,
-                registry_path=registry_path,
-                nodes_path=nodes_path,
-                inbox_provider=inbox_provider,
-            )
+            response = handle_jsonrpc_message(parsed, db_path=db_path, registry_path=registry_path, nodes_path=nodes_path, inbox_provider=inbox_provider)
         except Exception as exc:  # pragma: no cover - defensive boundary
             print(f"[kapi-mcp] unhandled server error: {exc}", file=sys.stderr)
             req_id = parsed.get("id") if isinstance(parsed, dict) else None

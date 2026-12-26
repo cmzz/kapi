@@ -617,15 +617,45 @@ def _create_attempt_worktree(
     return wt_path, attempt_branch, actual_sha
 
 
+def _is_safe_managed_worktree(repo_root: Path, wt_path: Path) -> bool:
+    """Verify ``wt_path`` is a Kapi-managed worktree path, never a symlink or user repo root."""
+    if wt_path.is_symlink():
+        return False
+    try:
+        wt_res = wt_path.resolve()
+        repo_res = repo_root.resolve()
+    except OSError:
+        return False
+    if wt_res == repo_res or repo_res.is_relative_to(wt_res):
+        return False
+    managed_root = (_legacy.home_dir() / "v3-worktrees").resolve()
+    if wt_res != managed_root and wt_res.is_relative_to(managed_root):
+        return True
+    # Also allow explicitly named Kapi attempt/warm-task worktrees under custom worktree_base (e.g. pytest tmp_path)
+    return wt_res.name.startswith(("att-", "task-", "checkout")) and wt_res.parent.name.startswith(("goal-", "kapi-verify-", "wts"))
+
+
 def _cleanup_worktree(
     repo_root: Path, wt_path: Path | None, attempt_branch: str | None = None
 ) -> None:
-    if wt_path is not None and wt_path.exists():
+    if wt_path is not None and (wt_path.exists() or wt_path.is_symlink()):
+        if not _is_safe_managed_worktree(repo_root, wt_path):
+            return
         _git(["worktree", "remove", "--force", str(wt_path)], repo_root)
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
+        if wt_path.exists() and _is_safe_managed_worktree(repo_root, wt_path):
+            _destroy_scratch_dir(wt_path)
             _git(["worktree", "prune"], repo_root)
-    if attempt_branch:
+        # Always prune empty goal-<id> parent dir inside managed v3-worktrees root
+        try:
+            managed_root = (_legacy.home_dir() / "v3-worktrees").resolve()
+            parent = wt_path.parent
+            if parent.is_dir() and not parent.is_symlink():
+                p_res = parent.resolve()
+                if p_res != managed_root and p_res.is_relative_to(managed_root) and not any(p_res.iterdir()):
+                    p_res.rmdir()
+        except OSError:
+            pass
+    if attempt_branch and attempt_branch.startswith("kapi-v3/"):
         _git(["branch", "-D", attempt_branch], repo_root)
 
 
@@ -1143,6 +1173,7 @@ def _reconcile_goal_branch_locked(
                     receipt=rec,
                     rejection_reason=rec.get("rejection_reason"),
                     override_reject_reason=override_rej,
+                    allow_diverged_rejection=True,
                 )
             except ConflictError as exc:
                 if "milestone_evidence_review_required" not in str(exc):
@@ -1233,6 +1264,7 @@ def _promote_and_finalize(
     use_worktree: bool = True,
     override_reject_reason: str | None = None,
     retry_on_base_advance: bool = False,
+    verify_token: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Serialized (per-goal flock + thread lock) Git CAS promotion + SQLite finalization."""
     with _goal_git_lock(store, goal_id):
@@ -1258,6 +1290,12 @@ def _promote_and_finalize(
         if _goal_preserves_inflight_candidates(fresh_goal) and fresh_att["status"] in ("committed", "verifying"):
             # Preserve already-paid candidate during paused_budget / verifier_review_unavailable instead of rejecting it
             return fresh_att, False
+        if (
+            verify_token is not None
+            and fresh_att["status"] == "verifying"
+            and fresh_att.get("lease_token") != verify_token
+        ):
+            raise ConflictError(f"verification_lease_lost: attempt {attempt_id} verify_token mismatch")
         gbranch = fresh_goal["goal_branch"]
 
         can_promote = (
@@ -1356,6 +1394,10 @@ def _promote_and_finalize(
                 if retry_on_base_advance and fresh_att.get("base_commit") and local_old != fresh_att["base_commit"]:
                     raise ConflictError("merge_queue_base_advanced")
                 old_sha = store.record_promote_intent(attempt_id, local_old)
+            if verify_token is not None:
+                pre_cas_att = store.get_attempt(attempt_id)
+                if pre_cas_att["status"] == "verifying" and pre_cas_att.get("lease_token") != verify_token:
+                    raise ConflictError(f"verification_lease_lost: attempt {attempt_id} before git CAS")
             st = _promote_to_goal_branch_status(
                 repo_root, gbranch, cand_sha, expected_old_sha=old_sha
             )
@@ -1374,6 +1416,8 @@ def _promote_and_finalize(
             receipt=receipt,
             rejection_reason=rejection_reason,
             override_reject_reason=override_rej,
+            allow_diverged_rejection=True,
+            expected_verify_token=verify_token,
         )
 
         persisted_old = finalized.get("promote_old_sha") or old_sha
@@ -1394,7 +1438,15 @@ def _promote_and_finalize(
         if finalized.get("status") == "verified" and persisted_old:
             store.clear_promote_intent(attempt_id)
 
-        return finalized, (git_promoted if can_promote else True)
+        result_ok = git_promoted if can_promote else True
+    try:
+        if store.get_goal(goal_id)["phase"] in ("verified", "aborted"):
+            from . import gc as _gc
+
+            _gc.retire_goal_resources(store, goal_id, reason="goal_terminal")
+    except Exception:
+        pass
+    return finalized, result_ok
 
 
 def _best_checkpoint_sha(store: KapiStore, goal_id: str) -> str | None:
@@ -1483,9 +1535,16 @@ def reconcile_goal(
         goal = store.get_goal(goal_id)
 
         # Fault Point 3: Oracle already produced a receipt before crash.
-        # While paused_budget, preserve already-paid candidates awaiting human budget approval!
+        # Only reclaim AFTER the verification lease has expired so we never race an active verifier/reviewer!
         if status == "verifying" and att["oracle_receipt"] is not None:
             if _goal_preserves_inflight_candidates(goal):
+                continue
+            if str(att.get("lease_token") or "").startswith("vlease-") and float(att.get("lease_expires_at") or 0.0) > now:
+                actions.append({"attempt_id": aid, "reconciled": "fault_point_3_lease_active"})
+                continue
+            vtoken_fp3 = store.claim_verifying_review_lease(aid, now_ts=now)
+            if vtoken_fp3 is None:
+                actions.append({"attempt_id": aid, "reconciled": "fault_point_3_review_inflight"})
                 continue
             receipt = att["oracle_receipt"]
             cand_sha = att.get("candidate_commit") or ""
@@ -1506,14 +1565,11 @@ def reconcile_goal(
                     receipt=receipt,
                     rejection_reason=fp3_rej,
                     use_worktree=True,
+                    verify_token=vtoken_fp3,
                 )
             except ConflictError as exc:
                 if "milestone_evidence_review_required" not in str(exc):
                     raise
-                vtoken_fp3 = store.claim_verifying_review_lease(aid, now_ts=now)
-                if vtoken_fp3 is None:
-                    actions.append({"attempt_id": aid, "reconciled": "fault_point_3_review_inflight"})
-                    continue
                 try:
                     ver_prof = _resolve_review_verifier(goal, att, profiles)
                 except _router.RouterError as r_exc:
@@ -1572,6 +1628,7 @@ def reconcile_goal(
                     rejection_reason=fp3_rej,
                     use_worktree=True,
                     override_reject_reason=fp3_rej if rev_status == "reject" else None,
+                    verify_token=vtoken_fp3,
                 )
             if fin["status"] in ("verified", "rejected", "failed", "timed_out"):
                 terminal_transitioned = True
@@ -1588,12 +1645,26 @@ def reconcile_goal(
                 return {"goal_id": goal_id, "actions": actions, "branch_clean": False}
             continue
 
-        # Expired verification claim without receipt -> reclaim back to committed
+        # Expired verification claim without receipt -> bounded reclaim back to committed (or fail on exhaustion)
         if status == "verifying" and att["oracle_receipt"] is None and float(att["lease_expires_at"]) <= now:
+            next_reclaim = store.count_verifying_reclaims(goal_id, aid) + 1
+            if next_reclaim >= 3:
+                failed = store.fail_exhausted_verification(aid, reason="verifying_timeout_exhausted", now_ts=now)
+                if failed is not None and failed.get("status") == "failed":
+                    terminal_transitioned = True
+                    if att.get("worktree_path") and not store.is_worktree_locked(aid):
+                        _cleanup_worktree(repo_root, Path(att["worktree_path"]), att.get("attempt_branch"))
+                    actions.append({"attempt_id": aid, "reconciled": "failed_verifying_timeout_exhausted"})
+                continue
             if store.reclaim_expired_verification(aid, now_ts=now):
+                with store._tx() as conn:
+                    store._append_event(
+                        conn, goal_id, "attempt.verifying_reclaimed",
+                        {"attempt_id": aid, "task_id": att["task_id"], "reclaim_count": next_reclaim},
+                    )
                 status = "committed"
                 att = store.get_attempt(aid)
-                actions.append({"attempt_id": aid, "reconciled": "reclaimed_expired_verification"})
+                actions.append({"attempt_id": aid, "reconciled": "reclaimed_expired_verification", "reclaim_count": next_reclaim})
 
         # Successful worker, transient Git failure. Recover before ordinary lease expiry.
         if status == "running" and att.get("seal_json"):
@@ -1913,10 +1984,12 @@ def reconcile_goal(
                     receipt=receipt_dict,
                     rejection_reason=rej_reason,
                     use_worktree=True,
+                    verify_token=vtoken,
                 )
             except ConflictError as exc:
                 if "milestone_evidence_review_required" not in str(exc):
                     raise
+                store.renew_verification_lease(aid, vtoken, extend_sec=600.0)
                 try:
                     ver_prof = _resolve_review_verifier(goal, att, profiles)
                 except _router.RouterError as r_exc:
@@ -1961,6 +2034,7 @@ def reconcile_goal(
                     rejection_reason=rej_reason,
                     use_worktree=True,
                     override_reject_reason=rej_reason if rev_status == "reject" else None,
+                    verify_token=vtoken,
                 )
             if fin["status"] in ("verified", "rejected", "failed", "timed_out"):
                 terminal_transitioned = True
@@ -2607,9 +2681,32 @@ def _try_autonomous_replan(
     if _role_changed(goal,"planner",profile):
         return {"ok":False,"goal_id":goal["goal_id"],"action":"config_error","error":"planner_profile_changed"}
     if goal.get("contract") and not _router.supports_tool_free(profile):
-        store.update_goal_phase(goal["goal_id"], expected_revision=goal["revision"],phase="needs_human",
-            blocked_code="planner_unavailable",blocked_message="No authorized tool-free planner")
-        return {"ok": True,"goal_id":goal["goal_id"],"action":"needs_human","reason":"planner_unavailable"}
+        rejected_final = next(
+            (
+                a for a in reversed(store.list_attempts(goal["goal_id"]))
+                if a.get("status") in ("rejected", "failed")
+                and (
+                    (a.get("evidence_review") or {}).get("status") == "reject"
+                    or a.get("rejection_reason") == "readonly_review_blocking_findings"
+                )
+            ),
+            None,
+        )
+        if rejected_final is not None:
+            aid = rejected_final["attempt_id"]
+            bcode = "final_review_remediation_required"
+            bmsg = (
+                f"Independent review rejected {aid}; attach a remediation task via "
+                f"`kapi task add-remediation --goal-id {goal['goal_id']} --from-attempt {aid} --subject ... --description ...`"
+            )
+        else:
+            bcode = "planner_unavailable"
+            bmsg = "No authorized tool-free planner"
+        store.update_goal_phase(
+            goal["goal_id"], expected_revision=goal["revision"], phase="needs_human",
+            blocked_code=bcode, blocked_message=bmsg,
+        )
+        return {"ok": True, "goal_id": goal["goal_id"], "action": "needs_human", "reason": bcode}
     goal_id = goal["goal_id"]
     pre_revision = int(goal["revision"])
     if int(goal["rounds_completed"]) >= int(goal["max_rounds"]):
@@ -4702,10 +4799,12 @@ def run_tick(
                 receipt=receipt_dict,
                 rejection_reason=rej_reason,
                 use_worktree=use_worktree,
+                verify_token=vtoken,
             )
         except ConflictError as exc:
             if "milestone_evidence_review_required" not in str(exc):
                 raise
+            store.renew_verification_lease(aid, vtoken, extend_sec=600.0)
             rev_status, rev_reason, rev_meta = _run_independent_evidence_review(
                 store=store,
                 goal=goal,
@@ -4744,6 +4843,7 @@ def run_tick(
                 rejection_reason=rej_reason,
                 use_worktree=use_worktree,
                 override_reject_reason=rej_reason if rev_status == "reject" else None,
+                verify_token=vtoken,
             )
 
         if finalized.get("promoted"):

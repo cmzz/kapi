@@ -127,14 +127,7 @@ def resolve_exec_usage_source_for_store(res: Any, *, actual_usd: Any = None) -> 
     if bool(getattr(res, "uncertain", False)) or exec_result_has_invalid_usage_source(res, actual_usd=act):
         return "reserved"
     if raw_us == "":
-        if (
-            (not disp)
-            and act is not None
-            and not isinstance(act, bool)
-            and isinstance(act, (int, float))
-            and math.isfinite(float(act))
-            and float(act) == 0.0
-        ):
+        if ((not disp) and act is not None and not isinstance(act, bool) and isinstance(act, (int, float)) and math.isfinite(float(act)) and float(act) == 0.0):
             return ""
         return None
     return str(raw_us)
@@ -382,14 +375,7 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
         cli_args=("run", "--format", "json"),
         input_usd_per_1m=0.50,
         output_usd_per_1m=2.00,
-        passthrough_env=(
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "DEEPSEEK_API_KEY",
-            "DASHSCOPE_API_KEY",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-        ),
+        passthrough_env=("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "XDG_CONFIG_HOME", "XDG_DATA_HOME"),
     ),
     "dsh": ModelProfile(
         name="dsh",
@@ -426,12 +412,7 @@ def load_profiles(config_path: Path | None = None) -> dict[str, ModelProfile]:
     if config_path is not None:
         candidates.append(config_path)
     else:
-        candidates.extend(
-            [
-                _legacy.project_dir(Path.cwd()) / "v3-router.toml",
-                _legacy.user_config_dir() / "v3-router.toml",
-            ]
-        )
+        candidates.extend([_legacy.project_dir(Path.cwd()) / "v3-router.toml", _legacy.user_config_dir() / "v3-router.toml"])
     for path in candidates:
         if not path.is_file():
             continue
@@ -493,18 +474,7 @@ def _is_valid_http_url(url: str) -> bool:
 
 _AGGREGATOR_VENDORS = {"opencode", "aider", "qoder", "t3", "cursor"}
 
-_KNOWN_CANONICAL_VENDORS = {
-    "deepseek",
-    "alibaba",
-    "openai",
-    "anthropic",
-    "xiaomi",
-    "zhipu",
-    "moonshot",
-    "minimax",
-    "local-ollama",
-    "google",
-}
+_KNOWN_CANONICAL_VENDORS = {"deepseek", "alibaba", "openai", "anthropic", "xiaomi", "zhipu", "moonshot", "minimax", "local-ollama", "google"}
 
 _MODEL_VENDOR_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("deepseek",), "deepseek"),
@@ -700,9 +670,7 @@ def estimate_max_reservation_usd(
         return profile.reservation_usd
     base_est = estimate_cost_usd(profile, max_input_tokens, max_output_tokens)
     if profile.cached_input_usd_per_1m is not None and profile.cached_input_usd_per_1m > profile.input_usd_per_1m:
-        cached_est = estimate_cost_usd(
-            profile, max_input_tokens, max_output_tokens, cached_input_tokens=max_input_tokens
-        )
+        cached_est = estimate_cost_usd(profile, max_input_tokens, max_output_tokens, cached_input_tokens=max_input_tokens)
         return max(base_est, cached_est)
     return base_est
 
@@ -1117,11 +1085,7 @@ def _extract_cli_billing(
             cached_t = _safe_pos_int(
                 usage.get("cached_input_tokens")
                 if "cached_input_tokens" in usage
-                else (
-                    usage.get("cache_read_input_tokens")
-                    if "cache_read_input_tokens" in usage
-                    else usage.get("prompt_cache_hit_tokens")
-                )
+                else (usage.get("cache_read_input_tokens") if "cache_read_input_tokens" in usage else usage.get("prompt_cache_hit_tokens"))
             )
             if cached_t == 0 and isinstance(usage.get("prompt_tokens_details"), dict):
                 cached_t = _safe_pos_int(usage["prompt_tokens_details"].get("cached_tokens"))
@@ -1144,11 +1108,7 @@ def _extract_cli_billing(
     )
     min_known = round(max(explicit_usd_sum if saw_explicit_usd else 0.0, token_usd), 6)
 
-    if (
-        profile.reservation_usd is not None
-        or getattr(decoded, "delegation_seen", False)
-        or bool(getattr(decoded, "children", None))
-    ):
+    if (profile.reservation_usd is not None or getattr(decoded, "delegation_seen", False) or bool(getattr(decoded, "children", None))):
         return final_in, final_out, final_cached, None, min_known
     if saw_explicit_usd:
         return final_in, final_out, final_cached, round(max(explicit_usd_sum, token_usd), 6), min_known
@@ -1264,11 +1224,7 @@ def _dispatch_cli(
                 try:
                     existing = float(cmd[i + 1])
                     if math.isfinite(existing) and existing >= 0:
-                        effective_max_budget = (
-                            min(effective_max_budget, existing)
-                            if effective_max_budget is not None
-                            else existing
-                        )
+                        effective_max_budget = (min(effective_max_budget, existing) if effective_max_budget is not None else existing)
                 except ValueError:
                     pass
             elif arg.startswith("--max-budget-usd="):
@@ -1276,11 +1232,7 @@ def _dispatch_cli(
                 try:
                     existing = float(arg.split("=", 1)[1])
                     if math.isfinite(existing) and existing >= 0:
-                        effective_max_budget = (
-                            min(effective_max_budget, existing)
-                            if effective_max_budget is not None
-                            else existing
-                        )
+                        effective_max_budget = (min(effective_max_budget, existing) if effective_max_budget is not None else existing)
                 except ValueError:
                     pass
         if effective_max_budget is not None and effective_max_budget >= 0:
@@ -1347,11 +1299,7 @@ def _dispatch_cli(
         )
         est_in_ll = max(1, len(prompt.encode("utf-8")) // 4) if partial_out_ll else 0
         est_out_ll = max(0, len(partial_out_ll.encode("utf-8")) // 4) if partial_out_ll else 0
-        partial_ll = (
-            cli_events.decode(protocol, partial_out_ll)
-            if (partial_out_ll and _cli_requests_json_output(profile.cli_args))
-            else cli_events.Reply()
-        )
+        partial_ll = (cli_events.decode(protocol, partial_out_ll) if (partial_out_ll and _cli_requests_json_output(profile.cli_args)) else cli_events.Reply())
         if partial_out_ll:
             est_in_ll, est_out_ll, cached_on_ll, _exact_on_ll, reported_ll_cost = _extract_cli_billing(
                 profile, partial_out_ll, est_in_ll, est_out_ll, partial_ll
@@ -1359,23 +1307,14 @@ def _dispatch_cli(
         else:
             cached_on_ll = 0
             reported_ll_cost = 0.0
-        has_known_ll = bool(
-            partial_out_ll
-            and (partial_ll.billing or reported_ll_cost > 0.0)
-            and math.isfinite(reported_ll_cost)
-            and reported_ll_cost >= 0.0
-        )
+        has_known_ll = bool(partial_out_ll and (partial_ll.billing or reported_ll_cost > 0.0) and math.isfinite(reported_ll_cost) and reported_ll_cost >= 0.0)
         over_eff_ll = effective_max_budget is not None and reported_ll_cost > effective_max_budget + 1e-9
         actual_on_ll: float | None = (
             reported_ll_cost
             if (over_eff_ll and max_budget_usd is not None and reported_ll_cost > float(max_budget_usd) + 1e-9)
             else None
         )
-        err_ll = (
-            f"cli dispatch exceeded max_budget_usd ({reported_ll_cost:.6f} > {effective_max_budget:.6f})"
-            if over_eff_ll
-            else "progress_lease_lost"
-        )
+        err_ll = (f"cli dispatch exceeded max_budget_usd ({reported_ll_cost:.6f} > {effective_max_budget:.6f})" if over_eff_ll else "progress_lease_lost")
         return ExecutionResult(
             ok=False,
             output=partial_out_ll,
@@ -1409,18 +1348,12 @@ def _dispatch_cli(
         partial_out = (
             raw_to_out
             if isinstance(raw_to_out, str)
-            else (
-                bytes(raw_to_out).decode("utf-8", errors="replace")
-                if isinstance(raw_to_out, (bytes, bytearray))
-                else ""
-            )
+            else (bytes(raw_to_out).decode("utf-8", errors="replace") if isinstance(raw_to_out, (bytes, bytearray)) else "")
         )
         est_in = max(1, len(prompt.encode("utf-8")) // 4)
         est_out = max(0, len(partial_out.encode("utf-8")) // 4)
         partial = cli_events.decode(protocol, partial_out) if _cli_requests_json_output(profile.cli_args) else cli_events.Reply()
-        est_in, est_out, cached_on_to, _exact_on_to, reported_cost = _extract_cli_billing(
-            profile, partial_out, est_in, est_out, partial
-        )
+        est_in, est_out, cached_on_to, _exact_on_to, reported_cost = _extract_cli_billing(profile, partial_out, est_in, est_out, partial)
         over_eff = effective_max_budget is not None and reported_cost > effective_max_budget + 1e-9
         # A timed-out subprocess may have emitted incomplete billing; retain full reservation (None)
         # unless reported_cost strictly exceeds the full reservation cap.
@@ -1463,12 +1396,7 @@ def _dispatch_cli(
     est_out = max(0, len(out.encode("utf-8")) // 4)
     structured = _cli_requests_json_output(profile.cli_args)
     decoded = cli_events.decode(protocol, out) if structured else cli_events.Reply(output=out)
-    if (
-        not safe_failure
-        and proc.returncode != 0
-        and structured
-        and (not decoded.failure or decoded.failure == "worker_reported_failure")
-    ):
+    if (not safe_failure and proc.returncode != 0 and structured and (not decoded.failure or decoded.failure == "worker_reported_failure")):
         non_json_lines: list[str] = []
         whole_is_json = False
         if out:
@@ -1492,9 +1420,7 @@ def _dispatch_cli(
         if non_json_lines:
             safe_failure = cli_events.classify_provider_failure_text("\n".join(non_json_lines))
     packing_ub_box: list[float] = []
-    est_in, est_out, cached_in, exact_cost, min_known_cost = _extract_cli_billing(
-        profile, out, est_in, est_out, decoded, _packing_ub_box=packing_ub_box
-    )
+    est_in, est_out, cached_in, exact_cost, min_known_cost = _extract_cli_billing(profile, out, est_in, est_out, decoded, _packing_ub_box=packing_ub_box)
     drift = any(not _model_matches(profile, actual) for actual in decoded.models)
     if structured and not (decoded.output or decoded.billing or decoded.failure):
         decoded.failure = "missing_cli_result"
@@ -1505,11 +1431,7 @@ def _dispatch_cli(
     budget_err = ""
     if effective_max_budget is not None and min_known_cost > effective_max_budget + 1e-9:
         budget_err = f"cli dispatch exceeded max_budget_usd ({min_known_cost:.6f} > {effective_max_budget:.6f})"
-    elif (
-        effective_max_budget is not None
-        and packing_ub_box
-        and max(min_known_cost, packing_ub_box[0]) > effective_max_budget + 1e-9
-    ):
+    elif (effective_max_budget is not None and packing_ub_box and max(min_known_cost, packing_ub_box[0]) > effective_max_budget + 1e-9):
         budget_err = (
             f"cli dispatch exceeded max_budget_usd under uncertified bundle packing "
             f"({max(min_known_cost, packing_ub_box[0]):.6f} > {effective_max_budget:.6f})"
@@ -1518,22 +1440,12 @@ def _dispatch_cli(
     # the caller's full reservation cap (max_budget_usd); otherwise keep None so the store retains reserved_usd!
     actual_out_cost: float | None = (
         min_known_cost
-        if (
-            budget_err
-            and (
-                exact_cost is not None
-                or (max_budget_usd is not None and min_known_cost > float(max_budget_usd) + 1e-9)
-            )
-        )
+        if (budget_err and (exact_cost is not None or (max_budget_usd is not None and min_known_cost > float(max_budget_usd) + 1e-9)))
         else exact_cost
     )
     ok = proc.returncode == 0 and not budget_err and not decoded.failure and not drift
     auth_codes = ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable")
-    cli_auth_code = (
-        safe_failure
-        if safe_failure in auth_codes
-        else (decoded.failure if decoded.failure in auth_codes else "")
-    )
+    cli_auth_code = (safe_failure if safe_failure in auth_codes else (decoded.failure if decoded.failure in auth_codes else ""))
     has_non_error_or_usage_event = any(
         isinstance(b, dict)
         and (
@@ -1579,11 +1491,7 @@ def _dispatch_cli(
         or getattr(decoded, "delegation_seen", False)
         or (
             (bool(decoded.output) or has_cli_out)
-            and not (
-                structured
-                and decoded.billing
-                and all(isinstance(b, dict) and b.get("is_error") is True for b in decoded.billing)
-            )
+            and not (structured and decoded.billing and all(isinstance(b, dict) and b.get("is_error") is True for b in decoded.billing))
         )
     )
     pre_inf_auth = bool(
@@ -1602,11 +1510,7 @@ def _dispatch_cli(
     return ExecutionResult(
         ok=ok,
         output=decoded.output,
-        usage_source=(
-            "zero_token_auth_error"
-            if pre_inf_auth
-            else ((protocol + ":usage") if exact_cost is not None else "reserved")
-        ),
+        usage_source=("zero_token_auth_error" if pre_inf_auth else ((protocol + ":usage") if exact_cost is not None else "reserved")),
         session_id=decoded.session,
         turn_id=decoded.turn_id,
         identity_drift=drift,
@@ -1620,11 +1524,7 @@ def _dispatch_cli(
         known_usd=(
             0.0
             if pre_inf_auth
-            else (
-                float(min_known_cost)
-                if ((decoded.billing or min_known_cost > 0.0) and math.isfinite(min_known_cost) and min_known_cost >= 0.0)
-                else None
-            )
+            else (float(min_known_cost) if ((decoded.billing or min_known_cost > 0.0) and math.isfinite(min_known_cost) and min_known_cost >= 0.0) else None)
         ),
         provider_failure_code=cli_auth_code,
         pre_inference_auth_failure=pre_inf_auth,

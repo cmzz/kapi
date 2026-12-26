@@ -79,8 +79,28 @@ def make_args():
 
 
 @pytest.fixture(autouse=True)
-def isolate_telemetry(tmp_path: Path, monkeypatch) -> Path:
-    """把 KAPI_TELEMETRY_ROOT 隔离到 tmp，避免污染真实 ~/task_log/_telemetry。"""
+def isolate_telemetry(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch) -> Path:
+    """Isolate HOME, XDG dirs, OPENSPEC_TELEMETRY, and KAPI_TELEMETRY_ROOT per test.
+
+    Uses a sibling temp dir (never inside the test's own ``tmp_path``) so tests
+    that assert ``tmp_path`` stays empty remain unaffected, and unsets ``KAPI_HOME``
+    so tests overriding ``HOME`` via monkeypatch work seamlessly while real
+    ``~/.kapi`` and ``~/task_log`` are never touched.
+    """
+    isolated_home = tmp_path_factory.mktemp("kapi_isolated_home")
+    pt_target = isolated_home / ".local" / "bin" / "portable-timeout"
+    pt_src = Path(__file__).resolve().parents[1] / "src" / "kapi" / "v3" / "static" / "portable-timeout.sh"
+    if pt_src.is_file():
+        pt_target.parent.mkdir(parents=True, exist_ok=True)
+        pt_target.write_bytes(pt_src.read_bytes())
+        pt_target.chmod(0o755)
     tel_root = tmp_path / "_telemetry"
+    monkeypatch.setenv("HOME", str(isolated_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(isolated_home / ".config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(isolated_home / ".cache"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(isolated_home / ".local" / "share"))
+    monkeypatch.setenv("OPENSPEC_TELEMETRY", "0")
     monkeypatch.setenv("KAPI_TELEMETRY_ROOT", str(tel_root))
+    for inherited in ("KAPI_HOME", "KAPI_DB_PATH", "KAPI_WORKSPACE_DB_PATH", "KAPI_HUB_REGISTRY"):
+        monkeypatch.delenv(inherited, raising=False)
     return tel_root

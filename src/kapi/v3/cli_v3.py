@@ -22,12 +22,7 @@ from .store import ConflictError, NotFoundError, KapiStore, default_db_path
 
 def _resolve_repo_root(explicit_repo: str | None = None) -> Path:
     base = Path(explicit_repo).resolve() if explicit_repo else Path.cwd().resolve()
-    proc = subprocess.run(
-        ["git", "-C", str(base), "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = subprocess.run(["git", "-C", str(base), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
     if proc.returncode == 0 and proc.stdout.strip():
         return Path(proc.stdout.strip()).resolve()
     return base
@@ -55,9 +50,7 @@ def _store_from_args(args: argparse.Namespace) -> KapiStore:
 
 def _registry_from_args(args: argparse.Namespace) -> _registry.ToolRegistry:
     root = getattr(args, "registry_dir", None)
-    return _registry.ToolRegistry(
-        Path(root) if root else _registry.default_registry_dir()
-    )
+    return _registry.ToolRegistry(Path(root) if root else _registry.default_registry_dir())
 
 
 def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
@@ -104,10 +97,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
                       help="Max parallel code tasks with disjoint write_scopes (default: 1 local, 2 orca)")
     p_gc.set_defaults(handler=cmd_goal_create, _cmd_path="goal create")
 
-    p_gfs = sub_goal.add_parser(
-        "from-spec",
-        help="Single-command OpenSpec-to-Goal launcher (auto-imports tasks.md DAG & .kapi/verify.toml)",
-    )
+    p_gfs = sub_goal.add_parser("from-spec", help="Single-command OpenSpec-to-Goal launcher (auto-imports tasks.md DAG & .kapi/verify.toml)")
     p_gfs.add_argument("--repo", default=".")
     p_gfs.add_argument("--change", required=True, help="OpenSpec change ID under openspec/changes/<change>")
     p_gfs.add_argument("--base-branch", default=None)
@@ -138,37 +128,17 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Explicitly authorize editing src/kapi/** (requires externally installed kapi binary outside target repo)",
     )
-    p_gfs.add_argument(
-        "--node",
-        default=None,
-        help="Submit Goal to a registered remote node name or ad-hoc spec (orca:<env>, ssh:<host>, http(s)://...)",
-    )
+    p_gfs.add_argument("--node", default=None, help="Submit Goal to a registered remote node name or ad-hoc spec (orca:<env>, ssh:<host>, http(s)://...)")
     p_gfs.add_argument(
         "--remote-runtime",
         choices=["local", "orca"],
         default=None,
         help="Execution runtime on the remote node (defaults to node config or 'local')",
     )
-    p_gfs.add_argument(
-        "--remote-repo",
-        default=None,
-        help="Override repository directory path on the remote node",
-    )
-    p_gfs.add_argument(
-        "--nodes-file",
-        default=None,
-        help="Override ~/.kapi/nodes.toml path",
-    )
-    p_gfs.add_argument(
-        "--receipts-file",
-        default=None,
-        help="Override ~/.kapi/remote-receipts.json path",
-    )
-    p_gfs.add_argument(
-        "--submission-id",
-        default=None,
-        help="Explicit idempotency submission_id for remote replay safety",
-    )
+    p_gfs.add_argument("--remote-repo", default=None, help="Override repository directory path on the remote node")
+    p_gfs.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    p_gfs.add_argument("--receipts-file", default=None, help="Override ~/.kapi/remote-receipts.json path")
+    p_gfs.add_argument("--submission-id", default=None, help="Explicit idempotency submission_id for remote replay safety")
     p_gfs.add_argument("--yes", action="store_true", help="Confirm preview and atomically create + import DAG + start goal")
     p_gfs.add_argument("--run", action="store_true", help="Also run one daemon tick immediately after launch (implies --yes)")
     p_gfs.set_defaults(handler=cmd_goal_from_spec, _cmd_path="goal from-spec")
@@ -222,10 +192,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
                       help="Optional per-task executor profile (enforces cross-vendor & cost-tier checks)")
     p_gt.set_defaults(handler=cmd_goal_add_task, _cmd_path="goal add-task")
 
-    p_gat = sub_goal.add_parser(
-        "amend-task",
-        help="Clarify a task description (and optionally reset a failed task) while goal is paused/needs_human",
-    )
+    p_gat = sub_goal.add_parser("amend-task", help="Clarify a task description (and optionally reset a failed task) while goal is paused/needs_human")
     p_gat.add_argument("--goal-id", required=True)
     p_gat.add_argument("--task-id", required=True)
     p_gat.add_argument("--revision", type=int, required=True, help="Current revision from goal show")
@@ -380,17 +347,8 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     )
     p_dr.add_argument("--quiet", action="store_true", help="Suppress live stderr progress lines")
     p_dr.add_argument("--no-lock", action="store_true", help="Disable single-instance daemon flock")
-    p_dr.add_argument(
-        "--sync",
-        action="store_true",
-        help="Use legacy synchronous single-threaded scheduler loop instead of async parallel scheduler",
-    )
-    p_dr.add_argument(
-        "--max-goal-workers",
-        type=int,
-        default=4,
-        help="Max concurrent goal/task workers in async scheduler mode (default: 4)",
-    )
+    p_dr.add_argument("--sync", action="store_true", help="Use legacy synchronous single-threaded scheduler loop instead of async parallel scheduler")
+    p_dr.add_argument("--max-goal-workers", type=int, default=4, help="Max concurrent goal/task workers in async scheduler mode (default: 4)")
     p_dr.set_defaults(handler=cmd_daemon_run, _cmd_path="daemon run")
 
     p_drec = sub_daemon.add_parser("reconcile", help="Manually trigger 3-fault-point crash recovery reconciliation")
@@ -398,21 +356,11 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_drec.set_defaults(handler=cmd_daemon_reconcile, _cmd_path="daemon reconcile")
 
     # ===== oracle / verifier =====
-    p_oracle = sub.add_parser(
-        "oracle",
-        aliases=["verifier"],
-        help="Independent anti-tampering verification oracle (alias: verifier)",
-    )
+    p_oracle = sub.add_parser("oracle", aliases=["verifier"], help="Independent anti-tampering verification oracle (alias: verifier)")
     sub_oracle = p_oracle.add_subparsers(dest="oracle_cmd", required=True)
     p_ov = sub_oracle.add_parser("verify", help="Run independent oracle verification on a worktree")
     p_ov.add_argument("--worktree", default=".")
-    p_ov.add_argument(
-        "--verifier-cmd",
-        "--oracle-cmd",
-        dest="oracle_cmd",
-        required=True,
-        help="Independent verification command (alias: --oracle-cmd)",
-    )
+    p_ov.add_argument("--verifier-cmd", "--oracle-cmd", dest="oracle_cmd", required=True, help="Independent verification command (alias: --oracle-cmd)")
     p_ov.add_argument("--base-commit", default=None)
     p_ov.add_argument("--holdout-dir", default=None)
     p_ov.add_argument("--timeout-sec", type=int, default=300)
@@ -501,10 +449,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_wsd.set_defaults(handler=cmd_workspace_digest, _cmd_path="workspace digest")
 
     # ===== serve (Tier 1 Always-On Daemon + Authenticated Mobile Control Plane) =====
-    p_srv = sub.add_parser(
-        "serve",
-        help="Run always-on Kapi daemon + authenticated mobile Mission Control HTTP server (0 external deps)",
-    )
+    p_srv = sub.add_parser("serve", help="Run always-on Kapi daemon + authenticated mobile Mission Control HTTP server (0 external deps)")
     p_srv.add_argument("--db", default=None)
     p_srv.add_argument("--goal-id", default=None)
     p_srv.add_argument("--bind", default="127.0.0.1", help="Bind IP (loopback or private/Tailscale IP; default: 127.0.0.1)")
@@ -607,6 +552,9 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_ts.add_argument("--attempt-id", required=True)
     p_ts.add_argument("--lease-token", required=True)
     p_ts.add_argument("--notify-config", default=None)
+    p_ts.add_argument("--input-tokens", type=int, default=None, help="Optional host-measured input tokens")
+    p_ts.add_argument("--output-tokens", type=int, default=None, help="Optional host-measured output tokens")
+    p_ts.add_argument("--actual-usd", type=float, default=None, help="Optional host-measured USD spend")
     p_ts.set_defaults(handler=cmd_task_submit, _cmd_path="task submit")
 
     p_ta = sub_task.add_parser("abort", help="Abort an in-flight host-native attempt and clean up scratch + worktree")
@@ -615,6 +563,27 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_ta.add_argument("--lease-token", required=True)
     p_ta.add_argument("--reason", default="host_subagent_aborted")
     p_ta.set_defaults(handler=cmd_task_abort, _cmd_path="task abort")
+
+    p_tr = sub_task.add_parser("add-remediation", help="Attach a host-authorized fix task after a rejected final/review attempt")
+    p_tr.add_argument("--goal-id", required=True)
+    p_tr.add_argument("--from-attempt", dest="source_attempt_id", required=True)
+    p_tr.add_argument("--subject", required=True)
+    p_tr.add_argument("--description", required=True)
+    p_tr.add_argument("--write-scope", action="append", default=None)
+    p_tr.add_argument("--scenario", action="append", default=[])
+    p_tr.add_argument("--revision", type=int, default=None)
+    p_tr.add_argument("--max-remediations", type=int, default=3)
+    p_tr.add_argument("--request-id", default=None)
+    p_tr.set_defaults(handler=cmd_task_add_remediation, _cmd_path="task add-remediation")
+
+    # ===== gc (Safe Systemic Garbage Collection, v2.2.0) =====
+    p_gc_cmd = sub.add_parser("gc", help="Safely inspect or reclaim stale Kapi worktrees, scratch files, and tmp DBs (dry-run by default)")
+    p_gc_cmd.add_argument("--apply", action="store_true", help="Actually delete eligible stale resources (default: dry-run preview)")
+    p_gc_cmd.add_argument("--include-paused", action="store_true", help="Also reclaim worktrees belonging to paused goals")
+    p_gc_cmd.add_argument("--include-orphans", action="store_true", help="Also reclaim orphan worktree dirs missing from all DBs")
+    p_gc_cmd.add_argument("--include-tmp-dbs", action="store_true", help="Also reclaim pytest/tmp leftover DB dirs under ~/.kapi/v3/")
+    p_gc_cmd.add_argument("--older-than-hours", type=float, default=0.0, help="Only reclaim paused/orphan items older than N hours")
+    p_gc_cmd.set_defaults(handler=cmd_gc, _cmd_path="gc")
 
     # ===== node (Cross-Node Remote Registry & Probe, v1.4.0) =====
     p_node = sub.add_parser("node", help="Manage secret-free remote always-on Kapi nodes (~/.kapi/nodes.toml)")
@@ -715,10 +684,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_rdo.set_defaults(handler=cmd_remote_decide, _cmd_path="remote decide")
 
     # ===== hub (Federated Human Decision Hub, v1.5.0) =====
-    p_hub = sub.add_parser(
-        "hub",
-        help="Run federated Human Decision Hub web server across registered local stores and remote nodes",
-    )
+    p_hub = sub.add_parser("hub", help="Run federated Human Decision Hub web server across registered local stores and remote nodes")
     p_hub.add_argument("--bind", default="127.0.0.1", help="Bind IP (loopback or private/Tailscale IP; default: 127.0.0.1)")
     p_hub.add_argument("--port", type=int, default=8765)
     p_hub.add_argument("--token", default=None, help="Bearer token (prefer KAPI_CONTROL_PLANE_TOKEN or --token-file)")
@@ -732,10 +698,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_hub.set_defaults(handler=cmd_hub, _cmd_path="hub")
 
     # ===== inbox (Federated Human Attention Inbox & Owner-Routed Decisions, v1.5.0) =====
-    p_inb = sub.add_parser(
-        "inbox",
-        help="List prioritized human decisions/deliverables or execute an owner-routed CAS decision",
-    )
+    p_inb = sub.add_parser("inbox", help="List prioritized human decisions/deliverables or execute an owner-routed CAS decision")
     p_inb.add_argument("--all-nodes", action="store_true", help="Include configured remote nodes from ~/.kapi/nodes.toml")
     p_inb.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
     p_inb.add_argument("--no-delivered", action="store_true", help="Exclude P2 verified deliverables")
@@ -746,16 +709,9 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_inb.set_defaults(handler=cmd_inbox, _cmd_path="inbox")
 
     sub_inb = p_inb.add_subparsers(dest="inbox_cmd", required=False)
-    p_inb_dec = sub_inb.add_parser(
-        "decide",
-        help="Execute an owner-routed CAS decision (verifies revision, facts_digest, and command idempotency)",
-    )
+    p_inb_dec = sub_inb.add_parser("decide", help="Execute an owner-routed CAS decision (verifies revision, facts_digest, and command idempotency)")
     p_inb_dec.add_argument("--goal-id", required=True)
-    p_inb_dec.add_argument(
-        "--decision",
-        required=True,
-        choices=["approved", "rejected", "resume", "retry_failed", "pause"],
-    )
+    p_inb_dec.add_argument("--decision", required=True, choices=["approved", "rejected", "resume", "retry_failed", "pause"])
     p_inb_dec.add_argument("--revision", type=int, required=True)
     p_inb_dec.add_argument("--idempotency-key", required=True)
     p_inb_dec.add_argument("--approval-id", "--decision-id", dest="approval_id", default=None)
@@ -775,10 +731,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_inb_dec.set_defaults(handler=cmd_inbox_decide, _cmd_path="inbox decide")
 
     # ===== mcp (Ultra-Thin Stdio JSON-RPC 2.0 MCP Server, v1.5.0) =====
-    p_mcp = sub.add_parser(
-        "mcp",
-        help="Run ultra-thin pure-stdlib JSON-RPC 2.0 stdio MCP server (5 read/propose tools, zero silent approval)",
-    )
+    p_mcp = sub.add_parser("mcp", help="Run ultra-thin pure-stdlib JSON-RPC 2.0 stdio MCP server (5 read/propose tools, zero silent approval)")
     p_mcp.add_argument("--db", default=None, help="Default SQLite goal store path")
     p_mcp.add_argument("--registry", default=None, help="Override ~/.kapi/hub.toml path")
     p_mcp.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
@@ -954,14 +907,7 @@ def cmd_goal_from_spec(args: argparse.Namespace) -> None:
                 nonlocal failures
                 failures += 1
 
-            ticks = _daemon.run_daemon(
-                store,
-                goal_id=result["goal"]["goal_id"],
-                max_ticks=1,
-                poll_sec=0.1,
-                use_worktree=True,
-                on_failure=_on_fail,
-            )
+            ticks = _daemon.run_daemon(store, goal_id=result["goal"]["goal_id"], max_ticks=1, poll_sec=0.1, use_worktree=True, on_failure=_on_fail)
             result["daemon_ticks"] = ticks
             result["daemon_failures"] = failures
             if failures:
@@ -981,12 +927,7 @@ def cmd_goal_start(args):
     try:
         if not args.start_key.strip():
             raise ValueError("nonempty --start-key required")
-        goal = _store_from_args(args).start(
-            args.goal_id,
-            args.plan_digest,
-            args.start_key,
-            _resolved_caller(args),
-        )
+        goal = _store_from_args(args).start(args.goal_id, args.plan_digest, args.start_key, _resolved_caller(args))
         _io.emit({"ok": True, "goal": goal})
     except Exception as exc:
         _io.emit_error("goal_start_failed", str(exc), exit_code=1)
@@ -1031,11 +972,7 @@ def cmd_goal_fetch(args: argparse.Namespace) -> None:
         root = _resolve_repo_root(args.repo)
         nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
         cfg = _remote_node.resolve_node_spec(args.node, nodes_path=nodes_path)
-        res = _remote_node.fetch_goal_from_node(
-            node=cfg,
-            remote_goal_id=args.goal_id,
-            local_repo=root,
-        )
+        res = _remote_node.fetch_goal_from_node(node=cfg, remote_goal_id=args.goal_id, local_repo=root)
         _io.emit(res)
     except _remote_node.RemoteNodeError as exc:
         _io.emit_error(exc.code, str(exc), exit_code=1)
@@ -1138,7 +1075,14 @@ def cmd_goal_pause(args: argparse.Namespace) -> None:
             blocked_code="manual_pause",
             blocked_message=args.reason,
         )
-        _io.emit({"ok": True, "goal": updated})
+        gc_res = None
+        try:
+            from . import gc as _gc
+
+            gc_res = _gc.retire_goal_resources(store, args.goal_id, reason="goal_paused", include_paused_terminal=True)
+        except Exception:
+            pass
+        _io.emit({"ok": True, "goal": updated, "retired_resources": gc_res})
     except (NotFoundError, ConflictError) as exc:
         _io.emit_error("goal_pause_failed", str(exc), exit_code=1)
 
@@ -1200,13 +1144,7 @@ def cmd_goal_attach(args: argparse.Namespace) -> None:
 
         store = _store_from_args(args)
         handle = args.orca_handle or os.environ.get("ORCA_TERMINAL_HANDLE", "")
-        result = orca_worker.attach_goal(
-            store,
-            args.goal_id,
-            coordinator_handle=handle,
-            run_id=args.run_id,
-            resume=not args.no_resume,
-        )
+        result = orca_worker.attach_goal(store, args.goal_id, coordinator_handle=handle, run_id=args.run_id, resume=not args.no_resume)
         _io.emit(result)
     except Exception as exc:
         _io.emit_error("goal_attach_failed", str(exc), exit_code=1)
@@ -1248,9 +1186,7 @@ def cmd_goal_orca(args: argparse.Namespace) -> None:
             _io.emit(res)
         elif args.orca_cmd == "poll":
             types = [t.strip() for t in (args.types or "").split(",") if t.strip()] or None
-            res = orca_worker.poll_structured_messages(
-                store, args.goal_id, peek=not args.consume, types=types
-            )
+            res = orca_worker.poll_structured_messages(store, args.goal_id, peek=not args.consume, types=types)
             _io.emit(res)
         elif args.orca_cmd == "reply":
             res = orca_worker.reply_structured_message(
@@ -1400,10 +1336,7 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
             )
 
         if use_lock:
-            with (
-                _always_on.DaemonLock(store.db_path),
-                _always_on.SchedulerHeartbeat(store, mode="daemon", poll_sec=args.poll_sec),
-            ):
+            with (_always_on.DaemonLock(store.db_path), _always_on.SchedulerHeartbeat(store, mode="daemon", poll_sec=args.poll_sec)):
                 results = _execute_loop(None)
         else:
             results = _execute_loop(1 if args.once else args.max_ticks)
@@ -1418,11 +1351,7 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
             cur = store.get_goal(args.goal_id)
         except NotFoundError:
             cur = None
-        if (
-            cur is not None
-            and cur["phase"] in ("needs_human", "paused", "paused_budget", "blocked")
-            and not cur.get("wake_at")
-        ):
+        if (cur is not None and cur["phase"] in ("needs_human", "paused", "paused_budget", "blocked") and not cur.get("wake_at")):
             _io.emit({
                 "ok": False,
                 "exit_reason": "blocked",
@@ -1466,13 +1395,7 @@ def cmd_oracle_verify(args: argparse.Namespace) -> None:
 def cmd_ledger_show(args: argparse.Namespace) -> None:
     try:
         store = _store_from_args(args)
-        _io.emit(
-            {
-                "ok": True,
-                "snapshot": store.get_budget_snapshot(args.goal_id).to_dict(),
-                "entries": store.list_ledger(args.goal_id),
-            }
-        )
+        _io.emit({"ok": True, "snapshot": store.get_budget_snapshot(args.goal_id).to_dict(), "entries": store.list_ledger(args.goal_id)})
     except NotFoundError as exc:
         _io.emit_error("not_found", str(exc), exit_code=1)
 
@@ -1486,12 +1409,7 @@ def cmd_registry_list(args: argparse.Namespace) -> None:
 def cmd_registry_register(args: argparse.Namespace) -> None:
     try:
         reg = _registry_from_args(args)
-        entry = reg.register_candidate(
-            name=args.name,
-            script_path=Path(args.script),
-            test_cmd=args.test_cmd,
-            description=args.description,
-        )
+        entry = reg.register_candidate(name=args.name, script_path=Path(args.script), test_cmd=args.test_cmd, description=args.description)
         _io.emit({"ok": True, "tool": entry})
     except Exception as exc:
         _io.emit_error("registry_register_failed", str(exc), exit_code=1)
@@ -1546,10 +1464,7 @@ def cmd_workspace_status(args: argparse.Namespace) -> None:
     from . import workspace as _workspace
 
     try:
-        res = _workspace.workspace_status(
-            Path(args.ws_dir),
-            db_path=Path(args.ws_db) if args.ws_db else None,
-        )
+        res = _workspace.workspace_status(Path(args.ws_dir), db_path=Path(args.ws_db) if args.ws_db else None)
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("workspace_status_failed", str(exc), exit_code=1)
@@ -1604,11 +1519,7 @@ def cmd_workspace_digest(args: argparse.Namespace) -> None:
     from . import workspace as _workspace
 
     try:
-        res = _workspace.workspace_digest(
-            Path(args.ws_dir),
-            ws_goal_id=args.ws_goal_id,
-            db_path=Path(args.ws_db) if args.ws_db else None,
-        )
+        res = _workspace.workspace_digest(Path(args.ws_dir), ws_goal_id=args.ws_goal_id, db_path=Path(args.ws_db) if args.ws_db else None)
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("workspace_digest_failed", str(exc), exit_code=1)
@@ -1710,12 +1621,7 @@ def cmd_notify_drain(args: argparse.Namespace) -> None:
     try:
         store = _store_from_args(args)
         cfg = _load_notify_cfg_from_args(args)
-        res = _notifications.drain_outbox(
-            store,
-            cfg,
-            limit=int(args.limit),
-            selective=bool(getattr(cfg, "selective_interruption", True)),
-        )
+        res = _notifications.drain_outbox(store, cfg, limit=int(args.limit), selective=bool(getattr(cfg, "selective_interruption", True)))
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("notify_drain_failed", str(exc), exit_code=1)
@@ -1745,12 +1651,7 @@ def cmd_service_render(args: argparse.Namespace) -> None:
                 with_control_plane=not bool(args.no_control_plane),
             )
         else:
-            out = _always_on.render_docker_compose(
-                label=args.label,
-                bind=args.bind,
-                port=args.port,
-                poll_sec=args.poll_sec,
-            )
+            out = _always_on.render_docker_compose(label=args.label, bind=args.bind, port=args.port, poll_sec=args.poll_sec)
         sys.stdout.write(out)
     except Exception as exc:
         _io.emit_error("service_render_failed", str(exc), exit_code=1)
@@ -1830,13 +1731,7 @@ def cmd_task_heartbeat(args: argparse.Namespace) -> None:
 
     try:
         store = _store_from_args(args)
-        res = _hd.heartbeat_attempt(
-            store,
-            args.goal_id,
-            args.attempt_id,
-            args.lease_token,
-            lease_sec=float(args.lease_sec),
-        )
+        res = _hd.heartbeat_attempt(store, args.goal_id, args.attempt_id, args.lease_token, lease_sec=float(args.lease_sec))
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("task_heartbeat_failed", str(exc), exit_code=1)
@@ -1858,6 +1753,9 @@ def cmd_task_submit(args: argparse.Namespace) -> None:
             args.attempt_id,
             args.lease_token,
             notify_config=notify_cfg,
+            input_tokens=getattr(args, "input_tokens", None),
+            output_tokens=getattr(args, "output_tokens", None),
+            actual_usd=getattr(args, "actual_usd", None),
         )
         _io.emit(res)
         if not res.get("ok"):
@@ -1871,16 +1769,48 @@ def cmd_task_abort(args: argparse.Namespace) -> None:
 
     try:
         store = _store_from_args(args)
-        res = _hd.abort_attempt(
-            store,
-            args.goal_id,
-            args.attempt_id,
-            args.lease_token,
-            reason=args.reason,
-        )
+        res = _hd.abort_attempt(store, args.goal_id, args.attempt_id, args.lease_token, reason=args.reason)
         _io.emit(res)
     except Exception as exc:
         _io.emit_error("task_abort_failed", str(exc), exit_code=1)
+
+
+def cmd_task_add_remediation(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        res = store.add_remediation_tasks(
+            args.goal_id,
+            source_attempt_id=args.source_attempt_id,
+            tasks=[{
+                "subject": args.subject,
+                "description": args.description,
+                "kind": "code",
+                "write_scopes": args.write_scope,
+                "scenario_ids": list(args.scenario or []),
+            }],
+            expected_revision=args.revision,
+            max_remediations=int(args.max_remediations),
+            idempotency_key=args.request_id,
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("task_add_remediation_failed", str(exc), exit_code=1)
+
+
+def cmd_gc(args: argparse.Namespace) -> None:
+    from . import gc as _gc
+
+    try:
+        res = _gc.run_gc(
+            apply=bool(args.apply),
+            include_paused=bool(args.include_paused),
+            include_orphans=bool(args.include_orphans),
+            include_tmp_dbs=bool(args.include_tmp_dbs),
+            older_than_hours=float(args.older_than_hours),
+        )
+        _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("gc_failed", str(exc), exit_code=1)
 
 
 # ============================================================
@@ -2019,10 +1949,7 @@ def cmd_remote_probe(args: argparse.Namespace) -> None:
     from . import remote_node as _remote_node
 
     try:
-        req = _read_json_input(
-            read_stdin=bool(getattr(args, "json_stdin", False)) or (args.repo is None and not sys.stdin.isatty()),
-            required=False,
-        )
+        req = _read_json_input(read_stdin=bool(getattr(args, "json_stdin", False)) or (args.repo is None and not sys.stdin.isatty()), required=False)
         repo_raw = args.repo or str(req.get("repo_root") or "").strip() or "."
         repo_root = Path(repo_raw).expanduser().resolve()
         db = _resolve_db_path(args, repo_root)
@@ -2084,10 +2011,7 @@ def cmd_remote_status(args: argparse.Namespace) -> None:
     from . import remote_node as _remote_node
 
     try:
-        req = _read_json_input(
-            read_stdin=bool(getattr(args, "json_stdin", False)) or (args.goal_id is None and not sys.stdin.isatty()),
-            required=False,
-        )
+        req = _read_json_input(read_stdin=bool(getattr(args, "json_stdin", False)) or (args.goal_id is None and not sys.stdin.isatty()), required=False)
         goal_id = args.goal_id or str(req.get("goal_id") or "").strip()
         if not goal_id:
             raise ValueError("goal_id is required")
@@ -2119,12 +2043,7 @@ def cmd_remote_cancel(args: argparse.Namespace) -> None:
             raise ValueError("revision must be an integer")
         reason = args.reason if args.reason is not None else str(req.get("reason") or "remote_cancel")
         store = KapiStore(_resolve_db_path(args))
-        res = _remote_node.remote_cancel(
-            store=store,
-            goal_id=goal_id,
-            expected_revision=raw_rev,
-            reason=reason,
-        )
+        res = _remote_node.remote_cancel(store=store, goal_id=goal_id, expected_revision=raw_rev, reason=reason)
         _io.emit(res)
     except ConflictError as exc:
         _io.emit_error("conflict", str(exc), exit_code=1)
@@ -2140,10 +2059,7 @@ def cmd_remote_export_bundle(args: argparse.Namespace) -> None:
     from . import remote_node as _remote_node
 
     try:
-        req = _read_json_input(
-            read_stdin=bool(getattr(args, "json_stdin", False)) or (args.goal_id is None and not sys.stdin.isatty()),
-            required=False,
-        )
+        req = _read_json_input(read_stdin=bool(getattr(args, "json_stdin", False)) or (args.goal_id is None and not sys.stdin.isatty()), required=False)
         goal_id = args.goal_id or str(req.get("goal_id") or "").strip()
         if not goal_id:
             raise ValueError("goal_id is required")
@@ -2162,21 +2078,13 @@ def cmd_remote_decisions(args: argparse.Namespace) -> None:
     from . import remote_node as _remote_node
 
     try:
-        req = _read_json_input(
-            read_stdin=bool(getattr(args, "json_stdin", False))
-            or (args.goal_id is None and not sys.stdin.isatty()),
-            required=False,
-        )
+        req = _read_json_input(read_stdin=bool(getattr(args, "json_stdin", False)) or (args.goal_id is None and not sys.stdin.isatty()), required=False)
         goal_id = args.goal_id or str(req.get("goal_id") or "").strip() or None
         include_delivered = bool(req.get("include_delivered", True))
         if bool(getattr(args, "no_delivered", False)):
             include_delivered = False
         store = KapiStore(_resolve_db_path(args))
-        res = _remote_node.remote_decisions(
-            store=store,
-            include_delivered=include_delivered,
-            goal_id=goal_id,
-        )
+        res = _remote_node.remote_decisions(store=store, include_delivered=include_delivered, goal_id=goal_id)
         _io.emit(res)
     except _remote_node.RemoteNodeError as exc:
         _io.emit_error(exc.code, str(exc), exit_code=1)
@@ -2351,10 +2259,6 @@ def cmd_mcp(args: argparse.Namespace) -> None:
     db_path = Path(args.db).expanduser() if getattr(args, "db", None) else None
     reg_path = Path(args.registry).expanduser() if getattr(args, "registry", None) else None
     nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
-    rc = _mcp_server.serve_stdio(
-        db_path=db_path,
-        registry_path=reg_path,
-        nodes_path=nodes_path,
-    )
+    rc = _mcp_server.serve_stdio(db_path=db_path, registry_path=reg_path, nodes_path=nodes_path)
     if rc:
         raise SystemExit(rc)

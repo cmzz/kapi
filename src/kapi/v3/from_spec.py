@@ -34,8 +34,8 @@ from .store import default_db_path
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 _TASK_LINE_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*(.*)$")
-_DEPENDS_RE = re.compile(r"(?i)\bdepends[_-]on\s*:\s*(.+?)(?=\s*\bwrite[_-]scope\s*:|$)")
-_SCOPE_RE = re.compile(r"(?i)\bwrite[_-]scope\s*:\s*([a-zA-Z0-9_./,-]+)")
+_DEPENDS_RE = re.compile(r"(?i)\bdepends[_-]on\s*:\s*(.+?)(?=\s*\bwrite[_-]scopes?\s*:|$)")
+_SCOPE_RE = re.compile(r"(?i)\bwrite[_-]scopes?\s*:\s*([^)\n]+?)(?=\s*\bdepends[_-]on\s*:|\)|$)")
 _TASK_ID_PREFIX_RE = re.compile(r"^(T?\d+(?:\.\d+)*)\b[:.)\-\s]*")
 _EXTERNAL_RUNTIME_KW_RE = re.compile(
     r"(?i)\b(docker|docker-compose|testcontainers|postgres|postgresql|mysql|mariadb|minio|redis|kafka|mongodb|containers?)\b"
@@ -123,10 +123,15 @@ def parse_spec_tasks_dag(
         write_scopes: list[str] = []
         m_sc = _SCOPE_RE.search(text)
         if m_sc:
-            for raw_s in m_sc.group(1).split(","):
-                s = raw_s.strip()
-                if s:
-                    write_scopes.append(s)
+            raw_scope_str = m_sc.group(1).strip()
+            for raw_s in re.split(r"[,;]+", raw_scope_str):
+                s = raw_s.strip().strip("`\"'()[]")
+                if not s:
+                    continue
+                # Validate eagerly via canonical scope grammar (fail-closed on unsupported globs)
+                write_scopes.append(contracts.format_canonical_scope(s, strict=True))
+            if not write_scopes:
+                raise ValueError(f"from_spec_empty_write_scope:{task_key}:{raw_scope_str!r}")
 
         desc_parts = [f"OpenSpec change `{change}`"]
         if current_section:

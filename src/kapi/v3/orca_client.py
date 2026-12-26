@@ -66,18 +66,10 @@ PROFILE_TO_ORCA_AGENT: dict[str, str] = {
 }
 
 # Agents that accept `--model` (and `--effort` with `--model`) in Orca `worker-start`.
-AGENTS_SUPPORTING_MODEL = frozenset(
-    {"claude", "codex", "copilot", "cursor", "antigravity", "opencode", "dsh", "omp", "mcode"}
-)
+AGENTS_SUPPORTING_MODEL = frozenset({"claude", "codex", "copilot", "cursor", "antigravity", "opencode", "dsh", "omp", "mcode"})
 
 COORDINATOR_DISCONNECT_CODES = frozenset(
-    {
-        "no_active_sender_terminal",
-        "sender_terminal_not_found",
-        "coordinator_not_bound",
-        "invalid_sender_terminal",
-        "terminal_not_found",
-    }
+    {"no_active_sender_terminal", "sender_terminal_not_found", "coordinator_not_bound", "invalid_sender_terminal", "terminal_not_found"}
 )
 
 
@@ -103,10 +95,7 @@ def resolve_orca_agent_id(profile_name: str, *, cli_bin: str = "") -> str:
     bin_key = Path(cli_bin).name.strip().lower() if cli_bin else ""
     if bin_key in PROFILE_TO_ORCA_AGENT:
         return PROFILE_TO_ORCA_AGENT[bin_key]
-    raise OrcaError(
-        f"profile {profile_name!r} has no supported Orca agent mapping",
-        code="unsupported_orca_agent",
-    )
+    raise OrcaError(f"profile {profile_name!r} has no supported Orca agent mapping", code="unsupported_orca_agent")
 
 
 def format_worker_display_name(task_label: str, subject: str, agent_id: str) -> str:
@@ -149,12 +138,7 @@ class OrcaClient:
         self.timeout_sec = float(timeout_sec)
 
     def with_handle(self, handle: str) -> OrcaClient:
-        return OrcaClient(
-            executable=self.executable,
-            coordinator_handle=handle,
-            runner=self.runner,
-            timeout_sec=self.timeout_sec,
-        )
+        return OrcaClient(executable=self.executable, coordinator_handle=handle, runner=self.runner, timeout_sec=self.timeout_sec)
 
     def is_available(self) -> bool:
         if self.runner is not subprocess.run:
@@ -178,33 +162,13 @@ class OrcaClient:
         if env_extra:
             env.update(env_extra)
         try:
-            proc = self.runner(
-                cmd,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=timeout_sec or self.timeout_sec,
-                check=False,
-                env=env,
-            )
+            proc = self.runner(cmd, capture_output=True, text=True, errors="replace", timeout=timeout_sec or self.timeout_sec, check=False, env=env)
         except FileNotFoundError as exc:
-            raise OrcaError(
-                f"Orca executable not found: {self.executable}",
-                code="orca_not_installed",
-                returncode=127,
-            ) from exc
+            raise OrcaError(f"Orca executable not found: {self.executable}", code="orca_not_installed", returncode=127) from exc
         except subprocess.TimeoutExpired as exc:
-            raise OrcaError(
-                f"Orca command timed out: {' '.join(args[:3])}",
-                code="orca_timeout",
-                returncode=124,
-            ) from exc
+            raise OrcaError(f"Orca command timed out: {' '.join(args[:3])}", code="orca_timeout", returncode=124) from exc
         except OSError as exc:
-            raise OrcaError(
-                f"Orca invocation failed: {exc}",
-                code="orca_os_error",
-                returncode=1,
-            ) from exc
+            raise OrcaError(f"Orca invocation failed: {exc}", code="orca_os_error", returncode=1) from exc
 
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()
@@ -223,11 +187,7 @@ class OrcaClient:
             err_code = "invalid_json_response"
             err_msg = "Orca CLI returned empty or unparseable JSON output"
 
-        ok = (
-            proc.returncode == 0
-            and (bool(parsed) if expects_json else True)
-            and (parsed.get("ok") is not False if parsed else True)
-        )
+        ok = (proc.returncode == 0 and (bool(parsed) if expects_json else True) and (parsed.get("ok") is not False if parsed else True))
         if not ok and err_code in COORDINATOR_DISCONNECT_CODES:
             raise CoordinatorDisconnectedError(
                 err_msg or f"Orca coordinator disconnected ({err_code})",
@@ -242,15 +202,7 @@ class OrcaClient:
                 returncode=proc.returncode,
                 payload=parsed,
             )
-        return OrcaCallResult(
-            ok=ok,
-            returncode=proc.returncode,
-            data=parsed,
-            error_code=err_code,
-            error_message=err_msg,
-            raw_stdout=stdout,
-            raw_stderr=stderr,
-        )
+        return OrcaCallResult(ok=ok, returncode=proc.returncode, data=parsed, error_code=err_code, error_message=err_msg, raw_stdout=stdout, raw_stderr=stderr)
 
     @staticmethod
     def _parse_json_output(stdout: str) -> dict[str, Any]:
@@ -290,10 +242,7 @@ class OrcaClient:
         return agents if isinstance(agents, list) else []
 
     def agent_models(self, agent_id: str, *, environment: str = "local") -> list[dict[str, Any]]:
-        res = self._invoke(
-            ["agent", "models", "--agent", agent_id, "--environment", environment, "--json"],
-            allow_nonzero=True,
-        )
+        res = self._invoke(["agent", "models", "--agent", agent_id, "--environment", environment, "--json"], allow_nonzero=True)
         if not res.ok:
             return []
         inner = self._result_dict(res.data)
@@ -302,10 +251,7 @@ class OrcaClient:
 
     def agent_context(self, worktree_path: Path, *, environment: str = "local") -> dict[str, Any]:
         resolved = str(Path(worktree_path).resolve())
-        res = self._invoke(
-            ["agent-context", "--environment", environment, "--worktree", f"path:{resolved}", "--json"],
-            allow_nonzero=True,
-        )
+        res = self._invoke(["agent-context", "--environment", environment, "--worktree", f"path:{resolved}", "--json"], allow_nonzero=True)
         return self._result_dict(res.data) if res.ok else {}
 
     def worktree_set_comment(
@@ -313,10 +259,7 @@ class OrcaClient:
     ) -> dict[str, Any]:
         resolved = str(Path(worktree_path).resolve())
         res = self._invoke(
-            [
-                "worktree", "set", "--environment", environment,
-                "--worktree", f"path:{resolved}", "--comment", comment, "--json",
-            ],
+            ["worktree", "set", "--environment", environment, "--worktree", f"path:{resolved}", "--comment", comment, "--json"],
             allow_nonzero=True,
         )
         return self._result_dict(res.data) if res.ok else {"ok": False, "error": res.error_message}
@@ -325,29 +268,12 @@ class OrcaClient:
         self, worktree_path: Path, path_or_url: str, *, environment: str = "local"
     ) -> dict[str, Any]:
         resolved = str(Path(worktree_path).resolve())
-        res = self._invoke(
-            [
-                "reference", "add", "--environment", environment,
-                "--worktree", f"path:{resolved}", path_or_url, "--json",
-            ],
-            allow_nonzero=True,
-        )
+        res = self._invoke(["reference", "add", "--environment", environment, "--worktree", f"path:{resolved}", path_or_url, "--json"], allow_nonzero=True)
         return self._result_dict(res.data) if res.ok else {"ok": False, "error": res.error_message}
 
     def worktree_show(self, worktree_path: Path) -> dict[str, Any] | None:
         resolved = str(Path(worktree_path).resolve())
-        res = self._invoke(
-            [
-                "worktree",
-                "show",
-                "--environment",
-                "local",
-                "--worktree",
-                f"path:{resolved}",
-                "--json",
-            ],
-            allow_nonzero=True,
-        )
+        res = self._invoke(["worktree", "show", "--environment", "local", "--worktree", f"path:{resolved}", "--json"], allow_nonzero=True)
         if res.ok:
             return self._result_dict(res.data)
         if res.error_code == "selector_not_found":
@@ -373,35 +299,12 @@ class OrcaClient:
             return existing
 
         # Register repo if absent (idempotent) and make external worktrees visible.
-        add_res = self._invoke(
-            [
-                "repo",
-                "add",
-                "--environment",
-                "local",
-                "--path",
-                str(repo),
-                "--kind",
-                "git",
-                "--json",
-            ],
-            allow_nonzero=True,
-        )
+        add_res = self._invoke(["repo", "add", "--environment", "local", "--path", str(repo), "--kind", "git", "--json"], allow_nonzero=True)
         if not add_res.ok and add_res.error_code not in ("already_exists", "repo_already_added"):
             # Even if repo already exists under a different error code, try repo set + re-check.
             pass
         self._invoke(
-            [
-                "repo",
-                "set",
-                "--environment",
-                "local",
-                "--repo",
-                f"path:{repo}",
-                "--external-worktree-visibility",
-                "show",
-                "--json",
-            ],
+            ["repo", "set", "--environment", "local", "--repo", f"path:{repo}", "--external-worktree-visibility", "show", "--json"],
             allow_nonzero=True,
         )
         verified = self.worktree_show(wt)
@@ -421,15 +324,7 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "run-create",
-            "--environment",
-            "local",
-            "--objective",
-            objective,
-            *self._from_args(handle),
-        ]
+        args = ["orchestration", "run-create", "--environment", "local", "--objective", objective, *self._from_args(handle)]
         if retry_request:
             args += ["--retry-request", retry_request]
         args += ["--json", "--full"]
@@ -442,43 +337,18 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "run-use",
-            "--environment",
-            "local",
-            "--id",
-            run_id,
-            *self._from_args(handle),
-        ]
+        args = ["orchestration", "run-use", "--environment", "local", "--id", run_id, *self._from_args(handle)]
         if retry_request:
             args += ["--retry-request", retry_request]
         args += ["--json", "--full"]
         return self._result_dict(self._invoke(args).data)
 
     def run_current(self, *, handle: str | None = None) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "run-current",
-            "--environment",
-            "local",
-            *self._from_args(handle),
-            "--json",
-            "--full",
-        ]
+        args = ["orchestration", "run-current", "--environment", "local", *self._from_args(handle), "--json", "--full"]
         return self._result_dict(self._invoke(args).data)
 
     def run_show(self, run_id: str) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "run-show",
-            "--environment",
-            "local",
-            "--id",
-            run_id,
-            "--json",
-            "--full",
-        ]
+        args = ["orchestration", "run-show", "--environment", "local", "--id", run_id, "--json", "--full"]
         return self._result_dict(self._invoke(args).data)
 
     def task_create(
@@ -492,9 +362,7 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".md", prefix="kapi-orca-spec-", delete=False
-        ) as tf:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md", prefix="kapi-orca-spec-", delete=False) as tf:
             tf.write(spec_text)
             spec_file = Path(tf.name)
         try:
@@ -532,19 +400,7 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "task-update",
-            "--environment",
-            "local",
-            "--id",
-            task_id,
-            "--run",
-            run_id,
-            "--status",
-            status,
-            *self._from_args(handle),
-        ]
+        args = ["orchestration", "task-update", "--environment", "local", "--id", task_id, "--run", run_id, "--status", status, *self._from_args(handle)]
         if result is not None:
             args += ["--result", result]
         if retry_request:
@@ -608,16 +464,7 @@ class OrcaClient:
         return self._result_dict(self._invoke(args, timeout_sec=max(60.0, self.timeout_sec)).data)
 
     def worker_show(self, dispatch_id: str) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "worker-show",
-            "--environment",
-            "local",
-            "--dispatch",
-            dispatch_id,
-            "--json",
-            "--full",
-        ]
+        args = ["orchestration", "worker-show", "--environment", "local", "--dispatch", dispatch_id, "--json", "--full"]
         return self._result_dict(self._invoke(args).data)
 
     def worker_read(
@@ -628,36 +475,14 @@ class OrcaClient:
         cursor: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "worker-read",
-            "--environment",
-            "local",
-            "--dispatch",
-            dispatch_id,
-            "--source",
-            source,
-            "--limit",
-            str(int(limit)),
-        ]
+        args = ["orchestration", "worker-read", "--environment", "local", "--dispatch", dispatch_id, "--source", source, "--limit", str(int(limit))]
         if cursor:
             args += ["--cursor", cursor]
         args += ["--json", "--full"]
         return self._result_dict(self._invoke(args).data)
 
     def worker_list(self, *, run_id: str, limit: int = 100) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "worker-list",
-            "--environment",
-            "local",
-            "--run",
-            run_id,
-            "--limit",
-            str(int(limit)),
-            "--json",
-            "--full",
-        ]
+        args = ["orchestration", "worker-list", "--environment", "local", "--run", run_id, "--limit", str(int(limit)), "--json", "--full"]
         return self._result_dict(self._invoke(args).data)
 
     def worker_stop(
@@ -667,14 +492,7 @@ class OrcaClient:
         retry_request: str | None = None,
     ) -> OrcaCallResult:
         """Stop and fence a supervised worker; returns raw OrcaCallResult to inspect ``stop_unknown``."""
-        args = [
-            "orchestration",
-            "worker-stop",
-            "--environment",
-            "local",
-            "--dispatch",
-            dispatch_id,
-        ]
+        args = ["orchestration", "worker-stop", "--environment", "local", "--dispatch", dispatch_id]
         if retry_request:
             args += ["--retry-request", retry_request]
         args += ["--json", "--full"]
@@ -687,14 +505,7 @@ class OrcaClient:
         retry_request: str | None = None,
     ) -> OrcaCallResult:
         """Fence a worker without claiming its process stopped."""
-        args = [
-            "orchestration",
-            "worker-abandon",
-            "--environment",
-            "local",
-            "--dispatch",
-            dispatch_id,
-        ]
+        args = ["orchestration", "worker-abandon", "--environment", "local", "--dispatch", dispatch_id]
         if retry_request:
             args += ["--retry-request", retry_request]
         args += ["--json", "--full"]
@@ -706,43 +517,18 @@ class OrcaClient:
         *,
         retry_request: str | None = None,
     ) -> OrcaCallResult:
-        args = [
-            "orchestration",
-            "worker-release",
-            "--environment",
-            "local",
-            "--dispatch",
-            dispatch_id,
-        ]
+        args = ["orchestration", "worker-release", "--environment", "local", "--dispatch", dispatch_id]
         if retry_request:
             args += ["--retry-request", retry_request]
         args += ["--json", "--full"]
         return self._invoke(args, allow_nonzero=True)
 
     def worker_keep_open(self, dispatch_id: str) -> OrcaCallResult:
-        args = [
-            "orchestration",
-            "worker-keep-open",
-            "--environment",
-            "local",
-            "--dispatch",
-            dispatch_id,
-            "--json",
-            "--full",
-        ]
+        args = ["orchestration", "worker-keep-open", "--environment", "local", "--dispatch", dispatch_id, "--json", "--full"]
         return self._invoke(args, allow_nonzero=True)
 
     def request_show(self, request_id: str) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "request-show",
-            "--environment",
-            "local",
-            "--request",
-            request_id,
-            "--json",
-            "--full",
-        ]
+        args = ["orchestration", "request-show", "--environment", "local", "--request", request_id, "--json", "--full"]
         return self._result_dict(self._invoke(args).data)
 
     # ── Structured Messaging & Decision Gates ────────────────────────────
@@ -759,9 +545,7 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".txt", prefix="kapi-orca-body-", delete=False
-        ) as tf:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", prefix="kapi-orca-body-", delete=False) as tf:
             tf.write(body)
             body_file = Path(tf.name)
         try:
@@ -800,15 +584,7 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "check",
-            "--environment",
-            "local",
-            "--run",
-            run_id,
-            *self._from_args(handle),
-        ]
+        args = ["orchestration", "check", "--environment", "local", "--run", run_id, *self._from_args(handle)]
         if peek:
             args.append("--peek")
         if types:
@@ -827,23 +603,11 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".txt", prefix="kapi-orca-reply-", delete=False
-        ) as tf:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", prefix="kapi-orca-reply-", delete=False) as tf:
             tf.write(body)
             body_file = Path(tf.name)
         try:
-            args = [
-                "orchestration",
-                "reply",
-                "--environment",
-                "local",
-                "--id",
-                message_id,
-                "--body-file",
-                str(body_file),
-                *self._from_args(handle),
-            ]
+            args = ["orchestration", "reply", "--environment", "local", "--id", message_id, "--body-file", str(body_file), *self._from_args(handle)]
             if run_id:
                 args += ["--run", run_id]
             if retry_request:
@@ -888,17 +652,7 @@ class OrcaClient:
         retry_request: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "gate-resolve",
-            "--environment",
-            "local",
-            "--id",
-            gate_id,
-            "--resolution",
-            resolution,
-            *self._from_args(handle),
-        ]
+        args = ["orchestration", "gate-resolve", "--environment", "local", "--id", gate_id, "--resolution", resolution, *self._from_args(handle)]
         if retry_request:
             args += ["--retry-request", retry_request]
         args += ["--json", "--full"]
@@ -911,15 +665,7 @@ class OrcaClient:
         status: str | None = None,
         handle: str | None = None,
     ) -> dict[str, Any]:
-        args = [
-            "orchestration",
-            "gate-list",
-            "--environment",
-            "local",
-            "--run",
-            run_id,
-            *self._from_args(handle),
-        ]
+        args = ["orchestration", "gate-list", "--environment", "local", "--run", run_id, *self._from_args(handle)]
         if status:
             args += ["--status", status]
         args += ["--json", "--full"]

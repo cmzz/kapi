@@ -101,8 +101,13 @@ def migrate_env(environ: MutableMapping[str, str] | None = None) -> None:
 
 
 def home_dir(home: str | Path | None = None) -> Path:
-    """``~/.kapi`` — where new worktrees and databases are created."""
-    return (Path(home) if home is not None else Path.home()) / HOME_DIRNAME
+    """``$KAPI_HOME`` (when set and ``home`` is omitted) or ``~/.kapi``."""
+    if home is not None:
+        return Path(home) / HOME_DIRNAME
+    env_home = os.environ.get("KAPI_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home() / HOME_DIRNAME
 
 
 def legacy_home_dir(home: str | Path | None = None) -> Path:

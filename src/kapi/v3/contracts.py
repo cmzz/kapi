@@ -94,6 +94,111 @@ def _check_entrypoint(command: str, root: Path, protected: dict[str, str]) -> No
             raise ValueError(f"contract_unprotected_oracle_entrypoint:{word}")
 
 
+_UNSAFE_GLOB_CHARS = frozenset("?[]")
+
+
+def canonicalize_scope_rule(raw: str, *, strict: bool = True) -> tuple[str, str]:
+    """Canonical single-source scope grammar returning ``(normalized_prefix, mode)``.
+
+    Supported forms (fail-closed on all other glob/traversal/absolute inputs):
+    - ``.``, ``*``, ``**``, ``**/*`` -> ``("", "repo_wildcard")``
+    - ``dir``, ``dir/``, ``dir/**``, ``dir/**/*`` -> ``("dir", "subtree")``
+    - ``dir/*`` -> ``("dir", "direct_children")``
+    """
+    if not isinstance(raw, str) or "\0" in raw or any(ord(c) < 32 for c in raw):
+        raise ValueError(f"contract_invalid_path:{raw!r}")
+    if "\\" in raw:
+        raise ValueError(f"contract_invalid_path:{raw!r}")
+    s = raw.strip()
+    if not s:
+        if strict:
+            raise ValueError(f"contract_invalid_path:{raw!r}")
+        return ("", "repo_wildcard")
+    if s in (".", "*", "**", "**/*"):
+        return ("", "repo_wildcard")
+    if s.startswith("/") or (len(s) >= 2 and s[1] == ":" and s[0].isalpha()):
+        if strict:
+            raise ValueError(f"contract_invalid_path:{raw!r}")
+        return ("", "repo_wildcard")
+    mode = "subtree"
+    if s.endswith("/**/*"):
+        s = s[:-5]
+    elif s.endswith("/**"):
+        s = s[:-3]
+    elif s.endswith("/*"):
+        s = s[:-2]
+        mode = "direct_children"
+    s = s.rstrip("/")
+    while s.startswith("./"):
+        s = s[2:]
+    if not s or s == ".":
+        return ("", "repo_wildcard") if mode == "subtree" else ("", "direct_children")
+    if "*" in s or any(ch in _UNSAFE_GLOB_CHARS for ch in s):
+        raise ValueError(f"unsupported_write_scope_glob:{raw!r}")
+    parts = [p for p in s.split("/") if p and p != "."]
+    if not parts or any(p == ".." or p.casefold() == ".git" for p in parts):
+        raise ValueError(f"contract_invalid_path:{raw!r}")
+    return ("/".join(parts), mode)
+
+
+def format_canonical_scope(raw: str, *, strict: bool = True) -> str:
+    prefix, mode = canonicalize_scope_rule(raw, strict=strict)
+    if mode == "repo_wildcard":
+        return "."
+    if mode == "direct_children":
+        return f"{prefix}/*" if prefix else "./*"
+    return prefix
+
+
+def scope_matches_path(scope: str, git_path: str, *, case_insensitive: bool = False) -> bool:
+    prefix, mode = canonicalize_scope_rule(scope, strict=True)
+    gp = git_path.casefold() if case_insensitive else git_path
+    pf = prefix.casefold() if case_insensitive else prefix
+    if mode == "repo_wildcard":
+        return True
+    if mode == "direct_children":
+        if not pf:
+            return "/" not in gp
+        if not gp.startswith(pf + "/"):
+            return False
+        rest = gp[len(pf) + 1 :]
+        return bool(rest) and "/" not in rest
+    return gp == pf or gp.startswith(pf + "/")
+
+
+def scope_contains(parent: str, child: str) -> bool:
+    p_pf, p_mode = canonicalize_scope_rule(parent, strict=True)
+    c_pf, c_mode = canonicalize_scope_rule(child, strict=True)
+    if p_mode == "repo_wildcard":
+        return True
+    if c_mode == "repo_wildcard":
+        return False
+    if p_mode == "direct_children":
+        if c_mode == "direct_children":
+            return p_pf == c_pf
+        return scope_matches_path(parent, c_pf) and False  # subtree cannot fit inside direct_children
+    # parent is subtree(p_pf)
+    return c_pf == p_pf or c_pf.startswith(p_pf + "/")
+
+
+def scopes_overlap(scope_a: str, scope_b: str) -> bool:
+    a_pf, a_mode = canonicalize_scope_rule(scope_a, strict=True)
+    b_pf, b_mode = canonicalize_scope_rule(scope_b, strict=True)
+    if a_mode == "repo_wildcard" or b_mode == "repo_wildcard":
+        return True
+    if a_pf == b_pf:
+        return True
+    if a_mode == "subtree" and b_pf.startswith(a_pf + "/"):
+        return True
+    if b_mode == "subtree" and a_pf.startswith(b_pf + "/"):
+        return True
+    if a_mode == "direct_children" and scope_matches_path(scope_a, b_pf):
+        return True
+    if b_mode == "direct_children" and scope_matches_path(scope_b, a_pf):
+        return True
+    return False
+
+
 def _relative(name: str) -> str:
     if not isinstance(name, str) or not name.strip() or "\\" in name or "\0" in name:
         raise ValueError("contract_invalid_path")
@@ -108,7 +213,7 @@ def _relative(name: str) -> str:
 
 
 def _inside(path: str, parent: str) -> bool:
-    return parent == "." or path == parent or path.startswith(parent + "/")
+    return scope_matches_path(parent, path)
 
 
 def _reserved(contract: dict, path: str) -> bool:
@@ -120,18 +225,20 @@ def _reserved(contract: dict, path: str) -> bool:
         *contract["protected_paths"],
         *contract["sources"],
     ]
-    return any(_inside(path.casefold(), name.casefold()) for name in protected)
+    return any(scope_matches_path(name, path, case_insensitive=True) for name in protected)
 
 
 def validate_scopes(contract: dict, write_scopes: list[str] | None = None) -> list[str]:
     """An omitted task scope inherits its goal. Empty goal scope is read-only."""
-    allowed = contract["write_scopes"]
+    allowed = [format_canonical_scope(a) for a in contract["write_scopes"]]
     scopes = allowed if write_scopes is None else write_scopes
     if not isinstance(scopes, list):
         raise ValueError("contract_invalid_scopes")
-    result = sorted({_relative(s) for s in scopes})
+    result = sorted({format_canonical_scope(s) for s in scopes})
     for path in result:
-        if _reserved(contract, path) or not any(_inside(path, a) for a in allowed):
+        pf, _mode = canonicalize_scope_rule(path)
+        check_target = pf or "."
+        if (pf and _reserved(contract, check_target)) or not any(scope_contains(a, path) for a in allowed):
             raise ValueError(f"contract_scope_exceeded:{path}")
     return result
 
@@ -145,7 +252,7 @@ def check_paths(
     for raw in changed_files:
         name = _relative(raw)
         if _reserved(contract, name) or not any(
-            _inside(name, scope) for scope in allowed
+            scope_matches_path(scope, name) for scope in allowed
         ):
             raise ValueError(f"contract_write_forbidden:{name}")
 
@@ -826,7 +933,7 @@ def compile_contract(
             "sources": sources,
             "uncommitted": sorted(changed),
             "exclusions": exclusions_text,
-            "write_scopes": sorted({_relative(s) for s in write_scopes or []}),
+            "write_scopes": sorted({format_canonical_scope(s) for s in write_scopes or []}),
             "policy_version": 2,
             "policy": policy or {},
         }

@@ -75,39 +75,17 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
         "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
         "phase", "status", "duration_ms", "archive_commit", "total_rounds", "pointer",
     }),
-    "agent.spawn": frozenset({
-        "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
-        "phase", "round", "tokens", "pointer",
-    }),
+    "agent.spawn": frozenset({"proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id", "phase", "round", "tokens", "pointer"}),
     # auto_decide.py：apply_decision() 落地一条决策后 emit（best-effort）
-    "auto_decide.decision": frozenset({
-        "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
-        "trigger", "action", "reason", "seq", "applied",
-    }),
+    "auto_decide.decision": frozenset({"proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id", "trigger", "action", "reason", "seq", "applied"}),
     # merge_queue.py：MergeQueue._emit_telemetry() 的公共基础字段
     # （kind 由调用点传入字符串字面量；各 kind 在此基础上各自附加字段，见下方逐条登记）
-    "merge_enqueued": frozenset({
-        "proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count",
-    }),
-    "merge_state_error": frozenset({
-        "proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count",
-        "error",
-    }),
-    "merge_done": frozenset({
-        "proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count",
-        "archive_ok",
-    }),
-    "merge_evicted": frozenset({
-        "proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count",
-        "reason",
-    }),
-    "merge_evict_limit": frozenset({
-        "proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count",
-    }),
-    "merge_evict_auto_decide_failed": frozenset({
-        "proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count",
-        "fallback_err",
-    }),
+    "merge_enqueued": frozenset({"proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count"}),
+    "merge_state_error": frozenset({"proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count", "error"}),
+    "merge_done": frozenset({"proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count", "archive_ok"}),
+    "merge_evicted": frozenset({"proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count", "reason"}),
+    "merge_evict_limit": frozenset({"proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count"}),
+    "merge_evict_auto_decide_failed": frozenset({"proj_key", "run_ts", "change_id", "change_seq", "dag_layer", "eviction_count", "fallback_err"}),
     # spec_report.py：cli_spec_report() 写完 json/md 后 emit（best-effort）
     "spec.report": frozenset({
         "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id", "status",
@@ -140,10 +118,7 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
     }),
     # pipeline.py：结算观测自身失败（如 state 不可读、预算配置非法）时 best-effort
     # 留痕（change change-wall-clock-budget，design D13）。
-    "phase.budget_settlement_check_failed": frozenset({
-        "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
-        "phase", "error",
-    }),
+    "phase.budget_settlement_check_failed": frozenset({"proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id", "phase", "error"}),
     # pipeline.py::_reconcile_and_check_budget_gate()：post-enter 门禁已经真实判定
     # 超限，但 checkpoint="phase-start-gate" 的 phase.budget_exceeded telemetry 写入
     # 本身失败时 best-effort 留痕（round-6 review 修复 F2）。与
@@ -159,21 +134,11 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
         "phase", "error", "cumulative_ms", "budget_ms",
     }),
     # Project Check Ratchet（change: project-check-ratchet）：项目级确定性检查生命周期事件
-    "check.proposed": frozenset({
-        "proj_key", "check_id", "layer", "engine", "category",
-    }),
-    "check.proven": frozenset({
-        "proj_key", "check_id", "layer", "engine", "proof_mode", "passed", "median_ms",
-    }),
-    "check.promoted": frozenset({
-        "proj_key", "check_id", "layer", "engine", "recipe_name",
-    }),
-    "check.retired": frozenset({
-        "proj_key", "check_id", "status", "reason", "superseded_by",
-    }),
-    "check.caught": frozenset({
-        "proj_key", "check_id", "layer", "engine", "duration_ms",
-    }),
+    "check.proposed": frozenset({"proj_key", "check_id", "layer", "engine", "category"}),
+    "check.proven": frozenset({"proj_key", "check_id", "layer", "engine", "proof_mode", "passed", "median_ms"}),
+    "check.promoted": frozenset({"proj_key", "check_id", "layer", "engine", "recipe_name"}),
+    "check.retired": frozenset({"proj_key", "check_id", "status", "reason", "superseded_by"}),
+    "check.caught": frozenset({"proj_key", "check_id", "layer", "engine", "duration_ms"}),
 }
 
 # token 估算系数：bytes / 4 ≈ tokens（OpenAI/Anthropic tokenizer 在中英混合文本上的中位数）。
@@ -270,13 +235,7 @@ def _build_tokens(prompt_file: Path | str | None, output_file: Path | str | None
     ob, ot = estimate_tokens_file(output_file)
     if pb is None and ob is None:
         return None
-    return {
-        "prompt_bytes": pb,
-        "output_bytes": ob,
-        "est_input_tokens": pt,
-        "est_output_tokens": ot,
-        "method": f"bytes_div_{TOKEN_BYTES_PER}",
-    }
+    return {"prompt_bytes": pb, "output_bytes": ob, "est_input_tokens": pt, "est_output_tokens": ot, "method": f"bytes_div_{TOKEN_BYTES_PER}"}
 
 
 # ============================================================
@@ -506,12 +465,7 @@ def aggregate(
             "done": b["done"],
             "failed": b["failed"],
             "failure_rate": round(b["failed"] / b["count"], 4) if b["count"] else 0.0,
-            "duration_ms": {
-                "p50": _percentile(durs, 50),
-                "p95": _percentile(durs, 95),
-                "max": max(durs) if durs else None,
-                "sum": sum(durs) if durs else 0,
-            },
+            "duration_ms": {"p50": _percentile(durs, 50), "p95": _percentile(durs, 95), "max": max(durs) if durs else None, "sum": sum(durs) if durs else 0},
             "est_input_tokens_sum": b["est_input_tokens"],
             "est_output_tokens_sum": b["est_output_tokens"],
             "retry_count_sum": b["retry_count"],
@@ -522,9 +476,7 @@ def aggregate(
             "verdicts": dict(b["verdicts"]),
             "top_blocking_categories": _top_n_dict(b["blocking_categories"], 5),
             "spec_attribution_counts": dict(b["spec_attribution_counts"]),
-            "spec_attributable_blocking_rate": _spec_attributable_rate(
-                b["spec_attribution_counts"]
-            ),
+            "spec_attributable_blocking_rate": _spec_attributable_rate(b["spec_attribution_counts"]),
         }
     return out
 
@@ -731,12 +683,7 @@ def cage_stats(
         if count == 0:
             untriggered.append(name)
 
-    return {
-        "cages": cage_counts,
-        "untriggered": untriggered,
-        "no_data": no_data,
-        "runs_observed": runs_observed,
-    }
+    return {"cages": cage_counts, "untriggered": untriggered, "no_data": no_data, "runs_observed": runs_observed}
 
 
 # ============================================================
@@ -840,9 +787,7 @@ def cli_agg(args: argparse.Namespace) -> None:
         bys = ["phase", "change", "week"]
 
     out: dict[str, Any] = {"ok": True, "since": args.since, "by": {}}
-    events_cached = [
-        ev for ev in iter_events() if _within_since(ev.get("ts", ""), since_dt)
-    ]
+    events_cached = [ev for ev in iter_events() if _within_since(ev.get("ts", ""), since_dt)]
     for by in bys:
         agg = aggregate(events_cached, by=by)
         out["by"][by] = agg
@@ -851,11 +796,7 @@ def cli_agg(args: argparse.Namespace) -> None:
             target = aggregates_dir() / f"by-{by}.json"
             try:
                 target.write_text(
-                    json.dumps(
-                        {"generated_at": _now_iso(), "since": args.since, "data": agg},
-                        ensure_ascii=False,
-                        indent=2,
-                    )
+                    json.dumps({"generated_at": _now_iso(), "since": args.since, "data": agg}, ensure_ascii=False, indent=2)
                     + "\n",
                     encoding="utf-8",
                 )
@@ -873,19 +814,9 @@ def cli_hotspots(args: argparse.Namespace) -> None:
     except ValueError as e:
         _io.emit_error("invalid_since", str(e), exit_code=2)
         return
-    events_filtered = [
-        ev for ev in iter_events() if _within_since(ev.get("ts", ""), since_dt)
-    ]
+    events_filtered = [ev for ev in iter_events() if _within_since(ev.get("ts", ""), since_dt)]
     hs = hotspots(events_filtered, top=args.top)
-    _io.emit(
-        {
-            "ok": True,
-            "since": args.since,
-            "top": args.top,
-            "events_considered": len(events_filtered),
-            "hotspots": hs,
-        }
-    )
+    _io.emit({"ok": True, "since": args.since, "top": args.top, "events_considered": len(events_filtered), "hotspots": hs})
 
 
 def cli_estimate_tokens(args: argparse.Namespace) -> None:
@@ -895,15 +826,7 @@ def cli_estimate_tokens(args: argparse.Namespace) -> None:
         _io.emit_error("file_not_found", f"文件不存在：{path}", exit_code=3)
         return
     size, tokens = estimate_tokens_file(path)
-    _io.emit(
-        {
-            "ok": True,
-            "file": str(path),
-            "bytes": size,
-            "est_tokens": tokens,
-            "method": f"bytes_div_{TOKEN_BYTES_PER}",
-        }
-    )
+    _io.emit({"ok": True, "file": str(path), "bytes": size, "est_tokens": tokens, "method": f"bytes_div_{TOKEN_BYTES_PER}"})
 
 
 def cli_cages(args: argparse.Namespace) -> None:
@@ -926,15 +849,9 @@ def cli_cages(args: argparse.Namespace) -> None:
     min_runs = args.min_runs if hasattr(args, "min_runs") and args.min_runs is not None else CAGE_MIN_RUNS_THRESHOLD
 
     # 计算 retained 笼子集合（人在回路裁决保留，不参与删除候选计算）
-    retained_names: set[str] = {
-        cage["name"] for cage in _CAGE_DEFS if cage.get("retained")
-    }
+    retained_names: set[str] = {cage["name"] for cage in _CAGE_DEFS if cage.get("retained")}
 
-    deletion_candidates = (
-        [name for name in stats["untriggered"] if name not in retained_names]
-        if stats["runs_observed"] >= min_runs
-        else []
-    )
+    deletion_candidates = ([name for name in stats["untriggered"] if name not in retained_names] if stats["runs_observed"] >= min_runs else [])
 
     _io.emit(
         {
@@ -1178,11 +1095,7 @@ def emit_archive_done(
         "duration_ms": duration_ms,
         "archive_commit": archive_commit,
         "total_rounds": total_rounds,
-        "pointer": _build_pointer(
-            state_json=state_json,
-            run_events=run_events,
-            per_change_events=(Path(base) / "events.jsonl") if base else None,
-        ),
+        "pointer": _build_pointer(state_json=state_json, run_events=run_events, per_change_events=(Path(base) / "events.jsonl") if base else None),
     }
     emit_event(record)
 
@@ -1211,19 +1124,10 @@ def emit_agent_spawn(
         "change_id": change_id,
         "phase": phase,
         "round": round_n,
-        "tokens": {
-            "prompt_bytes": size,
-            "est_input_tokens": est,
-            "output_bytes": None,
-            "est_output_tokens": None,
-            "method": f"bytes_div_{TOKEN_BYTES_PER}",
-        }
+        "tokens": {"prompt_bytes": size, "est_input_tokens": est, "output_bytes": None, "est_output_tokens": None, "method": f"bytes_div_{TOKEN_BYTES_PER}"}
         if size is not None
         else None,
-        "pointer": _build_pointer(
-            state_json=state_json,
-            prompt_md=pf,
-        ),
+        "pointer": _build_pointer(state_json=state_json, prompt_md=pf),
     }
     emit_event(record)
 

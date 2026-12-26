@@ -177,6 +177,11 @@ def format_bounded_report_summary(
             lines.append("stdout_tail:\n" + stdout_t)
         if stderr_t:
             lines.append("stderr_tail:\n" + stderr_t)
+        for chk in (receipt.get("checks") or [])[:4]:
+            if isinstance(chk, dict) and not chk.get("passed", chk.get("ok", True)):
+                content = str(chk.get("content") or chk.get("output") or "").strip()
+                if content:
+                    lines.append(f"failed_check[{chk.get('id') or chk.get('name') or 'check'}]:\n" + _truncate_head_tail(content, 1200))
 
     ev_proj = _digest.format_evidence_review_projection(att.get("evidence_review"))
     if ev_proj:
@@ -314,6 +319,85 @@ def _active_inflight_code_tasks(store: KapiStore, goal_id: str) -> list[dict[str
     return out
 
 
+def recover_expired_verifying_attempts(
+    store: KapiStore,
+    goal_id: str,
+    *,
+    now_ts: float | None = None,
+    max_infra_retries: int = 3,
+) -> list[dict[str, Any]]:
+    """Bounded CAS recovery for expired receipt-less ``verifying`` zombie attempts in host-native mode.
+
+    Never drops a persisted Oracle receipt (receipt-bearing zombies are handled by reconcile Fault Point 3).
+    """
+    now = now_ts if now_ts is not None else time.time()
+    recovered: list[dict[str, Any]] = []
+    goal = store.get_goal(goal_id)
+    repo_root = Path(goal["repo_root"])
+    for att in store.list_attempts(goal_id):
+        if att.get("status") != "verifying":
+            continue
+        if att.get("oracle_receipt") is not None:
+            continue
+        if float(att.get("lease_expires_at") or 0.0) > now:
+            continue
+        aid = att["attempt_id"]
+        prior_reclaims = store.count_verifying_reclaims(goal_id, aid)
+        next_count = prior_reclaims + 1
+        if next_count >= max_infra_retries:
+            failed = store.fail_exhausted_verification(
+                aid, reason="verifying_timeout_exhausted", now_ts=now
+            )
+            if failed is not None and failed.get("status") == "failed":
+                if att.get("worktree_path") and not store.is_worktree_locked(aid):
+                    _daemon._cleanup_worktree(repo_root, Path(att["worktree_path"]), att.get("attempt_branch"))
+                recovered.append({"attempt_id": aid, "action": "failed_verifying_timeout_exhausted"})
+            continue
+        if not store.reclaim_expired_verification(aid, now_ts=now):
+            continue
+        with store._tx() as conn:
+            store._append_event(
+                conn,
+                goal_id,
+                "attempt.verifying_reclaimed",
+                {"attempt_id": aid, "task_id": att["task_id"], "reclaim_count": next_count},
+            )
+        recovered.append({"attempt_id": aid, "action": "reclaimed_to_committed", "reclaim_count": next_count})
+    return recovered
+
+
+def extract_remediation_guidance(store: KapiStore, goal_id: str) -> dict[str, Any] | None:
+    """Return structured remediation guidance when the goal has a rejected review/final attempt."""
+    rejected = next(
+        (
+            a for a in reversed(store.list_attempts(goal_id))
+            if a.get("status") in ("rejected", "failed")
+            and (
+                (a.get("evidence_review") or {}).get("status") == "reject"
+                or a.get("rejection_reason") == "readonly_review_blocking_findings"
+            )
+        ),
+        None,
+    )
+    if rejected is None:
+        return None
+    proj = _digest.format_evidence_review_projection(rejected.get("evidence_review"))
+    rem_count = sum(1 for ev in store.list_events(goal_id) if ev.get("kind") == "remediation.added")
+    aid = rejected["attempt_id"]
+    return {
+        "source_attempt_id": aid,
+        "task_id": rejected.get("task_id"),
+        "rejection_reason": rejected.get("rejection_reason"),
+        "summary": (proj or {}).get("reason") or "",
+        "blocking_findings": (proj or {}).get("blocking_findings") or [],
+        "remediation_count": rem_count,
+        "remediation_command": (
+            f"kapi task add-remediation --goal-id {goal_id} --from-attempt {aid} "
+            f"--subject '<fix summary>' --description '<exact fix plan>'"
+        ),
+    }
+
+
 def list_ready_tasks(
     store: KapiStore,
     goal_id: str,
@@ -333,7 +417,18 @@ def list_ready_tasks(
     selectable, blocked_ready = _mq.explain_parallel_selection(
         ready, inflight_code, max_concurrency=cap
     )
-    return {
+    now = time.time()
+    stale_verifying = [
+        {
+            "attempt_id": a["attempt_id"],
+            "task_id": a["task_id"],
+            "has_receipt": a.get("oracle_receipt") is not None,
+            "lease_expired_sec": round(now - float(a.get("lease_expires_at") or 0.0), 1),
+        }
+        for a in store.list_attempts(goal_id)
+        if a.get("status") == "verifying" and float(a.get("lease_expires_at") or 0.0) <= now
+    ]
+    out: dict[str, Any] = {
         "ok": True,
         "goal_id": goal_id,
         "phase": goal["phase"],
@@ -354,7 +449,14 @@ def list_ready_tasks(
             for t in selectable
         ],
         "blocked_ready_tasks": blocked_ready,
+        "stale_verifying_attempts": stale_verifying,
     }
+    if stale_verifying:
+        out["recover_command"] = f"kapi daemon reconcile --goal-id {goal_id}"
+    rem = extract_remediation_guidance(store, goal_id)
+    if rem is not None and goal["phase"] in ("needs_human", "active") and not selectable:
+        out["remediation_guidance"] = rem
+    return out
 
 
 def _resolve_worker_and_verifier(
@@ -414,6 +516,7 @@ def checkout_task(
     goal = store.get_goal(goal_id)
     if goal["phase"] != "active":
         raise ConflictError(f"goal {goal_id} is not active (phase={goal['phase']})")
+    recover_expired_verifying_attempts(store, goal_id)
     if goal.get("wait_kind"):
         raise ConflictError(f"goal {goal_id} is in wait state ({goal['wait_kind']})")
     if task_id is not None and store.has_blocking_approval(goal_id, task_id=task_id):
@@ -656,6 +759,9 @@ def submit_attempt(
     dispatch_fn: Callable[..., _router.ExecutionResult] = _router.dispatch_profile,
     notify_config: Any | None = None,
     auto_reclaim: bool = True,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    actual_usd: float | None = None,
 ) -> dict[str, Any]:
     """Seal, independently verify (Oracle + cross-vendor review), and promote a host-native subagent attempt."""
     goal = store.get_goal(goal_id)
@@ -716,7 +822,14 @@ def submit_attempt(
                 "report_summary": format_bounded_report_summary(failed_att, archived_patch=archived_patch),
             }
         try:
-            _external._seal_external(store, store.get_goal(goal_id), fresh_att)
+            _external._seal_external(
+                store,
+                store.get_goal(goal_id),
+                fresh_att,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                actual_usd=actual_usd,
+            )
         except ValueError as exc:
             reason = str(exc) or "host_seal_rejected"
             archived_patch = _archive_rejected_patch(
@@ -793,6 +906,13 @@ def submit_attempt(
             pass
 
     updated_goal = store.get_goal(goal_id)
+    if updated_goal["phase"] in ("verified", "aborted"):
+        try:
+            from . import gc as _gc
+
+            _gc.retire_goal_resources(store, goal_id, reason=f"goal_{updated_goal['phase']}")
+        except Exception:
+            pass
     ready_info = list_ready_tasks(store, goal_id)
     action = (
         "goal_verified"
@@ -814,6 +934,11 @@ def submit_attempt(
         "candidate_commit": final_att.get("candidate_commit"),
         "rejection_reason": final_att.get("rejection_reason"),
         "evidence_review": review_projection or None,
+        "remediation_guidance": (
+            extract_remediation_guidance(store, goal_id)
+            if final_att["status"] in ("rejected", "failed")
+            else None
+        ),
         "archived_patch": archived_patch,
         "report_summary": report_summary,
         "oracle_receipt": bounded_receipt,

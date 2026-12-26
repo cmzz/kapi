@@ -277,11 +277,40 @@ def _check_shared_context(*, repo_root: Path | None) -> dict:
     }
 
 
+def _check_openspec(*, which, check_upstream: bool = False) -> dict:
+    """OpenSpec CLI 可用性、版本与兼容性检查（默认纯本地只读，零网络阻塞）。"""
+    from . import openspec_tool as _ost
+
+    resolved = which("openspec")
+    if resolved is None:
+        return _check_bin("openspec", required=False, which=which)
+    info = _ost.check_openspec_status(which=which, check_upstream=check_upstream)
+    ver = info.get("installed_version") or "unknown"
+    latest = info.get("latest_version")
+    status = "ok"
+    detail = f"已找到：{resolved}（v{ver}）"
+    if info.get("compatible") is False:
+        status = "warn"
+        detail += f"；超出测试兼容范围 {info.get('tested_range')}"
+    elif info.get("update_available") and latest:
+        status = "warn"
+        kind = "跨大版本" if info.get("is_major_upgrade") else "小版本"
+        flag = " --allow-major --apply" if info.get("is_major_upgrade") else " --apply"
+        detail += f"；发现新版本 v{latest}（{kind}，运行 `kapi openspec update{flag}`）"
+    return {
+        "name": "openspec",
+        "status": status,
+        "detail": detail,
+        "required": False,
+    }
+
+
 def gather_checks(
     *,
     home: Path,
     repo_root: Path | None,
     which=shutil.which,
+    check_upstream: bool = False,
 ) -> list[dict]:
     """纯函数核：返回全部体检项。
 
@@ -292,7 +321,10 @@ def gather_checks(
     """
     checks: list[dict] = []
     for name, required in _BIN_CHECKS:
-        checks.append(_check_bin(name, required=required, which=which))
+        if name == "openspec":
+            checks.append(_check_openspec(which=which, check_upstream=check_upstream))
+        else:
+            checks.append(_check_bin(name, required=required, which=which))
     checks.append(_check_portable_timeout(home=home, which=which))
     checks.append(_check_schema(home=home))
     checks.append(_check_mimo_env(home=home))
@@ -365,7 +397,26 @@ def run(args: argparse.Namespace) -> None:
             raise SystemExit(1)
         return
 
-    checks = gather_checks(home=home, repo_root=repo_root, which=shutil.which)
+    if getattr(args, "update_openspec", False) or getattr(args, "auto_update_openspec", False):
+        from . import openspec_tool as _ost
+
+        res = _ost.update_openspec(
+            apply=bool(getattr(args, "apply", False) or getattr(args, "auto_update_openspec", False)),
+            allow_major=bool(getattr(args, "allow_major", False)),
+            auto_mode=bool(getattr(args, "auto_update_openspec", False)),
+            which=shutil.which,
+        )
+        _io.emit(res)
+        if not res.get("ok"):
+            raise SystemExit(1)
+        return
+
+    checks = gather_checks(
+        home=home,
+        repo_root=repo_root,
+        which=shutil.which,
+        check_upstream=bool(getattr(args, "check_updates", False)),
+    )
     report = build_report(checks)
     _io.emit(report)
 

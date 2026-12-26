@@ -358,7 +358,8 @@ def default_workspace_db_path(workspace_root: Path) -> Path:
     if local_kapi.is_dir():
         return local_kapi / "workspace.db"
     digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
-    return Path.home() / ".kapi" / "v3" / "workspaces" / f"{digest}.db"
+    from .. import _legacy
+    return _legacy.home_dir() / "v3" / "workspaces" / f"{digest}.db"
 
 
 class WorkspaceStore:

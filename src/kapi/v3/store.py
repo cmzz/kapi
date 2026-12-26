@@ -143,167 +143,7 @@ def default_db_path(repo_root: Path | None = None) -> Path:
     return new
 
 
-_SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-
-CREATE TABLE IF NOT EXISTS goals (
-    goal_id TEXT PRIMARY KEY,
-    revision INTEGER NOT NULL DEFAULT 1,
-    title TEXT NOT NULL,
-    objective TEXT NOT NULL,
-    repo_root TEXT NOT NULL,
-    base_branch TEXT NOT NULL,
-    goal_branch TEXT NOT NULL,
-    oracle_cmd TEXT NOT NULL,
-    oracle_version TEXT NOT NULL DEFAULT '1',
-    protected_paths_json TEXT NOT NULL DEFAULT '[]',
-    protected_hashes_json TEXT NOT NULL DEFAULT '{}',
-    metric_direction TEXT NOT NULL DEFAULT 'higher',
-    target_metric REAL,
-    phase TEXT NOT NULL DEFAULT 'active',
-    blocked_code TEXT,
-    blocked_message TEXT,
-    total_budget_usd REAL NOT NULL DEFAULT 50.0,
-    daily_budget_usd REAL NOT NULL DEFAULT 15.0,
-    max_no_progress_rounds INTEGER NOT NULL DEFAULT 5,
-    no_progress_streak INTEGER NOT NULL DEFAULT 0,
-    max_rounds INTEGER NOT NULL DEFAULT 100,
-    rounds_completed INTEGER NOT NULL DEFAULT 0,
-    best_checkpoint_id TEXT,
-    best_metric REAL,
-    generator_profile TEXT NOT NULL DEFAULT 'deepseek',
-    verifier_profile TEXT NOT NULL DEFAULT 'codex',
-    holdout_dir TEXT NOT NULL DEFAULT '',
-    holdout_hashes_json TEXT NOT NULL DEFAULT '{}',
-    verifier_review_mode TEXT NOT NULL DEFAULT 'off',
-    budget_policy TEXT NOT NULL DEFAULT 'hard',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tasks (
-    task_id TEXT PRIMARY KEY,
-    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
-    goal_revision INTEGER NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 1,
-    subject TEXT NOT NULL,
-    description TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'code',
-    status TEXT NOT NULL DEFAULT 'pending',
-    depends_on_json TEXT NOT NULL DEFAULT '[]',
-    write_scopes_json TEXT NOT NULL DEFAULT '[]',
-    priority INTEGER NOT NULL DEFAULT 100,
-    retry_count INTEGER NOT NULL DEFAULT 0,
-    max_retries INTEGER NOT NULL DEFAULT 3,
-    owner_attempt_id TEXT,
-    last_error TEXT,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_goal_status ON tasks(goal_id, status, priority);
-
-CREATE TABLE IF NOT EXISTS attempts (
-    attempt_id TEXT PRIMARY KEY,
-    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
-    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
-    goal_revision INTEGER NOT NULL,
-    lease_token TEXT NOT NULL,
-    lease_expires_at REAL NOT NULL,
-    idempotency_key TEXT NOT NULL UNIQUE,
-    provider TEXT NOT NULL,
-    model TEXT NOT NULL,
-    generator_vendor TEXT NOT NULL DEFAULT '',
-    worktree_path TEXT,
-    attempt_branch TEXT,
-    base_commit TEXT,
-    candidate_commit TEXT,
-    artifact_hash TEXT,
-    status TEXT NOT NULL DEFAULT 'reserved',
-    reserved_usd REAL NOT NULL DEFAULT 0.0,
-    actual_usd REAL,
-    input_tokens INTEGER DEFAULT 0,
-    output_tokens INTEGER DEFAULT 0,
-    oracle_receipt_json TEXT,
-    evidence_review_json TEXT,
-    promote_old_sha TEXT,
-    rejection_reason TEXT,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_attempts_goal_status ON attempts(goal_id, status);
-CREATE INDEX IF NOT EXISTS idx_attempts_lease ON attempts(status, lease_expires_at);
-
-CREATE TABLE IF NOT EXISTS budget_ledger (
-    entry_id TEXT PRIMARY KEY,
-    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
-    attempt_id TEXT REFERENCES attempts(attempt_id) ON DELETE SET NULL,
-    utc_day TEXT NOT NULL,
-    entry_type TEXT NOT NULL, -- 'reserve' | 'settle' | 'release' | 'adjust'
-    amount_usd REAL NOT NULL,
-    provider TEXT,
-    model TEXT,
-    note TEXT,
-    created_at REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_ledger_goal_day ON budget_ledger(goal_id, utc_day);
-
-CREATE TABLE IF NOT EXISTS checkpoints (
-    checkpoint_id TEXT PRIMARY KEY,
-    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
-    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) ON DELETE CASCADE,
-    commit_sha TEXT NOT NULL,
-    metric_value REAL,
-    oracle_version TEXT NOT NULL,
-    receipt_json TEXT NOT NULL,
-    promoted INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_checkpoints_goal ON checkpoints(goal_id, created_at);
-
-CREATE TABLE IF NOT EXISTS evidence (
-    evidence_id TEXT PRIMARY KEY,
-    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
-    task_id TEXT,
-    attempt_id TEXT,
-    kind TEXT NOT NULL, -- 'falsified_route' | 'oracle_receipt' | 'scout_claim' | 'review_finding'
-    summary TEXT NOT NULL,
-    commit_sha TEXT,
-    payload_json TEXT NOT NULL DEFAULT '{}',
-    created_at REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_evidence_goal_kind ON evidence(goal_id, kind);
-
-CREATE TABLE IF NOT EXISTS human_approvals (
-    approval_id TEXT PRIMARY KEY,
-    goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
-    kind TEXT NOT NULL, -- 'merge_main' | 'budget_increase' | 'scope_change' | 'blocked_escalation'
-    title TEXT NOT NULL,
-    details_json TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'pending',
-    decision_note TEXT,
-    decided_at REAL,
-    created_at REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_approvals_goal_status ON human_approvals(goal_id, status);
-
-CREATE TABLE IF NOT EXISTS events (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    goal_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    payload_json TEXT NOT NULL DEFAULT '{}',
-    created_at REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id, seq);
-"""
+_SCHEMA_SQL = (Path(__file__).with_name("static") / "schema_v3.sql").read_text(encoding="utf-8")
 
 
 @dataclass(frozen=True)
@@ -392,7 +232,15 @@ def _is_explicit_invalid_or_reserved_usage(raw_us: Any, *, actual_usd: Any = Non
             and math.isfinite(float(actual_usd))
             and float(actual_usd) == 0.0
         )
-    return raw_us.strip().lower() in ("", "reserved", "estimated", "unknown", "unmeasured")
+    return raw_us.strip().lower() in (
+        "",
+        "reserved",
+        "estimated",
+        "unknown",
+        "unmeasured",
+        "host_unreported",
+        "host_tokens_only",
+    )
 
 
 class KapiStore:
@@ -1239,6 +1087,234 @@ class KapiStore:
                     {"host": host, "digest": plan_digest},
                 )
         return self.get_goal(goal_id)
+
+    def add_remediation_tasks(
+        self,
+        goal_id: str,
+        *,
+        source_attempt_id: str,
+        tasks: list[dict[str, Any]],
+        expected_revision: int | None = None,
+        max_remediations: int = 3,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically attach host-authorized remediation tasks after a rejected final/review attempt.
+
+        Preserves contract, protected_paths, Oracle, and reviewer policy immutably while
+        retiring stale failed ``final`` tasks so a fresh final review runs after repair.
+        """
+        if not tasks:
+            raise ValueError("remediation requires at least one task")
+        if max_remediations < 1 or max_remediations > 5:
+            raise ValueError("max_remediations must be in 1..5")
+        now = _utc_now()
+        limit_exceeded = False
+        with self._tx() as conn:
+            grow = conn.execute("SELECT * FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            if grow is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            if grow["phase"] in ("verified", "aborted"):
+                raise ConflictError(f"goal already closed (phase={grow['phase']})")
+            if expected_revision is not None and int(grow["revision"]) != int(expected_revision):
+                raise ConflictError(
+                    f"revision mismatch: expected {expected_revision}, got {grow['revision']}"
+                )
+            if self._pending_approval(conn, goal_id):
+                raise ConflictError("pending_human_approval_blocks_remediation")
+            allowed_blocked = (None, "", "planner_unavailable", "final_review_remediation_required", "final_rejected")
+            if grow["phase"] == "needs_human":
+                if grow["blocked_code"] not in allowed_blocked:
+                    raise ConflictError(
+                        f"cannot add remediation while blocked on {grow['blocked_code']!r}"
+                    )
+            elif grow["phase"] != "active":
+                raise ConflictError(f"cannot add remediation in phase={grow['phase']!r}")
+            if grow["wait_kind"]:
+                raise ConflictError(f"cannot add remediation while waiting on {grow['wait_kind']!r}")
+
+            # Replay idempotency check
+            prior_events = [
+                json.loads(r["payload_json"] or "{}")
+                for r in conn.execute(
+                    "SELECT payload_json FROM events WHERE goal_id = ? AND kind = 'remediation.added' ORDER BY seq",
+                    (goal_id,),
+                ).fetchall()
+            ]
+            if idempotency_key:
+                for pe in prior_events:
+                    if pe.get("idempotency_key") == idempotency_key:
+                        return {
+                            "ok": True,
+                            "idempotent_replay": True,
+                            "goal_id": goal_id,
+                            "revision": int(grow["revision"]),
+                            "remediation_index": pe.get("remediation_index", len(prior_events)),
+                            "task_ids": pe.get("task_ids", []),
+                            "source_attempt_id": source_attempt_id,
+                        }
+
+            inflight = conn.execute(
+                "SELECT attempt_id FROM attempts WHERE goal_id = ? AND status IN ('reserved','running','committed','verifying') LIMIT 1",
+                (goal_id,),
+            ).fetchone()
+            if inflight is not None:
+                raise ConflictError(
+                    f"cannot add remediation while attempt {inflight['attempt_id']} is still in flight"
+                )
+
+            srow = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id = ? AND goal_id = ?",
+                (source_attempt_id, goal_id),
+            ).fetchone()
+            if srow is None:
+                raise NotFoundError(f"source attempt not found in goal: {source_attempt_id}")
+            if srow["status"] not in ("rejected", "failed"):
+                raise ConflictError(f"source attempt {source_attempt_id} is not rejected/failed")
+            stask = conn.execute("SELECT kind FROM tasks WHERE task_id = ?", (srow["task_id"],)).fetchone()
+            ev_rev = json.loads(srow["evidence_review_json"] or "null")
+            is_review_reject = isinstance(ev_rev, dict) and (
+                ev_rev.get("status") == "reject"
+                or (ev_rev.get("readonly_review") or {}).get("verdict") == "reject"
+            )
+            if not (is_review_reject or (stask and stask["kind"] == "final")):
+                raise ConflictError(
+                    f"source attempt {source_attempt_id} is neither a rejected final nor a rejected review"
+                )
+
+            findings_digest = hashlib.sha256(
+                json.dumps(ev_rev or {"reason": srow["rejection_reason"]}, sort_keys=True, ensure_ascii=True).encode("utf-8")
+            ).hexdigest()[:16]
+            if len(prior_events) >= max_remediations:
+                conn.execute(
+                    "UPDATE goals SET phase='needs_human', blocked_code='remediation_limit_reached', blocked_message=?, updated_at=? WHERE goal_id=?",
+                    (f"Remediation limit ({max_remediations}) reached; human decision required", now, goal_id),
+                )
+                limit_exceeded = True
+            elif any(pe.get("findings_digest") == findings_digest for pe in prior_events):
+                raise ConflictError("duplicate_remediation_findings: same findings already remediated")
+            else:
+                contract = json.loads(grow["contract_json"] or "null")
+                protected_paths = json.loads(grow["protected_paths_json"] or "[]")
+                new_rev = int(grow["revision"]) + 1
+                remediation_idx = len(prior_events) + 1
+                created_ids: list[str] = []
+                for idx, spec in enumerate(tasks, start=1):
+                    kind = str(spec.get("kind") or "code")
+                    if kind != "code":
+                        raise ValueError(f"remediation task kind must be 'code', got {kind!r}")
+                    if spec.get("optional"):
+                        raise ValueError("remediation tasks cannot be optional")
+                    subj = str(spec.get("subject") or "").strip()
+                    desc = str(spec.get("description") or "").strip()
+                    if not subj or not desc:
+                        raise ValueError("remediation task requires non-empty subject and description")
+                    w_scopes = spec.get("write_scopes")
+                    scen_ids = list(spec.get("scenario_ids") or [])
+                    tkey = spec.get("task_key") or f"rem-{remediation_idx:02d}-{idx:02d}-{uuid.uuid4().hex[:6]}"
+                    prio = int(spec.get("priority") or (90 + idx))
+                    mret = int(spec.get("max_retries") or 3)
+                    if contract:
+                        w_scopes = policy.validate_task(contract, "code", scen_ids, w_scopes)
+                    elif w_scopes is not None:
+                        if not isinstance(w_scopes, list):
+                            raise ValueError("write_scopes must be a list of strings")
+                        from . import contracts as _contracts
+
+                        validated_ws: list[str] = []
+                        for raw_s in w_scopes:
+                            if not isinstance(raw_s, str):
+                                raise ValueError(f"invalid_write_scope:{raw_s!r}")
+                            canon = _contracts.format_canonical_scope(raw_s, strict=True)
+                            pf, _md = _contracts.canonicalize_scope_rule(canon, strict=True)
+                            if pf and any(_contracts.scope_matches_path(pp, pf) for pp in protected_paths if pp):
+                                raise ValueError(f"remediation_scope_protected:{canon}")
+                            validated_ws.append(canon)
+                        w_scopes = sorted(set(validated_ws))
+                    tid = f"task-{uuid.uuid4().hex[:8]}"
+                    item_digest = policy.digest([subj, desc, "code", [], scen_ids, False, w_scopes or [], prio, mret]) if contract else None
+                    conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            task_id, goal_id, goal_revision, revision, subject, description, kind,
+                            status, depends_on_json, write_scopes_json, priority, retry_count, max_retries,
+                            owner_attempt_id, last_error, created_at, updated_at,
+                            scenario_ids_json, optional, item_key, item_digest
+                        ) VALUES (?, ?, ?, 1, ?, ?, 'code', 'pending', '[]', ?, ?, 0, ?, NULL, NULL, ?, ?, ?, 0, ?, ?)
+                        """,
+                        (
+                            tid, goal_id, new_rev, subj, desc,
+                            json.dumps(w_scopes or [], ensure_ascii=True),
+                            prio,
+                            mret,
+                            now, now,
+                            json.dumps(scen_ids, ensure_ascii=True),
+                            tkey,
+                            item_digest,
+                        ),
+                    )
+                    created_ids.append(tid)
+
+                conn.execute(
+                    "UPDATE tasks SET status = 'obsolete', revision = revision + 1, updated_at = ? WHERE goal_id = ? AND kind = 'final' AND status IN ('failed', 'pending')",
+                    (now, goal_id),
+                )
+                # If source attempt belonged to a non-final failed task, retire it AND rewire any downstream deps to created_ids!
+                if stask and stask["kind"] != "final":
+                    old_tid = srow["task_id"]
+                    ret_cur = conn.execute(
+                        "UPDATE tasks SET status = 'obsolete', revision = revision + 1, updated_at = ? WHERE task_id = ? AND status = 'failed'",
+                        (now, old_tid),
+                    )
+                    if ret_cur.rowcount == 1:
+                        for drow in conn.execute(
+                            "SELECT task_id, depends_on_json FROM tasks WHERE goal_id = ? AND status != 'obsolete'",
+                            (goal_id,),
+                        ).fetchall():
+                            dlist = json.loads(drow["depends_on_json"] or "[]")
+                            if old_tid in dlist:
+                                new_deps = [d for d in dlist if d != old_tid]
+                                for cid in created_ids:
+                                    if cid not in new_deps and cid != drow["task_id"]:
+                                        new_deps.append(cid)
+                                conn.execute(
+                                    "UPDATE tasks SET depends_on_json = ?, revision = revision + 1, updated_at = ? WHERE task_id = ?",
+                                    (json.dumps(new_deps, ensure_ascii=True), now, drow["task_id"]),
+                                )
+                conn.execute(
+                    """
+                    UPDATE goals
+                    SET phase = 'active', blocked_code = NULL, blocked_message = NULL,
+                        no_progress_streak = 0, revision = ?, updated_at = ?
+                    WHERE goal_id = ?
+                    """,
+                    (new_rev, now, goal_id),
+                )
+                self._append_event(
+                    conn,
+                    goal_id,
+                    "remediation.added",
+                    {
+                        "source_attempt_id": source_attempt_id,
+                        "findings_digest": findings_digest,
+                        "remediation_index": remediation_idx,
+                        "max_remediations": max_remediations,
+                        "task_ids": created_ids,
+                        "idempotency_key": idempotency_key,
+                    },
+                )
+        if limit_exceeded:
+            raise ConflictError(f"remediation_limit_reached:{max_remediations}")
+        return {
+            "ok": True,
+            "idempotent_replay": False,
+            "goal_id": goal_id,
+            "revision": new_rev,
+            "remediation_index": remediation_idx,
+            "max_remediations": max_remediations,
+            "task_ids": created_ids,
+            "source_attempt_id": source_attempt_id,
+            "findings_digest": findings_digest,
+        }
 
     def add_task(
         self,
@@ -2293,21 +2369,31 @@ class KapiStore:
             )
             caller_clean_us = usage_source.strip() if isinstance(usage_source, str) else ""
             raw_row_us = "" if row_us_incomplete else str(row["usage_source"] or "").strip()
-            usage = (
-                "reserved"
-                if (
-                    caller_us_incomplete
-                    or (row_us_incomplete and not caller_clean_us)
-                    or bool(row["external_kind"])
-                    or (
-                        allow_expired_recovery
-                        and (row["actual_usd"] is None or row_us_incomplete)
-                    )
-                )
-                else (caller_clean_us or raw_row_us or "reported")
-            )
+            is_host_native = row["external_kind"] == "host_native"
+            host_reported = is_host_native and caller_clean_us == "host_reported"
+            host_tokens_only = is_host_native and caller_clean_us == "host_tokens_only"
+            if host_reported:
+                usage = "host_reported"
+            elif host_tokens_only:
+                usage = "host_tokens_only"
+            elif is_host_native and (caller_us_incomplete or not caller_clean_us):
+                usage = "host_unreported"
+            elif (
+                caller_us_incomplete
+                or (row_us_incomplete and not caller_clean_us)
+                or (bool(row["external_kind"]) and not host_reported)
+                or (allow_expired_recovery and (row["actual_usd"] is None or row_us_incomplete))
+            ):
+                usage = "reserved"
+            else:
+                usage = caller_clean_us or raw_row_us or "reported"
             self._release_reservation_in_conn(conn, row, "settled on commit")
             if actual_usd > 0:
+                ledger_note = (
+                    "host_unreported conservative reserve"
+                    if usage == "host_unreported"
+                    else ("reserved amount (cost unknown)" if usage == "reserved" else f"actual attempt cost:{usage}")
+                )
                 conn.execute(
                     """
                     INSERT INTO budget_ledger (
@@ -2323,10 +2409,12 @@ class KapiStore:
                         float(actual_usd),
                         row["provider"],
                         row["model"],
-                        "reserved amount (cost unknown)" if usage == "reserved" else f"actual attempt cost:{usage}",
+                        ledger_note,
                         now,
                     ),
                 )
+            persisted_in = None if usage == "host_unreported" else int(input_tokens)
+            persisted_out = None if usage == "host_unreported" else int(output_tokens)
             conn.execute(
                 """
                 UPDATE attempts
@@ -2339,8 +2427,8 @@ class KapiStore:
                     candidate_commit,
                     artifact_hash,
                     float(actual_usd),
-                    int(input_tokens),
-                    int(output_tokens),
+                    persisted_in,
+                    persisted_out,
                     now,
                     attempt_id,
                 ),
@@ -2394,6 +2482,69 @@ class KapiStore:
             )
             return cur.rowcount == 1
 
+    def count_verifying_reclaims(self, goal_id: str, attempt_id: str) -> int:
+        """Exact SQL count of verifying_reclaimed events for an attempt (never truncated by limit=100)."""
+        with self._ro() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM events
+                WHERE goal_id = ? AND kind = 'attempt.verifying_reclaimed'
+                  AND json_extract(payload_json, '$.attempt_id') = ?
+                """,
+                (goal_id, attempt_id),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def fail_exhausted_verification(
+        self,
+        attempt_id: str,
+        *,
+        reason: str = "verifying_timeout_exhausted",
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically transition an expired receipt-less ``verifying`` attempt to ``failed`` and release its task.
+
+        Avoids double-charging budget (committed attempts already settled their reservation) and guarantees
+        the task never remains wedged in ``in_progress`` with a deleted worktree.
+        """
+        now = now_ts if now_ts is not None else _utc_now()
+        with self._tx() as conn:
+            arow = conn.execute(
+                """
+                SELECT * FROM attempts
+                WHERE attempt_id = ? AND status = 'verifying'
+                  AND oracle_receipt_json IS NULL AND lease_expires_at <= ?
+                """,
+                (attempt_id, now),
+            ).fetchone()
+            if arow is None:
+                return None
+            conn.execute(
+                "UPDATE attempts SET status = 'failed', rejection_reason = ?, updated_at = ? WHERE attempt_id = ?",
+                (reason, now, attempt_id),
+            )
+            trow = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (arow["task_id"],)).fetchone()
+            if trow is not None and trow["owner_attempt_id"] == attempt_id:
+                new_retries = int(trow["retry_count"]) + 1
+                new_status = "failed" if new_retries >= int(trow["max_retries"]) else "pending"
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, retry_count = ?, owner_attempt_id = NULL, last_error = ?,
+                        revision = revision + 1, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (new_status, new_retries, reason, now, trow["task_id"]),
+                )
+            self._append_event(
+                conn,
+                arow["goal_id"],
+                "attempt.failed",
+                {"attempt_id": attempt_id, "task_id": arow["task_id"], "reason": reason},
+            )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            return self._row_to_attempt(updated) if updated is not None else None
+
     def claim_verifying_review_lease(
         self,
         attempt_id: str,
@@ -2413,11 +2564,30 @@ class KapiStore:
                 UPDATE attempts
                 SET lease_token = ?, lease_expires_at = ?, updated_at = ?
                 WHERE attempt_id = ? AND status = 'verifying'
-                  AND oracle_receipt_json IS NOT NULL AND lease_expires_at <= ?
+                  AND oracle_receipt_json IS NOT NULL
+                  AND (lease_expires_at <= ? OR lease_token NOT LIKE 'vlease-%')
                 """,
                 (vtoken, now + float(verify_lease_sec), now, attempt_id, now),
             )
             return vtoken if cur.rowcount == 1 else None
+
+    def renew_verification_lease(
+        self, attempt_id: str, verify_token: str, *, extend_sec: float = 600.0
+    ) -> bool:
+        """Extend an active verification lease owned by ``verify_token``."""
+        if not verify_token:
+            return False
+        with self._tx() as conn:
+            now = _utc_now()
+            cur = conn.execute(
+                """
+                UPDATE attempts
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE attempt_id = ? AND status = 'verifying' AND lease_token = ?
+                """,
+                (now + float(extend_sec), now, attempt_id, verify_token),
+            )
+            return cur.rowcount == 1
 
     def release_verification_lease(self, attempt_id: str, verify_token: str) -> bool:
         """Immediately expire the caller's verification lease on transient review deferral so next tick can retry."""
@@ -2514,7 +2684,8 @@ class KapiStore:
         receipt: dict[str, Any],
         rejection_reason: str | None = None,
         override_reject_reason: str | None = None,
-        allow_diverged_rejection: bool = False,
+        allow_diverged_rejection: bool = True,
+        expected_verify_token: str | None = None,
     ) -> dict[str, Any]:
         """Atomically apply Oracle verdict: promote best checkpoint if improved, or log falsified route."""
         now = _utc_now()
@@ -2532,6 +2703,14 @@ class KapiStore:
             if arow["status"] not in ("committed", "verifying"):
                 raise ConflictError(
                     f"attempt {attempt_id} cannot finalize from status={arow['status']}"
+                )
+            if (
+                expected_verify_token is not None
+                and arow["status"] == "verifying"
+                and arow["lease_token"] != expected_verify_token
+            ):
+                raise ConflictError(
+                    f"verification_lease_lost: attempt {attempt_id} verify_token mismatch"
                 )
             if arow["status"] == "verifying" and arow["oracle_receipt_json"] is None:
                 raise ConflictError(
@@ -2598,11 +2777,15 @@ class KapiStore:
                     latest_cp
                     and latest_cp["commit_sha"]
                     and arow["base_commit"] != latest_cp["commit_sha"]
-                    and not (allow_diverged_rejection and not passed)
                 ):
-                    stale_reason = (
-                        f"stale_base_commit: attempt_base={arow['base_commit']} != working={latest_cp['commit_sha']}"
-                    )
+                    if allow_diverged_rejection and not passed:
+                        receipt = dict(receipt)
+                        receipt["base_diverged"] = True
+                        receipt["diverged_from_working"] = latest_cp["commit_sha"]
+                    else:
+                        stale_reason = (
+                            f"stale_base_commit: attempt_base={arow['base_commit']} != working={latest_cp['commit_sha']}"
+                        )
 
             if stale_reason is not None:
                 conn.execute(

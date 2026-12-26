@@ -19,27 +19,15 @@ from typing import Any, Callable
 
 from .. import _legacy
 from . import contracts, external, merge_queue_v3, orca_client, router
-from .orca_client import (
-    AGENTS_SUPPORTING_MODEL,
-    CoordinatorDisconnectedError,
-    OrcaClient,
-    OrcaError,
-    format_worker_display_name,
-    resolve_orca_agent_id,
-)
+from .orca_client import (AGENTS_SUPPORTING_MODEL, CoordinatorDisconnectedError, OrcaClient, OrcaError, format_worker_display_name, resolve_orca_agent_id)
 from .store import BudgetExceededError, ConflictError, KapiStore
 
 
 # Positive whitelist of Orca `worker-stop` processAction/status values proving exit.
-CONFIRMED_STOP_ACTIONS = frozenset(
-    {"closed_agent_terminal", "stopped", "already_stopped", "exited", "terminated"}
-)
+CONFIRMED_STOP_ACTIONS = frozenset({"closed_agent_terminal", "stopped", "already_stopped", "exited", "terminated"})
 
 # Single-vendor Orca agents that omit `--model` on `worker-start`, pinned to their real upstream vendor.
-FIXED_AGENT_CANONICAL_VENDOR: dict[str, str] = {
-    "mimo-code": "xiaomi",
-    "zcode": "zhipu",
-}
+FIXED_AGENT_CANONICAL_VENDOR: dict[str, str] = {"mimo-code": "xiaomi", "zcode": "zhipu"}
 
 
 def assert_fixed_agent_vendor_consistency(
@@ -52,9 +40,7 @@ def assert_fixed_agent_vendor_consistency(
         return
     expected_vendor = FIXED_AGENT_CANONICAL_VENDOR.get(agent_id)
     if not expected_vendor:
-        raise ValueError(
-            f"Orca agent {agent_id!r} cannot pin model/vendor identity for profile {gen.name!r}"
-        )
+        raise ValueError(f"Orca agent {agent_id!r} cannot pin model/vendor identity for profile {gen.name!r}")
     actual_gen_vendor = router.infer_underlying_vendor(gen)
     if actual_gen_vendor != expected_vendor:
         raise router.CrossVendorViolationError(
@@ -63,13 +49,9 @@ def assert_fixed_agent_vendor_consistency(
         )
     actual_ver_vendor = router.infer_underlying_vendor(ver)
     if actual_ver_vendor == expected_vendor:
-        raise router.CrossVendorViolationError(
-            f"Fixed Orca agent {agent_id!r} ({expected_vendor}) conflicts with verifier {ver.name!r} ({actual_ver_vendor})"
-        )
+        raise router.CrossVendorViolationError(f"Fixed Orca agent {agent_id!r} ({expected_vendor}) conflicts with verifier {ver.name!r} ({actual_ver_vendor})")
 
-ALLOWED_MESSAGE_TYPES = frozenset(
-    {"status", "dispatch", "handoff", "question", "escalation", "merge_ready"}
-)
+ALLOWED_MESSAGE_TYPES = frozenset({"status", "dispatch", "handoff", "question", "escalation", "merge_ready"})
 
 
 @dataclass(frozen=True)
@@ -102,23 +84,17 @@ def resolve_effective_task_profile(
 
     # Constitution Invariant 4: cheap tier / mimo can never act as verifier.
     if ver.tier == "cheap" or router.infer_underlying_vendor(ver) == "xiaomi":
-        raise router.CrossVendorViolationError(
-            f"Verifier profile ({ver.name}) violates cost-tier invariant (cheap/mimo forbidden for verification)"
-        )
+        raise router.CrossVendorViolationError(f"Verifier profile ({ver.name}) violates cost-tier invariant (cheap/mimo forbidden for verification)")
 
     if goal.get("budget_policy", "hard") not in ("soft", "observe"):
-        raise ValueError(
-            "Orca runtime requires --budget-policy observe or --budget-policy soft authorization"
-        )
+        raise ValueError("Orca runtime requires --budget-policy observe or --budget-policy soft authorization")
 
     if goal.get("verifier_review_mode", "off") != "off":
         from . import readonly_review as _ro_review
 
         eligible, _ = _ro_review.is_reviewer_eligible(goal, ver)
         if not eligible:
-            raise ValueError(
-                f"verifier profile {ver.name!r} cannot run independent evidence review"
-            )
+            raise ValueError(f"verifier profile {ver.name!r} cannot run independent evidence review")
 
     role = "handoff" if gen.adapter == "handoff" else "worker"
     issue = router.profile_issue(gen, role)
@@ -161,18 +137,8 @@ def _pause_awaiting_coordinator(
             require_unbound=require_unbound,
         )
         if not paused:
-            return {
-                "ok": True,
-                "goal_id": goal_id,
-                "action": "stale_coordinator_disconnect_ignored",
-                "reason": message,
-            }
-    return {
-        "ok": True,
-        "goal_id": goal_id,
-        "action": "awaiting_coordinator",
-        "reason": message,
-    }
+            return {"ok": True, "goal_id": goal_id, "action": "stale_coordinator_disconnect_ignored", "reason": message}
+    return {"ok": True, "goal_id": goal_id, "action": "awaiting_coordinator", "reason": message}
 
 
 def _quarantine_fenced_unknown(
@@ -217,20 +183,11 @@ def ensure_orca_binding(
             code="no_active_sender_terminal",
         )
     req_id = _det_request_id("run", gid)
-    created = client.run_create(
-        f"[Kapi] {goal['title']} ({gid})",
-        retry_request=req_id,
-        handle=handle,
-    )
+    created = client.run_create(f"[Kapi] {goal['title']} ({gid})", retry_request=req_id, handle=handle)
     run_id = _extract_id(created, ("run", "id"), ("runId",), ("id",))
     if not run_id:
         raise OrcaError("Orca run-create returned no run id", code="invalid_run_receipt", payload=created)
-    return store.upsert_orca_binding(
-        goal_id=gid,
-        run_id=run_id,
-        coordinator_handle=handle,
-        max_concurrency=int(goal.get("max_concurrency") or 1),
-    )
+    return store.upsert_orca_binding(goal_id=gid, run_id=run_id, coordinator_handle=handle, max_concurrency=int(goal.get("max_concurrency") or 1))
 
 
 def attach_goal(
@@ -245,10 +202,7 @@ def attach_goal(
     """Attach or rebind a live Orca coordinator terminal to a Kapi goal via ``run-use``."""
     handle = (coordinator_handle or "").strip()
     if not handle:
-        raise CoordinatorDisconnectedError(
-            "A live Orca terminal handle (--orca-handle or ORCA_TERMINAL_HANDLE) is required",
-            code="no_active_sender_terminal",
-        )
+        raise CoordinatorDisconnectedError("A live Orca terminal handle (--orca-handle or ORCA_TERMINAL_HANDLE) is required", code="no_active_sender_terminal")
     goal = store.get_goal(goal_id)
     cli = (client or OrcaClient(coordinator_handle=handle)).with_handle(handle)
     existing = store.get_orca_binding(goal_id)
@@ -258,28 +212,17 @@ def attach_goal(
         cli.run_use(target_run, handle=handle)
     else:
         req_id = _det_request_id("run", goal_id)
-        created = cli.run_create(
-            f"[Kapi] {goal['title']} ({goal_id})",
-            retry_request=req_id,
-            handle=handle,
-        )
+        created = cli.run_create(f"[Kapi] {goal['title']} ({goal_id})", retry_request=req_id, handle=handle)
         target_run = _extract_id(created, ("run", "id"), ("runId",), ("id",))
         if not target_run:
             raise OrcaError("Orca run-create returned no run id", code="invalid_run_receipt", payload=created)
 
-    binding = store.upsert_orca_binding(
-        goal_id=goal_id,
-        run_id=target_run,
-        coordinator_handle=handle,
-        max_concurrency=int(goal.get("max_concurrency") or 1),
-    )
+    binding = store.upsert_orca_binding(goal_id=goal_id, run_id=target_run, coordinator_handle=handle, max_concurrency=int(goal.get("max_concurrency") or 1))
 
     resumed = False
     resume_reason = ""
     if resume and goal["phase"] == "paused" and goal.get("blocked_code") == "awaiting_coordinator":
-        resumed, resume_reason = store.resume_from_coordinator_wait(
-            goal_id, expected_revision=int(goal["revision"]), run_id=target_run
-        )
+        resumed, resume_reason = store.resume_from_coordinator_wait(goal_id, expected_revision=int(goal["revision"]), run_id=target_run)
 
     return {
         "ok": True,
@@ -319,32 +262,13 @@ def _extract_worker_state(show: dict[str, Any]) -> tuple[str, str, str, bool]:
     agent_wait = obs.get("agentWait") if isinstance(obs, dict) else None
     waiting_human = agent_wait is not None and bool(agent_wait)
 
-    liveness = str(
-        obs.get("liveness")
-        or dispatch.get("liveness")
-        or show.get("liveness")
-        or ""
-    ).strip().lower()
+    liveness = str(obs.get("liveness") or dispatch.get("liveness") or show.get("liveness") or "").strip().lower()
 
-    stop_reason = str(
-        dispatch.get("stopReason")
-        or obs.get("stopReason")
-        or show.get("stopReason")
-        or ""
-    ).strip().lower()
+    stop_reason = str(dispatch.get("stopReason") or obs.get("stopReason") or show.get("stopReason") or "").strip().lower()
 
-    raw_outcome = str(
-        dispatch.get("outcome")
-        or show.get("outcome")
-        or ""
-    ).strip().lower()
+    raw_outcome = str(dispatch.get("outcome") or show.get("outcome") or "").strip().lower()
 
-    raw_status = str(
-        dispatch.get("status")
-        or show.get("status")
-        or task.get("status")
-        or ""
-    ).strip().lower()
+    raw_status = str(dispatch.get("status") or show.get("status") or task.get("status") or "").strip().lower()
 
     if liveness == "unverifiable" or stop_reason == "lost" or raw_status in ("lost", "unverifiable", "fenced", "abandoned"):
         return "lost", liveness or "unverifiable", stop_reason or raw_status, False
@@ -371,13 +295,7 @@ def _upstream_commits_context(store: KapiStore, task: dict[str, Any]) -> list[di
         atts = store.list_task_attempts(dep_id, limit=5)
         verified = next((a for a in atts if a["status"] == "verified"), None)
         if verified:
-            out.append(
-                {
-                    "task_id": dep_id,
-                    "commit_sha": str(verified.get("candidate_commit") or ""),
-                    "provider": str(verified.get("provider") or ""),
-                }
-            )
+            out.append({"task_id": dep_id, "commit_sha": str(verified.get("candidate_commit") or ""), "provider": str(verified.get("provider") or "")})
     return out
 
 
@@ -489,12 +407,7 @@ def dispatch_task(
                 expected_profile_hash=spec.fingerprint,
             )
         except BudgetExceededError:
-            return store.handle_budget_block(
-                goal_id=gid,
-                expected_revision=int(goal["revision"]),
-                estimated_needed_usd=est_usd,
-                action_key=f"worker:{tid}",
-            )
+            return store.handle_budget_block(goal_id=gid, expected_revision=int(goal["revision"]), estimated_needed_usd=est_usd, action_key=f"worker:{tid}")
         except ConflictError as exc:
             return {"ok": True, "goal_id": gid, "task_id": tid, "action": "conflict", "reason": str(exc)}
 
@@ -513,9 +426,7 @@ def dispatch_task(
                        WHERE attempt_id=?""",
                     (spec.fingerprint, str(planned_wt), planned_branch, base_sha, aid),
                 )
-            wt_path, attempt_branch, actual_base = daemon._create_attempt_worktree(
-                repo_root, gid, aid, goal["goal_branch"], worktree_base=wt_root
-            )
+            wt_path, attempt_branch, actual_base = daemon._create_attempt_worktree(repo_root, gid, aid, goal["goal_branch"], worktree_base=wt_root)
             if actual_base and base_sha and actual_base != base_sha:
                 raise ConflictError("worktree base diverged from authoritative checkpoint")
 
@@ -587,11 +498,7 @@ def dispatch_task(
             raise OrcaError("Orca task-create returned no task id", code="invalid_task_receipt", payload=orca_task_rec)
 
         # Single atomic transaction: verify lease/goal ownership + reserved->running + intent->starting + dispatch_sent_at!
-        store.begin_external_dispatch(
-            attempt_id=aid,
-            lease_token=lease,
-            external_task_id=orca_task_id,
-        )
+        store.begin_external_dispatch(attempt_id=aid, lease_token=lease, external_task_id=orca_task_id)
 
         started = cli.worker_start(
             run_id=binding["run_id"],
@@ -604,18 +511,9 @@ def dispatch_task(
         )
         dispatch_id = _extract_id(started, ("dispatch", "id"), ("dispatchId",), ("id",))
         if not dispatch_id:
-            raise OrcaError(
-                "Orca worker-start returned no dispatch id",
-                code="outcome_unknown",
-                payload=started,
-            )
+            raise OrcaError("Orca worker-start returned no dispatch id", code="outcome_unknown", payload=started)
         try:
-            store.update_external_dispatch(
-                aid,
-                dispatch_id=dispatch_id,
-                lifecycle_state="running",
-                meta_patch={"start_receipt": started},
-            )
+            store.update_external_dispatch(aid, dispatch_id=dispatch_id, lifecycle_state="running", meta_patch={"start_receipt": started})
         except ConflictError:
             cur_disp = store.get_external_dispatch(aid)
             if cur_disp and cur_disp.get("lifecycle_state") == "fenced_unknown":
@@ -630,14 +528,7 @@ def dispatch_task(
                     cli.worker_abandon(dispatch_id, retry_request=_det_request_id("late-abandon", gid, aid))
                 except OrcaError:
                     pass
-                return {
-                    "ok": False,
-                    "goal_id": gid,
-                    "task_id": tid,
-                    "attempt_id": aid,
-                    "action": "fenced_unknown",
-                    "dispatch_id": dispatch_id,
-                }
+                return {"ok": False, "goal_id": gid, "task_id": tid, "attempt_id": aid, "action": "fenced_unknown", "dispatch_id": dispatch_id}
             raise
         return {
             "ok": True,
@@ -657,9 +548,7 @@ def dispatch_task(
         if not (disp and disp.get("dispatch_sent_at")):
             cur_att = store.get_attempt(aid)
             if cur_att["status"] == "reserved":
-                store.fail_attempt(
-                    attempt_id=aid, reason="coordinator_disconnected_pre_dispatch", actual_usd=0.0
-                )
+                store.fail_attempt(attempt_id=aid, reason="coordinator_disconnected_pre_dispatch", actual_usd=0.0)
             if wt_path is not None and not store.is_worktree_locked(aid):
                 daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
         return _pause_awaiting_coordinator(
@@ -687,26 +576,9 @@ def dispatch_task(
             store.fail_attempt(attempt_id=aid, reason=f"orca_pre_start_failed:{exc.code}", actual_usd=0.0)
             if wt_path is not None:
                 daemon._cleanup_worktree(repo_root, wt_path, attempt_branch)
-            return {
-                "ok": False,
-                "goal_id": gid,
-                "task_id": tid,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": str(exc),
-            }
-        store.update_external_dispatch(
-            aid,
-            meta_patch={"last_start_error": {"code": exc.code, "message": str(exc)}},
-        )
-        return {
-            "ok": True,
-            "goal_id": gid,
-            "task_id": tid,
-            "attempt_id": aid,
-            "action": "orca_start_uncertain",
-            "error": str(exc),
-        }
+            return {"ok": False, "goal_id": gid, "task_id": tid, "attempt_id": aid, "action": "worker_failed", "error": str(exc)}
+        store.update_external_dispatch(aid, meta_patch={"last_start_error": {"code": exc.code, "message": str(exc)}})
+        return {"ok": True, "goal_id": gid, "task_id": tid, "attempt_id": aid, "action": "orca_start_uncertain", "error": str(exc)}
 
 
 # ── 4-Fault-Point Crash Recovery & Polling ───────────────────────────────
@@ -805,11 +677,7 @@ def recover_orca_attempt(
         )
 
     binding = store.get_orca_binding(gid)
-    handle = (
-        (binding["coordinator_handle"] if binding else "")
-        or disp.get("coordinator_handle")
-        or ""
-    )
+    handle = ((binding["coordinator_handle"] if binding else "") or disp.get("coordinator_handle") or "")
     cli = (client or OrcaClient(coordinator_handle=handle)).with_handle(handle)
 
     # Fault Point 1: unsent intent (dispatch_sent_at is None).
@@ -853,12 +721,7 @@ def recover_orca_attempt(
             receipt = req_info.get("result") or req_info.get("outcome") or req_info
             dispatch_id = _extract_id(receipt, ("dispatch", "id"), ("dispatchId",), ("id",))
             if dispatch_id:
-                store.update_external_dispatch(
-                    aid,
-                    dispatch_id=dispatch_id,
-                    lifecycle_state="running",
-                    meta_patch={"recovered_via": "request_show"},
-                )
+                store.update_external_dispatch(aid, dispatch_id=dispatch_id, lifecycle_state="running", meta_patch={"recovered_via": "request_show"})
             else:
                 return _quarantine_fenced_unknown(
                     store,
@@ -923,22 +786,12 @@ def recover_orca_attempt(
                 )
             if adopted:
                 dispatch_id = adopted
-                store.update_external_dispatch(
-                    aid,
-                    dispatch_id=dispatch_id,
-                    lifecycle_state="running",
-                    meta_patch={"recovered_via": "worker_list_adopt"},
-                )
+                store.update_external_dispatch(aid, dispatch_id=dispatch_id, lifecycle_state="running", meta_patch={"recovered_via": "worker_list_adopt"})
             else:
                 sent_at = float(disp.get("dispatch_sent_at") or 0.0)
                 # Align with OrcaClient.worker_start's effective timeout: max(60.0, cli.timeout_sec) + 5.0
                 start_grace = max(60.0, float(getattr(cli, "timeout_sec", 30.0))) + 5.0
-                if (
-                    not expired
-                    and not disp.get("meta", {}).get("last_start_error")
-                    and sent_at > 0.0
-                    and (now - sent_at) < start_grace
-                ):
+                if (not expired and not disp.get("meta", {}).get("last_start_error") and sent_at > 0.0 and (now - sent_at) < start_grace):
                     return {"attempt_id": aid, "reconciled": "orca_start_inflight"}
                 return _quarantine_fenced_unknown(
                     store,
@@ -971,11 +824,7 @@ def recover_orca_attempt(
     state, liveness, stop_reason, waiting_human = _extract_worker_state(show)
     if state == "running":
         new_life = "waiting_human" if waiting_human else "running"
-        store.update_external_dispatch(
-            aid,
-            lifecycle_state=new_life,
-            meta_patch={"last_liveness": liveness, "waiting_human": waiting_human},
-        )
+        store.update_external_dispatch(aid, lifecycle_state=new_life, meta_patch={"last_liveness": liveness, "waiting_human": waiting_human})
         return {"attempt_id": aid, "reconciled": f"orca_{new_life}", "dispatch_id": dispatch_id}
 
     if state == "lost":
@@ -996,17 +845,8 @@ def recover_orca_attempt(
         pass
 
     if state == "failed":
-        store.update_external_dispatch(
-            aid,
-            lifecycle_state="settled_failed",
-            meta_patch={"stop_reason": stop_reason, "diag_tail": bounded_diag[:500]},
-        )
-        store.fail_attempt(
-            attempt_id=aid,
-            reason=f"orca_worker_failed:{stop_reason or 'worker_reported_failed'}",
-            actual_usd=None,
-            outcome_unknown=False,
-        )
+        store.update_external_dispatch(aid, lifecycle_state="settled_failed", meta_patch={"stop_reason": stop_reason, "diag_tail": bounded_diag[:500]})
+        store.fail_attempt(attempt_id=aid, reason=f"orca_worker_failed:{stop_reason or 'worker_reported_failed'}", actual_usd=None, outcome_unknown=False)
         try:
             cli.worker_keep_open(dispatch_id)
         except OrcaError:
@@ -1034,29 +874,17 @@ def recover_orca_attempt(
         if already_status is not None:
             return {"attempt_id": aid, "reconciled": f"already_{already_status}"}
         if seal_err is not None:
-            store.update_external_dispatch(
-                aid,
-                lifecycle_state="settled_failed",
-                meta_patch={"seal_rejection": seal_err},
-            )
+            store.update_external_dispatch(aid, lifecycle_state="settled_failed", meta_patch={"seal_rejection": seal_err})
             store.fail_attempt(attempt_id=aid, reason=seal_err, actual_usd=None)
             try:
                 cli.worker_keep_open(dispatch_id)
             except OrcaError:
                 pass
-            return {
-                "attempt_id": aid,
-                "reconciled": "orca_seal_rejected",
-                "reason": seal_err,
-            }
+            return {"attempt_id": aid, "reconciled": "orca_seal_rejected", "reason": seal_err}
         if retry_err is not None:
             return {"attempt_id": aid, "reconciled": "orca_seal_retry", "error": retry_err}
 
-        store.update_external_dispatch(
-            aid,
-            lifecycle_state="settled_ok",
-            meta_patch={"diag_tail": bounded_diag[:500]},
-        )
+        store.update_external_dispatch(aid, lifecycle_state="settled_ok", meta_patch={"diag_tail": bounded_diag[:500]})
         return {"attempt_id": aid, "reconciled": "orca_committed_for_verification", "dispatch_id": dispatch_id}
 
     return {"attempt_id": aid, "reconciled": "orca_state_unknown", "dispatch_id": dispatch_id}
@@ -1078,14 +906,7 @@ def expire_orca_attempt(
         if not sent:
             store.fail_attempt(attempt_id=aid, reason="orca_not_dispatched", actual_usd=0.0, timed_out=True)
             return {"attempt_id": aid, "reconciled": "orca_not_dispatched"}
-        return _quarantine_fenced_unknown(
-            store,
-            gid,
-            aid,
-            reason="external_result_unknown",
-            stop_evidence="timeout_before_dispatch_id",
-            timed_out=True,
-        )
+        return _quarantine_fenced_unknown(store, gid, aid, reason="external_result_unknown", stop_evidence="timeout_before_dispatch_id", timed_out=True)
 
     dispatch_id = disp["dispatch_id"]
     handle = disp.get("coordinator_handle") or ""
@@ -1105,14 +926,7 @@ def expire_orca_attempt(
         )
         return {"attempt_id": aid, "reconciled": "awaiting_coordinator"}
     except OrcaError as exc:
-        return _quarantine_fenced_unknown(
-            store,
-            gid,
-            aid,
-            reason=f"orca_stop_error:{exc.code}",
-            stop_evidence="stop_unknown",
-            timed_out=True,
-        )
+        return _quarantine_fenced_unknown(store, gid, aid, reason=f"orca_stop_error:{exc.code}", stop_evidence="stop_unknown", timed_out=True)
 
     inner = OrcaClient._result_dict(stop_res.data)
     proc_action = str(inner.get("processAction") or inner.get("status") or "").strip().lower()
@@ -1135,19 +949,8 @@ def expire_orca_attempt(
             details={"dispatch_id": dispatch_id, "stop_response": stop_res.data},
         )
 
-    store.update_external_dispatch(
-        aid,
-        lifecycle_state="stopped",
-        stop_evidence="stopped",
-        meta_patch={"process_action": proc_action},
-    )
-    store.fail_attempt(
-        attempt_id=aid,
-        reason="orca_lease_expired_stopped",
-        actual_usd=None,
-        timed_out=True,
-        outcome_unknown=False,
-    )
+    store.update_external_dispatch(aid, lifecycle_state="stopped", stop_evidence="stopped", meta_patch={"process_action": proc_action})
+    store.fail_attempt(attempt_id=aid, reason="orca_lease_expired_stopped", actual_usd=None, timed_out=True, outcome_unknown=False)
     return {"attempt_id": aid, "reconciled": "orca_stopped", "dispatch_id": dispatch_id}
 
 
@@ -1163,10 +966,7 @@ def abandon_orca_attempt(
     if disp is None or disp.get("goal_id") != goal_id or not disp.get("dispatch_id"):
         raise ConflictError(f"no active Orca dispatch found for attempt {attempt_id} in goal {goal_id}")
     # Persist abandonment intent before external RPC so uncertain timeouts still fail closed.
-    store.update_external_dispatch(
-        attempt_id,
-        meta_patch={"abandon_requested_at": time.time()},
-    )
+    store.update_external_dispatch(attempt_id, meta_patch={"abandon_requested_at": time.time()})
     handle = disp.get("coordinator_handle") or ""
     cli = (client or OrcaClient(coordinator_handle=handle)).with_handle(handle)
     req_id = _det_request_id("abandon", goal_id, attempt_id)
@@ -1184,11 +984,7 @@ def abandon_orca_attempt(
         attempt_id,
         reason="orca_worker_abandoned" if abandon_err is None else "orca_worker_abandon_uncertain",
         stop_evidence="abandoned" if abandon_err is None else "abandon_uncertain",
-        details={
-            "dispatch_id": disp["dispatch_id"],
-            "abandon_ok": abandon_ok,
-            **({"abandon_error": abandon_err} if abandon_err else {}),
-        },
+        details={"dispatch_id": disp["dispatch_id"], "abandon_ok": abandon_ok, **({"abandon_error": abandon_err} if abandon_err else {})},
     )
 
 
@@ -1213,12 +1009,7 @@ def on_attempt_finalized(
     try:
         if attempt["status"] == "verified":
             if run_id and orca_task_id:
-                cli.task_update(
-                    task_id=orca_task_id,
-                    run_id=run_id,
-                    status="completed",
-                    result=f"verified:{attempt.get('candidate_commit') or ''}",
-                )
+                cli.task_update(task_id=orca_task_id, run_id=run_id, status="completed", result=f"verified:{attempt.get('candidate_commit') or ''}")
             rel = cli.worker_release(dispatch_id, retry_request=_det_request_id("release", aid))
             store.update_external_dispatch(
                 aid,
@@ -1228,12 +1019,7 @@ def on_attempt_finalized(
         else:
             reason = str(attempt.get("rejection_reason") or attempt["status"])
             if run_id and orca_task_id:
-                cli.task_update(
-                    task_id=orca_task_id,
-                    run_id=run_id,
-                    status="failed",
-                    result=f"rejected:{reason[:160]}",
-                )
+                cli.task_update(task_id=orca_task_id, run_id=run_id, status="failed", result=f"rejected:{reason[:160]}")
             cli.worker_keep_open(dispatch_id)
     except OrcaError:
         pass
@@ -1273,26 +1059,11 @@ def send_structured_message(
         "blocker": blocker or "",
     }
     body = json.dumps(payload, ensure_ascii=False, indent=2)
-    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(
-        binding["coordinator_handle"]
-    )
+    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     req_id = _det_request_id("msg", goal_id, to, msg_type, subject, body)
-    sent = cli.send(
-        to=to,
-        subject=subject,
-        body=body,
-        run_id=binding["run_id"],
-        msg_type=msg_type,
-        payload=payload,
-        retry_request=req_id,
-    )
+    sent = cli.send(to=to, subject=subject, body=body, run_id=binding["run_id"], msg_type=msg_type, payload=payload, retry_request=req_id)
     with store._tx() as conn:
-        store._append_event(
-            conn,
-            goal_id,
-            "orca.message_sent",
-            {"to": to, "subject": subject, "type": msg_type, "payload": payload},
-        )
+        store._append_event(conn, goal_id, "orca.message_sent", {"to": to, "subject": subject, "type": msg_type, "payload": payload})
     return {"ok": True, "goal_id": goal_id, "sent": sent, "payload": payload}
 
 
@@ -1308,9 +1079,7 @@ def poll_structured_messages(
     binding = store.get_orca_binding(goal_id)
     if binding is None:
         raise ConflictError(f"goal {goal_id} has no Orca Run binding")
-    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(
-        binding["coordinator_handle"]
-    )
+    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     raw = cli.check(run_id=binding["run_id"], peek=peek, types=types)
     rows = raw.get("messages") or raw.get("items") or []
     normalized: list[dict[str, Any]] = []
@@ -1357,23 +1126,11 @@ def reply_structured_message(
         "blocker": blocker or "",
     }
     body = json.dumps(payload, ensure_ascii=False, indent=2)
-    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(
-        binding["coordinator_handle"]
-    )
+    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     req_id = _det_request_id("reply", goal_id, message_id, body)
-    replied = cli.reply(
-        message_id=message_id,
-        body=body,
-        run_id=binding["run_id"],
-        retry_request=req_id,
-    )
+    replied = cli.reply(message_id=message_id, body=body, run_id=binding["run_id"], retry_request=req_id)
     with store._tx() as conn:
-        store._append_event(
-            conn,
-            goal_id,
-            "orca.message_replied",
-            {"message_id": message_id, "payload": payload},
-        )
+        store._append_event(conn, goal_id, "orca.message_replied", {"message_id": message_id, "payload": payload})
     return {"ok": True, "goal_id": goal_id, "replied": replied, "payload": payload}
 
 
@@ -1388,15 +1145,9 @@ def sync_approvals_to_gates(
     if binding is None:
         return []
     goal = store.get_goal(goal_id)
-    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(
-        binding["coordinator_handle"]
-    )
+    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     dispatches = store.list_external_dispatches(goal_id)
-    task_by_attempt = {
-        d["attempt_id"]: d["external_task_id"]
-        for d in dispatches
-        if d.get("external_task_id")
-    }
+    task_by_attempt = {d["attempt_id"]: d["external_task_id"] for d in dispatches if d.get("external_task_id")}
     fallback_orca_task = next(iter(task_by_attempt.values()), "")
     if not fallback_orca_task:
         return []
@@ -1414,20 +1165,10 @@ def sync_approvals_to_gates(
         )
         options = ["Approve & Resume", "Reject", "Inspect & Hold"]
         req_id = _det_request_id("gate", goal_id, appr["approval_id"])
-        rec = cli.gate_create(
-            orca_task_id=target_orca_task,
-            question=question,
-            options=options,
-            retry_request=req_id,
-        )
+        rec = cli.gate_create(orca_task_id=target_orca_task, question=question, options=options, retry_request=req_id)
         gate_id = _extract_id(rec, ("gate", "id"), ("gateId",), ("id",))
         if gate_id:
-            row = store.record_orca_gate(
-                approval_id=appr["approval_id"],
-                goal_id=goal_id,
-                gate_id=gate_id,
-                orca_task_id=target_orca_task,
-            )
+            row = store.record_orca_gate(approval_id=appr["approval_id"], goal_id=goal_id, gate_id=gate_id, orca_task_id=target_orca_task)
             created_gates.append(row)
     return created_gates
 
@@ -1443,18 +1184,14 @@ def resolve_mirrored_gate(
     proj_store = store if type(store) is KapiStore else KapiStore(store.db_path)
     appr = proj_store.get_approval(approval_id)
     if appr["status"] not in ("approved", "rejected"):
-        raise ConflictError(
-            f"approval {approval_id} must be committed in Kapi before resolving Orca gate (status={appr['status']})"
-        )
+        raise ConflictError(f"approval {approval_id} must be committed in Kapi before resolving Orca gate (status={appr['status']})")
     gate = proj_store.get_orca_gate(approval_id)
     if gate is None or gate["status"] == "resolved":
         return gate
     binding = proj_store.get_orca_binding(appr["goal_id"])
     if binding is None:
         return gate
-    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(
-        binding["coordinator_handle"]
-    )
+    cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     resolution = f"{appr['status']}: {appr.get('decision_note') or 'decided in Kapi'}"
     req_id = _det_request_id("gateres", appr["goal_id"], approval_id, appr["status"])
     cli.gate_resolve(gate_id=gate["gate_id"], resolution=resolution, retry_request=req_id)
@@ -1493,45 +1230,20 @@ def tick_goal(
         try:
             cli.with_handle(obs_handle).run_current(handle=obs_handle)
         except CoordinatorDisconnectedError as exc:
-            res_disc = _pause_awaiting_coordinator(
-                store,
-                goal_id,
-                str(exc),
-                expected_revision=obs_rev,
-                expected_handle=obs_handle,
-                expected_run_id=obs_run_id,
-            )
+            res_disc = _pause_awaiting_coordinator(store, goal_id, str(exc), expected_revision=obs_rev, expected_handle=obs_handle, expected_run_id=obs_run_id)
             if res_disc.get("action") == "awaiting_coordinator":
                 return res_disc
         except OrcaError:
             pass
 
     # 1. Reconcile in-flight Orca workers and verify committed candidates.
-    rec = daemon.reconcile_goal(
-        store,
-        goal_id,
-        oracle_runner=eff_oracle,
-        profiles=eff_profiles,
-        dispatch_fn=eff_dispatch,
-        orca_client=cli,
-    )
+    rec = daemon.reconcile_goal(store, goal_id, oracle_runner=eff_oracle, profiles=eff_profiles, dispatch_fn=eff_dispatch, orca_client=cli)
     if rec.get("branch_clean") is False:
-        return {
-            "ok": True,
-            "goal_id": goal_id,
-            "action": "branch_reconcile_retry",
-            "reconciled": rec["actions"],
-        }
+        return {"ok": True, "goal_id": goal_id, "action": "branch_reconcile_retry", "reconciled": rec["actions"]}
 
     goal = store.get_goal(goal_id)
     if goal.get("wait_kind") == "daily":
-        return {
-            "ok": True,
-            "action": "daily_wait",
-            "goal_id": goal_id,
-            "wake_at": goal["wake_at"],
-            "action_key": goal["wait_action_key"],
-        }
+        return {"ok": True, "action": "daily_wait", "goal_id": goal_id, "wake_at": goal["wake_at"], "action_key": goal["wait_action_key"]}
     if goal["phase"] != "active":
         if goal["phase"] == "needs_human":
             try:
@@ -1572,30 +1284,15 @@ def tick_goal(
             return {"ok": True, "goal_id": goal_id, "action": "orca_waiting_inflight", "reconciled": rec["actions"]}
         return daemon._verify_existing(store, goal, ready[0], eff_dispatch, eff_profiles, eff_oracle)
 
-    inflight_atts = [
-        a for a in store.list_attempts(goal_id)
-        if a["status"] in ("reserved", "running", "committed", "verifying")
-    ]
-    inflight_code_tasks = [
-        store.get_task(a["task_id"])
-        for a in inflight_atts
-        if store.get_task(a["task_id"]).get("kind", "code") == "code"
-    ]
+    inflight_atts = [a for a in store.list_attempts(goal_id) if a["status"] in ("reserved", "running", "committed", "verifying")]
+    inflight_code_tasks = [store.get_task(a["task_id"]) for a in inflight_atts if store.get_task(a["task_id"]).get("kind", "code") == "code"]
 
     max_conc = max(1, int(goal.get("max_concurrency") or 1))
-    to_launch = merge_queue_v3.select_parallel_ready_tasks(
-        ready, inflight_code_tasks, max_concurrency=max_conc
-    )
+    to_launch = merge_queue_v3.select_parallel_ready_tasks(ready, inflight_code_tasks, max_concurrency=max_conc)
 
     if not to_launch:
         if inflight_atts:
-            return {
-                "ok": True,
-                "goal_id": goal_id,
-                "action": "orca_running",
-                "inflight": len(inflight_atts),
-                "reconciled": rec["actions"],
-            }
+            return {"ok": True, "goal_id": goal_id, "action": "orca_running", "inflight": len(inflight_atts), "reconciled": rec["actions"]}
         tasks = [t for t in store.list_tasks(goal_id) if t["status"] != "obsolete"]
         if tasks and all(t["status"] == "verified" for t in tasks) and goal.get("contract"):
             return {"ok": True, "goal_id": goal_id, "action": "acceptance_pending", "reconciled": rec["actions"]}
@@ -1626,25 +1323,11 @@ def tick_goal(
         try:
             resolve_effective_task_profile(goal, task, eff_profiles)
         except (router.RouterError, ValueError, OrcaError) as exc:
-            return {
-                "ok": False,
-                "goal_id": goal_id,
-                "task_id": task["task_id"],
-                "action": "config_error",
-                "error": str(exc),
-            }
+            return {"ok": False, "goal_id": goal_id, "task_id": task["task_id"], "action": "config_error", "error": str(exc)}
 
     dispatched: list[dict[str, Any]] = []
     for task in to_launch:
-        res = dispatch_task(
-            store,
-            store.get_goal(goal_id),
-            task,
-            profiles=eff_profiles,
-            client=cli,
-            worktree_base=worktree_base,
-            lease_ttl_sec=lease_ttl_sec,
-        )
+        res = dispatch_task(store, store.get_goal(goal_id), task, profiles=eff_profiles, client=cli, worktree_base=worktree_base, lease_ttl_sec=lease_ttl_sec)
         dispatched.append(res)
         if res.get("action") in ("awaiting_coordinator", "config_error", "paused_budget", "daily_wait", "branch_reconcile_retry"):
             if len(dispatched) == 1:
@@ -1675,6 +1358,4 @@ class OrcaBackend:
         now_ts: float | None = None,
         client: OrcaClient | None = None,
     ) -> dict[str, Any] | None:
-        return recover_orca_attempt(
-            store, goal, attempt, profiles=profiles, now_ts=now_ts, client=client
-        )
+        return recover_orca_attempt(store, goal, attempt, profiles=profiles, now_ts=now_ts, client=client)

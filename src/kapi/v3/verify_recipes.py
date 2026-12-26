@@ -16,20 +16,24 @@ Provides a zero-trust, shell-free-by-default declarative recipe runner:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .. import _legacy
 from .registry import scan_secrets
 
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
@@ -70,6 +74,26 @@ class VerifyCheck:
 
 
 @dataclass(frozen=True)
+class DepsConfig:
+    """Zero-trust isolated CoW dependency cache config (never symlinks writable host deps)."""
+
+    mode: str = "none"  # "none" | "cow_cache" | "cow_only"
+    paths: tuple[str, ...] = ()
+    lockfiles: tuple[str, ...] = ()
+    install_argv: tuple[str, ...] | None = None
+    timeout_sec: int = 300
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "paths": list(self.paths),
+            "lockfiles": list(self.lockfiles),
+            "install_argv": list(self.install_argv) if self.install_argv is not None else None,
+            "timeout_sec": self.timeout_sec,
+        }
+
+
+@dataclass(frozen=True)
 class VerifyConfig:
     version: int
     source_path: str | None
@@ -78,12 +102,13 @@ class VerifyConfig:
     preflight_checks: tuple[VerifyCheck, ...] = ()
     protected_paths: tuple[str, ...] = ()
     detected_stack: str | None = None
+    deps: DepsConfig | None = None
 
     def required_recipe_ids(self) -> list[str]:
         return sorted(f"recipe:{c.name}" for c in self.checks if c.required)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "version": self.version,
             "source_path": self.source_path,
             "detected_stack": self.detected_stack,
@@ -92,6 +117,9 @@ class VerifyConfig:
             "checks": [c.to_dict() for c in self.checks],
             "protected_paths": list(self.protected_paths),
         }
+        if self.deps is not None:
+            out["deps"] = self.deps.to_dict()
+        return out
 
 
 def _clean_rel_path(raw: str, *, allow_dot: bool = False) -> str:
@@ -544,6 +572,23 @@ def parse_verify_data(
             # Discover preflight scripts independently so main checker classification never hides them!
             protected.update(discover_referenced_scripts(list(chk.preflight_argv), root, chk.cwd))
 
+    deps_cfg: DepsConfig | None = None
+    raw_deps = data.get("deps")
+    if isinstance(raw_deps, dict):
+        d_mode = str(raw_deps.get("mode") or "none").strip().lower()
+        if d_mode not in ("none", "cow_cache", "cow_only"):
+            raise VerifyRecipeError(f"verify_invalid_deps_mode:{d_mode}")
+        if d_mode != "none":
+            d_paths = tuple(_clean_rel_path(p) for p in _validate_str_list(raw_deps.get("paths"), "deps.paths"))
+            d_locks = tuple(_clean_rel_path(p) for p in _validate_str_list(raw_deps.get("lockfiles"), "deps.lockfiles"))
+            if not d_paths or not d_locks:
+                raise VerifyRecipeError("verify_deps_requires_paths_and_lockfiles")
+            d_install = _validate_argv(raw_deps["install_argv"], "deps.install_argv") if raw_deps.get("install_argv") is not None else None
+            d_to = int(raw_deps.get("timeout_sec") or 300)
+            if d_to < 1 or d_to > 3600:
+                raise VerifyRecipeError("verify_invalid_deps_timeout")
+            deps_cfg = DepsConfig(mode=d_mode, paths=d_paths, lockfiles=d_locks, install_argv=d_install, timeout_sec=d_to)
+
     return VerifyConfig(
         version=version,
         source_path=source_path,
@@ -551,6 +596,7 @@ def parse_verify_data(
         preflight_requires_bin=pf_bins,
         preflight_checks=pf_checks,
         protected_paths=tuple(sorted(protected)),
+        deps=deps_cfg,
     )
 
 
@@ -857,14 +903,366 @@ def _safe_filename(idx: int, name: str) -> str:
     return f"recipe-{idx:02d}-{slug[:48]}.log"
 
 
-def _truncate_utf8_bytes(text: str, max_bytes: int = _MAX_EVIDENCE_BYTES) -> bytes:
-    """Truncate text cleanly on a valid UTF-8 codepoint boundary strictly under oracle._MAX_ARTIFACT."""
+_FAIL_LINE_RE = re.compile(
+    r"(?i)(?:^|\s)(?:FAIL|FAILED|ERROR|AssertionError|Traceback|Command failed|error TS\d+|ELIFECYCLE|✗|×|❯)"
+)
+
+
+def _decode_stream(val: str | bytes | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _truncate_utf8_bytes(
+    text: str,
+    max_bytes: int = _MAX_EVIDENCE_BYTES,
+    *,
+    head_ratio: float = 0.15,
+) -> bytes:
+    """Truncate text cleanly on UTF-8 boundaries preserving head + tail strictly under max_bytes."""
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return encoded
-    suffix = b"\n...[truncated]\n"
-    head = encoded[: max(0, max_bytes - len(suffix))].decode("utf-8", errors="ignore").encode("utf-8")
-    return head + suffix
+    if max_bytes <= 0:
+        return b""
+    omitted_est = len(encoded) - max_bytes
+    marker = f"\n...[truncated {omitted_est} bytes]...\n".encode("utf-8")
+    if len(marker) >= max_bytes:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+    budget = max_bytes - len(marker)
+    head_budget = int(budget * max(0.0, min(1.0, head_ratio)))
+    tail_budget = budget - head_budget
+    head = encoded[:head_budget].decode("utf-8", errors="ignore").encode("utf-8") if head_budget > 0 else b""
+    tail = encoded[-tail_budget:].decode("utf-8", errors="ignore").encode("utf-8") if tail_budget > 0 else b""
+    out = head + marker + tail
+    if len(out) > max_bytes:
+        out = out[:max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+    return out
+
+
+def _extract_failure_excerpt(stdout_text: str, stderr_text: str, max_bytes: int = 4096) -> str:
+    """Diagnostic-only failure line extractor (never affects pass/fail verdicts)."""
+    hits: list[str] = []
+    for label, src in (("stderr", stderr_text), ("stdout", stdout_text)):
+        lines = src.splitlines()
+        for idx, line in enumerate(lines):
+            if _FAIL_LINE_RE.search(line):
+                ctx = lines[max(0, idx - 1) : min(len(lines), idx + 3)]
+                block = "\n".join(ctx)
+                if block and (not hits or hits[-1] != block):
+                    hits.append(f"[{label}] {block}")
+                if len(hits) >= 24:
+                    break
+        if len(hits) >= 24:
+            break
+    if not hits:
+        return ""
+    return _truncate_utf8_bytes("\n".join(hits), max_bytes=max_bytes, head_ratio=0.5).decode("utf-8", errors="ignore")
+
+
+def _format_evidence_bytes(
+    header: str,
+    stdout_text: str,
+    stderr_text: str,
+    *,
+    passed: bool,
+    max_bytes: int = _MAX_EVIDENCE_BYTES,
+) -> bytes:
+    """Budgeted UTF-8 evidence formatter: header + diagnostic failure excerpt + independent stdout/stderr."""
+    raw = header + "--- stdout ---\n" + stdout_text + "\n--- stderr ---\n" + stderr_text + "\n"
+    raw_b = raw.encode("utf-8", errors="replace")
+    if len(raw_b) <= max_bytes:
+        return raw_b
+    hdr_b = _truncate_utf8_bytes(header, max_bytes=min(4096, max_bytes // 4), head_ratio=1.0)
+    rem = max(0, max_bytes - len(hdr_b) - 128)
+    excerpt_b = b""
+    if not passed and rem > 2048:
+        ex = _extract_failure_excerpt(stdout_text, stderr_text, max_bytes=min(4096, rem // 4))
+        if ex:
+            excerpt_b = f"--- failure_excerpt ---\n{ex}\n".encode("utf-8")
+            rem = max(0, rem - len(excerpt_b))
+    err_raw_b = stderr_text.encode("utf-8", errors="replace")
+    err_quota = min(len(err_raw_b), max(rem // 3, min(12288, rem // 2))) if err_raw_b else 0
+    out_quota = max(0, rem - err_quota)
+    out_b = _truncate_utf8_bytes(stdout_text, max_bytes=out_quota, head_ratio=0.15)
+    err_b = _truncate_utf8_bytes(stderr_text, max_bytes=err_quota, head_ratio=0.15) if err_quota else b""
+    assembled = hdr_b + excerpt_b + b"--- stdout ---\n" + out_b + b"\n--- stderr ---\n" + err_b + b"\n"
+    if len(assembled) > max_bytes:
+        return _truncate_utf8_bytes(assembled.decode("utf-8", errors="ignore"), max_bytes=max_bytes, head_ratio=0.2)
+    return assembled
+
+
+_MANIFEST_SEED_FILES = (
+    "package.json",
+    "pnpm-workspace.yaml",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "bun.lockb",
+    "bun.lock",
+    ".npmrc",
+    "pyproject.toml",
+    "uv.lock",
+    "requirements.txt",
+)
+
+
+def _compute_dep_tree_digest(root: Path, rel_paths: tuple[str, ...]) -> str:
+    """Deterministic manifest digest + symlink escape verification for a cached dependency tree."""
+    h = hashlib.sha256()
+    root_res = root.resolve()
+    for rel in sorted(rel_paths):
+        base = root_res / rel
+        if base.is_symlink() or not base.is_dir():
+            raise VerifyRecipeError(f"dep_cache_missing_or_symlink:{rel}")
+        for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            dp = Path(dirpath)
+            for name in (*dirnames, *filenames):
+                child = dp / name
+                rel_child = child.relative_to(root_res).as_posix()
+                if child.is_symlink():
+                    try:
+                        target_res = child.resolve()
+                    except OSError as exc:
+                        raise VerifyRecipeError(f"dep_cache_broken_symlink:{rel_child}") from exc
+                    if not target_res.is_relative_to(root_res):
+                        raise VerifyRecipeError(f"dep_cache_symlink_escape:{rel_child}")
+                    h.update(f"L:{rel_child}->{target_res.relative_to(root_res).as_posix()}\n".encode("utf-8"))
+                elif child.is_file():
+                    st = child.stat()
+                    h.update(f"F:{rel_child}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+                elif child.is_dir():
+                    h.update(f"D:{rel_child}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _copy_isolated_tree(src: Path, dst: Path, *, cow_only: bool) -> str:
+    """Copy a cached dependency directory into a clean checkout using CoW clone (never symlinks/hardlinks)."""
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "darwin":
+            proc = subprocess.run(["cp", "-c", "-R", str(src), str(dst)], capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                return "apfs_cow"
+            if cow_only:
+                raise VerifyRecipeError(f"dep_cow_clone_failed:{proc.stderr.strip()}")
+            shutil.rmtree(dst, ignore_errors=True)
+        elif sys.platform.startswith("linux"):
+            flag = "--reflink=always" if cow_only else "--reflink=auto"
+            proc = subprocess.run(["cp", "-a", flag, str(src), str(dst)], capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                return "linux_reflink"
+            if cow_only:
+                raise VerifyRecipeError(f"dep_reflink_failed:{proc.stderr.strip()}")
+            shutil.rmtree(dst, ignore_errors=True)
+        elif cow_only:
+            raise VerifyRecipeError(f"dep_cow_unsupported_platform:{sys.platform}")
+        shutil.copytree(src, dst, symlinks=True)
+        return "isolated_copy"
+    except VerifyRecipeError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VerifyRecipeError(f"dep_copy_failed:{exc}") from exc
+
+
+def _compute_dep_cache_key(worktree: Path, deps: DepsConfig) -> str:
+    h = hashlib.sha256()
+    h.update(f"platform={sys.platform}|arch={platform.machine()}|py={sys.version_info[:2]}\n".encode("utf-8"))
+    h.update(f"paths={list(deps.paths)}|install={list(deps.install_argv or ())}\n".encode("utf-8"))
+    hashed: set[str] = set()
+    for lf in sorted(deps.lockfiles):
+        p = _resolve_inside(worktree, lf)
+        if not p.is_file():
+            raise VerifyRecipeError(f"dep_lockfile_missing:{lf}")
+        h.update(f"lock:{lf}:".encode("utf-8"))
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+        hashed.add(lf)
+    # Hash EVERY consumed manifest seed file so changing e.g. package.json invalidates cache!
+    for rel in sorted(_MANIFEST_SEED_FILES):
+        if rel in hashed:
+            continue
+        src_f = worktree / rel
+        if src_f.is_file() and not src_f.is_symlink():
+            _resolve_inside(worktree, rel)
+            h.update(f"seed:{rel}:".encode("utf-8"))
+            h.update(hashlib.sha256(src_f.read_bytes()).digest())
+    return h.hexdigest()[:32]
+
+
+def _ensure_dep_cache(
+    worktree: Path,
+    deps: DepsConfig,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    cache_root: Path | None = None,
+) -> tuple[Path, str, str, bool]:
+    """Return ``(cache_dir, cache_key, manifest_digest, cache_hit)`` from Kapi-managed dep cache."""
+    key = _compute_dep_cache_key(worktree, deps)
+    base = (cache_root or (_legacy.home_dir() / "dep-cache")).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    lock_file = base / f".{key}.lock"
+    target = base / key
+    manifest_file = target / ".kapi-dep-manifest.json"
+    with lock_file.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            if target.is_dir() and manifest_file.is_file():
+                try:
+                    man = json.loads(manifest_file.read_text(encoding="utf-8"))
+                    expected = str(man.get("digest") or "")
+                    actual = _compute_dep_tree_digest(target, deps.paths)
+                    if expected and actual == expected:
+                        return target, key, expected, True
+                except Exception:
+                    pass
+                shutil.rmtree(target, ignore_errors=True)
+            if not deps.install_argv:
+                raise VerifyRecipeError(f"dep_cache_miss:{key}")
+            staging = Path(tempfile.mkdtemp(prefix=f"kapi-dep-stage-{key[:8]}-", dir=str(base)))
+            try:
+                copied_seeds: set[str] = set()
+                for rel in (*deps.lockfiles, *_MANIFEST_SEED_FILES):
+                    if rel in copied_seeds:
+                        continue
+                    src_f = worktree / rel
+                    if src_f.is_file() and not src_f.is_symlink():
+                        dst_f = staging / rel
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_f, dst_f)
+                        copied_seeds.add(rel)
+                env = os.environ.copy()
+                env["KAPI_DEP_CACHE_BUILD"] = "1"
+                try:
+                    proc = runner(
+                        list(deps.install_argv),
+                        cwd=str(staging),
+                        shell=False,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=deps.timeout_sec,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise VerifyRecipeError(f"dep_cache_install_error:{exc}") from exc
+                if proc.returncode != 0:
+                    raise VerifyRecipeError(
+                        f"dep_cache_install_failed:rc={proc.returncode}:{(proc.stderr or proc.stdout or '')[-300:]}"
+                    )
+                digest = _compute_dep_tree_digest(staging, deps.paths)
+                (staging / ".kapi-dep-manifest.json").write_text(
+                    json.dumps({"key": key, "digest": digest, "paths": list(deps.paths)}, ensure_ascii=True),
+                    encoding="utf-8",
+                )
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                os.replace(staging, target)
+                return target, key, digest, False
+            except Exception:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _assert_no_symlink_components_inside(worktree: Path, rel: str) -> Path:
+    """Validate every path component of ``rel`` has zero symlinks and resolves inside ``worktree``."""
+    wt_res = worktree.resolve()
+    cur = wt_res
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise VerifyRecipeError(f"dep_path_symlink_component_forbidden:{rel}")
+    parent_res = cur.parent.resolve()
+    if not parent_res.is_relative_to(wt_res):
+        raise VerifyRecipeError(f"dep_path_parent_escapes_worktree:{rel}")
+    return cur
+
+
+def _materialize_deps(
+    worktree: Path,
+    deps: DepsConfig,
+    protected_paths: tuple[str, ...],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    cache_root: Path | None = None,
+) -> tuple[dict[str, Any], Callable[[], None]]:
+    """Materialize isolated CoW deps into clean checkout; return ``(meta, cleanup_fn)``.
+
+    Never mutates shared Git metadata (e.g. ``$GIT_COMMON_DIR/info/exclude``) and validates
+    every parent path component against symlink escapes before both write and cleanup.
+    """
+    wt_res = worktree.resolve()
+    prot_set = set(protected_paths)
+    validated_dsts: list[tuple[str, Path]] = []
+    for rel in deps.paths:
+        if rel in prot_set or any(rel.startswith(p + "/") or p.startswith(rel + "/") for p in prot_set):
+            raise VerifyRecipeError(f"dep_path_overlaps_protected:{rel}")
+        dst = _assert_no_symlink_components_inside(wt_res, rel)
+        try:
+            tracked = subprocess.run(
+                ["git", "-C", str(wt_res), "ls-files", "--error-unmatch", "--", rel],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise VerifyRecipeError(f"dep_git_probe_failed:{exc}") from exc
+        if tracked.returncode == 0:
+            raise VerifyRecipeError(f"dep_path_git_tracked_forbidden:{rel}")
+        if dst.exists() or dst.is_symlink():
+            raise VerifyRecipeError(f"dep_path_already_exists:{rel}")
+        validated_dsts.append((rel, dst))
+
+    cache_dir, key, digest, hit = _ensure_dep_cache(wt_res, deps, runner=runner, cache_root=cache_root)
+    lock_file = cache_dir.parent / f".{key}.lock"
+    methods: list[str] = []
+    created: list[tuple[str, Path]] = []
+    try:
+        for rel, dst in validated_dsts:
+            _assert_no_symlink_components_inside(wt_res, rel)
+            method = _copy_isolated_tree(cache_dir / rel, dst, cow_only=(deps.mode == "cow_only"))
+            methods.append(method)
+            created.append((rel, dst))
+    except Exception:
+        for rel, p in created:
+            try:
+                _assert_no_symlink_components_inside(wt_res, rel)
+                if p.is_symlink():
+                    p.unlink(missing_ok=True)
+                elif p.exists():
+                    shutil.rmtree(p, ignore_errors=True)
+            except VerifyRecipeError:
+                pass
+        raise
+
+    def _cleanup() -> None:
+        for rel, p in created:
+            try:
+                _assert_no_symlink_components_inside(wt_res, rel)
+                if p.is_symlink():
+                    p.unlink(missing_ok=True)
+                elif p.exists():
+                    shutil.rmtree(p, ignore_errors=True)
+            except VerifyRecipeError:
+                pass
+        # Post-run zero-trust assertion under shared lock: cache manifest must remain untouched
+        with lock_file.open("a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+            try:
+                after_digest = _compute_dep_tree_digest(cache_dir, deps.paths)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        if after_digest != digest:
+            raise VerifyRecipeError(f"dep_cache_tampered:{key}")
+
+    meta = {"key": key, "digest": digest, "cache_hit": hit, "methods": sorted(set(methods)), "paths": list(deps.paths)}
+    return meta, _cleanup
 
 
 def run_verify_recipes(
@@ -885,6 +1283,53 @@ def run_verify_recipes(
     run_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     if extra_env:
         run_env.update(extra_env)
+
+    deps_meta: dict[str, Any] | None = None
+    deps_cleanup: Callable[[], None] | None = None
+    if config.deps is not None and config.deps.mode != "none":
+        try:
+            deps_meta, deps_cleanup = _materialize_deps(wt, config.deps, config.protected_paths, runner=runner)
+        except (VerifyRecipeError, OSError) as exc:
+            return {
+                "passed": False,
+                "infra_blocked": True,
+                "rejection_reason": f"infra_blocked:{exc}",
+                "preflight": {"infra_blocked": True, "rejection_reason": f"infra_blocked:{exc}"},
+                "checks": [],
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+
+    try:
+        res = _run_verify_recipes_inner(
+            config, wt, art, run_env=run_env, which_fn=which_fn, runner=runner, t0=t0, deps_meta=deps_meta
+        )
+    finally:
+        if deps_cleanup is not None:
+            try:
+                deps_cleanup()
+            except (VerifyRecipeError, OSError) as exc:
+                return {
+                    "passed": False,
+                    "infra_blocked": True,
+                    "rejection_reason": f"infra_blocked:{exc}",
+                    "preflight": {"infra_blocked": True, "rejection_reason": f"infra_blocked:{exc}"},
+                    "checks": [],
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                }
+    return res
+
+
+def _run_verify_recipes_inner(
+    config: VerifyConfig,
+    wt: Path,
+    art: Path,
+    *,
+    run_env: dict[str, str],
+    which_fn: Callable[[str], str | None],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    t0: float,
+    deps_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
 
     preflight = run_preflight(config, wt, which_fn=which_fn, runner=runner, env=run_env)
     if preflight["infra_blocked"]:
@@ -1007,9 +1452,11 @@ def run_verify_recipes(
                 }
             exit_code = 127
             error_note = str(exc)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             exit_code = 124
             error_note = f"timeout after {chk.timeout_sec}s"
+            stdout_text = _decode_stream(getattr(exc, "stdout", None))
+            stderr_text = _decode_stream(getattr(exc, "stderr", None))
         except OSError as exc:
             exit_code = 127
             error_note = str(exc)
@@ -1030,8 +1477,7 @@ def run_verify_recipes(
         )
         if error_note:
             header += f"error={error_note}\n"
-        combined = header + "--- stdout ---\n" + stdout_text + "\n--- stderr ---\n" + stderr_text + "\n"
-        encoded = _truncate_utf8_bytes(combined)
+        encoded = _format_evidence_bytes(header, stdout_text, stderr_text, passed=passed)
         evidence_path.write_bytes(encoded)
         sha = hashlib.sha256(encoded).hexdigest()
 
@@ -1057,7 +1503,7 @@ def run_verify_recipes(
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    return {
+    out: dict[str, Any] = {
         "passed": all_required_passed,
         "infra_blocked": False,
         "rejection_reason": None if all_required_passed else "verify_recipes_failed",
@@ -1065,3 +1511,6 @@ def run_verify_recipes(
         "checks": results,
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }
+    if deps_meta is not None:
+        out["deps"] = deps_meta
+    return out

@@ -6,6 +6,7 @@ import json
 import time
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -353,6 +354,18 @@ def _snapshot(store, goal_id):
     approvals = store.list_approvals(goal_id, status="pending")
     falsified = store.list_evidence(goal_id, kind="falsified_route", limit=10)
     records = store.list_attempts(goal_id)
+    _unmeasured = {"", "reserved", "estimated", "unknown", "unmeasured", "host_unreported", "host_tokens_only"}
+    budget["measured_usd"] = round(
+        sum(float(a.get("actual_usd") or 0.0) for a in records if str(a.get("usage_source") or "").strip().lower() not in _unmeasured and a.get("actual_usd") is not None),
+        6,
+    )
+    budget["estimated_reserved_usd"] = round(
+        sum(float(a.get("actual_usd") or 0.0) for a in records if str(a.get("usage_source") or "").strip().lower() in _unmeasured and a.get("actual_usd") is not None),
+        6,
+    )
+    budget["host_unreported_attempts"] = sum(
+        1 for a in records if str(a.get("usage_source") or "").strip().lower() == "host_unreported"
+    )
     now = time.time()
     summary = _summary(goal, {t["task_id"]: t for t in tasks}, records, checkpoints, approvals, now)
     attempts = [_safe_attempt_projection(a, now) for a in records[:20]]
@@ -582,47 +595,8 @@ def render_dashboard_html(store: KapiStore, goal_id: str | None = None) -> str:
         </div>
         """
 
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kapi {__version__} Mission Control</title>
-<style>
-:root{{
-  color-scheme:light dark;
-  --bg:#f5f5f7;--surface:#ffffff;--text:#1d1d1f;--muted:#6e6e73;
-  --accent:#0071e3;--badge-bg:#e8f0fe;--border:#e5e5ea;--warn:#ff9f0a;
-  --shadow:0 1px 4px rgba(0,0,0,.06);
-}}
-@media (prefers-color-scheme: dark){{
-  :root{{
-    --bg:#000000;--surface:#1c1c1e;--text:#f5f5f7;--muted:#98989d;
-    --accent:#0a84ff;--badge-bg:rgba(10,132,255,.18);--border:#2c2c2e;--warn:#ffd60a;
-    --shadow:0 2px 8px rgba(0,0,0,.45);
-  }}
-}}
-*{{box-sizing:border-box}}
-body{{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;background:var(--bg);color:var(--text);margin:0;padding:24px;line-height:1.45}}
-pre,code{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}}
-.wrap{{max-width:980px;margin:0 auto}}
-.grid{{display:grid;grid-template-columns:2fr 1fr;gap:16px}}
-.metrics-row{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:10px 0}}
-.stat{{font-size:18px;font-weight:600;margin-top:2px}}
-.card{{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}}
-.warn{{border-left:4px solid var(--warn)}}
-.warn-text{{color:var(--warn);font-weight:500}}
-.badge{{background:var(--badge-bg);color:var(--accent);padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500}}
-.meta{{color:var(--muted);font-size:13px}}
-.big{{font-size:24px;font-weight:600;margin:6px 0}}
-.table-scroll{{overflow-x:auto}}
-table{{width:100%;border-collapse:collapse;font-size:13px}}
-th,td{{text-align:left;padding:8px;border-bottom:1px solid var(--border)}}
-@media (max-width: 820px){{
-  body{{padding:14px}}
-  .grid{{grid-template-columns:1fr}}
-  .metrics-row{{grid-template-columns:repeat(2,minmax(0,1fr))}}
-}}
-</style></head><body><div class="wrap">
-<h1>Kapi {__version__} · Mission Control</h1>{body}
-</div></body></html>"""
+    tpl = (Path(__file__).with_name("static") / "digest_dashboard.html").read_text(encoding="utf-8")
+    return tpl.format(version=__version__, body=body)
 
 
 def make_dashboard_server(

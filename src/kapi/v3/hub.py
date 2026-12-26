@@ -55,12 +55,7 @@ DEFAULT_MAX_HUB_BUDGET_BUMP_USD = _control_plane.DEFAULT_MAX_REMOTE_BUDGET_BUMP_
 MAX_HUB_POST_BODY_BYTES = _control_plane.MAX_POST_BODY_BYTES
 _MAX_IDEMPOTENCY_JOURNAL_ENTRIES = 500
 
-_EPHEMERAL_PREFIXES = (
-    "/tmp/",
-    "/private/tmp/",
-    "/var/folders/",
-    "/private/var/folders/",
-)
+_EPHEMERAL_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
 _EPHEMERAL_EXACT = frozenset({"/tmp", "/private/tmp", "/var/folders", "/private/var/folders"})
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
@@ -186,10 +181,7 @@ def _load_registry_raw(target: Path) -> dict[str, dict[str, Any]]:
 
 
 def _render_hub_toml(stores: dict[str, dict[str, Any]]) -> str:
-    lines: list[str] = [
-        "# Kapi v1.5.0 local store registry (auto-excludes ephemeral temp/pytest paths)",
-        "",
-    ]
+    lines: list[str] = ["# Kapi v1.5.0 local store registry (auto-excludes ephemeral temp/pytest paths)", ""]
     for sid in sorted(stores):
         entry = stores[sid]
         lines.append(f"[stores.{_toml_quote(sid)}]")
@@ -216,18 +208,11 @@ def register_local_store(
     when `db_path` or `repo_root` is ephemeral.
     """
     if is_ephemeral_repo_path(db_path) or (repo_root is not None and is_ephemeral_repo_path(repo_root)):
-        return {
-            "registered": False,
-            "reason": "ephemeral_path",
-            "db_path": str(db_path),
-            "repo_root": str(repo_root) if repo_root is not None else "",
-        }
+        return {"registered": False, "reason": "ephemeral_path", "db_path": str(db_path), "repo_root": str(repo_root) if repo_root is not None else ""}
 
     db_resolved = Path(db_path).expanduser().resolve()
     repo_resolved = Path(repo_root).expanduser().resolve() if repo_root is not None else None
-    if is_ephemeral_repo_path(db_resolved) or (
-        repo_resolved is not None and is_ephemeral_repo_path(repo_resolved)
-    ):
+    if is_ephemeral_repo_path(db_resolved) or (repo_resolved is not None and is_ephemeral_repo_path(repo_resolved)):
         return {
             "registered": False,
             "reason": "ephemeral_path",
@@ -429,11 +414,7 @@ def build_approval_details(
     needed_usd = _as_finite_float(
         raw.get("needed_usd")
         if raw.get("needed_usd") is not None
-        else (
-            raw.get("estimated_needed_usd")
-            if raw.get("estimated_needed_usd") is not None
-            else raw.get("required_usd")
-        )
+        else (raw.get("estimated_needed_usd") if raw.get("estimated_needed_usd") is not None else raw.get("required_usd"))
     )
     if needed_usd is not None:
         needed_usd = round(max(0.0, needed_usd), 6)
@@ -478,9 +459,7 @@ def build_approval_details(
     suggested_add_rounds = 10 if needs_rounds else 0
 
     action_key = str(raw.get("action_key") or "").strip() or None
-    source_host = str(
-        raw.get("source_host") or raw.get("host") or goal.get("execution_runtime") or "local"
-    ).strip()
+    source_host = str(raw.get("source_host") or raw.get("host") or goal.get("execution_runtime") or "local").strip()
 
     error_text = _oracle._redact(str(raw.get("error") or "")).strip()[:320] or None
 
@@ -593,12 +572,7 @@ def _project_store_inbox(
             else (store.list_checkpoints(gid)[-1] if store.list_checkpoints(gid) else None)
         )
         repo_root_str = str(g.get("repo_root") or "")
-        label = (
-            store_label
-            or (Path(repo_root_str).name if repo_root_str else "")
-            or Path(store.db_path).parent.name
-            or sid
-        )
+        label = (store_label or (Path(repo_root_str).name if repo_root_str else "") or Path(store.db_path).parent.name or sid)
         spend_summary = f"${snap.total_used_usd:.2f} / ${snap.total_budget_usd:.2f}"
         phase = str(g.get("phase") or "")
         rev = int(g.get("revision") or 0)
@@ -653,11 +627,7 @@ def _project_store_inbox(
             err_candidates: list[str] = []
             if g.get("blocked_message"):
                 err_candidates.append(str(g["blocked_message"]))
-            for t in sorted(
-                [*failed_tasks, *nh_tasks],
-                key=lambda x: float(x.get("updated_at") or 0.0),
-                reverse=True,
-            ):
+            for t in sorted([*failed_tasks, *nh_tasks], key=lambda x: float(x.get("updated_at") or 0.0), reverse=True):
                 if t.get("last_error"):
                     err_candidates.append(str(t["last_error"]))
                     break
@@ -696,9 +666,7 @@ def _project_store_inbox(
                     "goal_revision": rev,
                     "decision_id": None,
                     "approval_id": None,
-                    "title": _oracle._redact(
-                        f"{g.get('title') or gid} ({blocked_code or phase})"
-                    )[:200],
+                    "title": _oracle._redact(f"{g.get('title') or gid} ({blocked_code or phase})")[:200],
                     "blocked_code": blocked_code,
                     "blocked_message": _oracle._redact(str(g.get("blocked_message") or ""))[:320] or None,
                     "last_error": last_error,
@@ -719,11 +687,7 @@ def _project_store_inbox(
             if include_delivered:
                 goal_branch = str(g.get("goal_branch") or "").strip()
                 cp_obj = (
-                    {
-                        "checkpoint_id": latest_cp.get("checkpoint_id"),
-                        "commit_sha": latest_cp.get("commit_sha"),
-                        "created_at": latest_cp.get("created_at"),
-                    }
+                    {"checkpoint_id": latest_cp.get("checkpoint_id"), "commit_sha": latest_cp.get("commit_sha"), "created_at": latest_cp.get("created_at")}
                     if latest_cp
                     else None
                 )
@@ -812,12 +776,7 @@ def _project_store_inbox(
                 }
             )
 
-    return {
-        "ok": True,
-        "summary": summary,
-        "items": items,
-        "running_goals": running_goals,
-    }
+    return {"ok": True, "summary": summary, "items": items, "running_goals": running_goals}
 
 
 def _make_transport_for_node(
@@ -876,13 +835,7 @@ def collect_inbox(
                 continue
             seen_dbs.add(key)
             if db_p.is_file():
-                store_specs.append(
-                    {
-                        "store_id": _store_id_for_path(db_p),
-                        "db_path": key,
-                        "label": db_p.parent.name,
-                    }
-                )
+                store_specs.append({"store_id": _store_id_for_path(db_p), "db_path": key, "label": db_p.parent.name})
     else:
         for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True):
             key = str(Path(entry["db_path"]).expanduser().resolve())
@@ -912,11 +865,7 @@ def collect_inbox(
         except Exception as exc:
             local_errors.append(_oracle._redact(f"{db_p.name}: {exc}")[:160])
 
-    local_health: dict[str, Any] = {
-        "node_id": "local",
-        "status": "online",
-        "stores_count": local_scanned,
-    }
+    local_health: dict[str, Any] = {"node_id": "local", "status": "online", "stores_count": local_scanned}
     if local_errors:
         local_health["warnings"] = local_errors
     node_health.append(local_health)
@@ -926,22 +875,12 @@ def collect_inbox(
             nodes = _remote_node.load_nodes(nodes_path)
         except Exception as exc:
             nodes = {}
-            node_health.append(
-                {
-                    "node_id": "remote_registry",
-                    "status": "offline",
-                    "error": _oracle._redact(str(exc))[:240],
-                }
-            )
+            node_health.append({"node_id": "remote_registry", "status": "offline", "error": _oracle._redact(str(exc))[:240]})
 
         if nodes:
             def _fetch_one(node_name: str, cfg: _remote_node.NodeConfig) -> tuple[str, dict[str, Any] | None, str | None]:
                 try:
-                    tx = _make_transport_for_node(
-                        cfg,
-                        timeout_sec=float(remote_timeout_sec),
-                        transport_factory=transport_factory,
-                    )
+                    tx = _make_transport_for_node(cfg, timeout_sec=float(remote_timeout_sec), transport_factory=transport_factory)
                     res = tx.list_decisions(include_delivered=include_delivered, goal_id=goal_id)
                     return node_name, res, None
                 except Exception as exc:
@@ -959,53 +898,19 @@ def collect_inbox(
             for name in sorted(remote_results):
                 data, err, cfg = remote_results[name]
                 if err is not None or not isinstance(data, dict):
-                    node_health.append(
-                        {
-                            "node_id": name,
-                            "transport": cfg.transport,
-                            "status": "offline",
-                            "error": err or "unreachable",
-                        }
-                    )
+                    node_health.append({"node_id": name, "transport": cfg.transport, "status": "offline", "error": err or "unreachable"})
                     continue
-                rem_items = [
-                    _rewrite_remote_item(it, name)
-                    for it in (data.get("items") or [])
-                    if isinstance(it, dict)
-                ]
-                rem_running = [
-                    {**rg, "node_id": name}
-                    for rg in (data.get("running_goals") or [])
-                    if isinstance(rg, dict)
-                ]
+                rem_items = [_rewrite_remote_item(it, name) for it in (data.get("items") or []) if isinstance(it, dict)]
+                rem_running = [{**rg, "node_id": name} for rg in (data.get("running_goals") or []) if isinstance(rg, dict)]
                 items.extend(rem_items)
                 running_goals.extend(rem_running)
                 rem_summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
                 for k in summary:
                     summary[k] += int(rem_summary.get(k, 0))
-                node_health.append(
-                    {
-                        "node_id": name,
-                        "transport": cfg.transport,
-                        "status": "online",
-                        "items_count": len(rem_items),
-                    }
-                )
+                node_health.append({"node_id": name, "transport": cfg.transport, "status": "online", "items_count": len(rem_items)})
 
-    items.sort(
-        key=lambda it: (
-            int(it.get("priority", 99)),
-            float(it.get("created_at") or 0.0),
-            str(it.get("item_id") or ""),
-        )
-    )
-    return {
-        "ok": True,
-        "summary": summary,
-        "items": items,
-        "running_goals": running_goals,
-        "node_health": node_health,
-    }
+    items.sort(key=lambda it: (int(it.get("priority", 99)), float(it.get("created_at") or 0.0), str(it.get("item_id") or "")))
+    return {"ok": True, "summary": summary, "items": items, "running_goals": running_goals, "node_health": node_health}
 
 
 def get_inbox_item(item_id: str, **collect_kwargs: Any) -> dict[str, Any]:
@@ -1047,10 +952,7 @@ def _load_idempotency_journal(journal_path: Path) -> dict[str, dict[str, Any]]:
 
 def _save_idempotency_journal(journal_path: Path, entries: dict[str, dict[str, Any]]) -> None:
     if len(entries) > _MAX_IDEMPOTENCY_JOURNAL_ENTRIES:
-        sorted_keys = sorted(
-            entries.keys(),
-            key=lambda k: float(entries[k].get("recorded_at") or 0.0),
-        )
+        sorted_keys = sorted(entries.keys(), key=lambda k: float(entries[k].get("recorded_at") or 0.0))
         for old_k in sorted_keys[: len(entries) - _MAX_IDEMPOTENCY_JOURNAL_ENTRIES]:
             del entries[old_k]
     payload = json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2) + "\n"
@@ -1089,9 +991,7 @@ def _resolve_local_db_for_goal(
         if not resolved.is_file():
             raise NotFoundError(f"local store not found: {resolved}")
         if item_store_id is not None and _store_id_for_path(resolved) != item_store_id:
-            raise ConflictError(
-                f"item_store_mismatch: db_path store {_store_id_for_path(resolved)!r} != {item_store_id!r}"
-            )
+            raise ConflictError(f"item_store_mismatch: db_path store {_store_id_for_path(resolved)!r} != {item_store_id!r}")
         return resolved
 
     if allowed_dbs is not None:
@@ -1130,9 +1030,7 @@ def _resolve_local_db_for_goal(
     if len(owning_all) == 1:
         return owning_all[0]
     if len(owning_all) > 1:
-        raise ConflictError(
-            f"ambiguous_local_goal_owner:{goal_id}: found in {len(owning_all)} stores; specify --db or --item-id"
-        )
+        raise ConflictError(f"ambiguous_local_goal_owner:{goal_id}: found in {len(owning_all)} stores; specify --db or --item-id")
     raise NotFoundError(f"local store owning goal {goal_id!r} not found")
 
 
@@ -1198,12 +1096,8 @@ def execute_hub_decision(
     if not isinstance(resume_goal, bool):
         raise ValueError("resume_goal must be a boolean")
 
-    add_total = _parse_strict_non_neg_float(
-        add_total_budget_usd, "add_total_budget_usd", max_value=float(max_budget_bump_usd)
-    )
-    add_daily = _parse_strict_non_neg_float(
-        add_daily_budget_usd, "add_daily_budget_usd", max_value=float(max_budget_bump_usd)
-    )
+    add_total = _parse_strict_non_neg_float(add_total_budget_usd, "add_total_budget_usd", max_value=float(max_budget_bump_usd))
+    add_daily = _parse_strict_non_neg_float(add_daily_budget_usd, "add_daily_budget_usd", max_value=float(max_budget_bump_usd))
     add_rounds = _parse_strict_non_neg_int(add_max_rounds, "add_max_rounds", max_value=100)
     clean_note = str(note or "").strip()[:500]
     clean_facts_digest = str(facts_digest).strip() if (facts_digest is not None and str(facts_digest).strip()) else None
@@ -1236,14 +1130,8 @@ def execute_hub_decision(
     if clean_node_id != "local":
         item_node, _item_sid = _parse_item_id(item_id)
         if item_node is not None and item_node != clean_node_id:
-            raise ConflictError(
-                f"item_node_mismatch: item_id node {item_node!r} != {clean_node_id!r}"
-            )
-        forwarded_item_id = (
-            f"local:{item_id[len(clean_node_id) + 1:]}"
-            if isinstance(item_id, str) and item_id.startswith(f"{clean_node_id}:")
-            else item_id
-        )
+            raise ConflictError(f"item_node_mismatch: item_id node {item_node!r} != {clean_node_id!r}")
+        forwarded_item_id = (f"local:{item_id[len(clean_node_id) + 1:]}" if isinstance(item_id, str) and item_id.startswith(f"{clean_node_id}:") else item_id)
         try:
             cfg = _remote_node.get_node(clean_node_id, path=nodes_path)
         except RemoteNodeError as exc:
@@ -1298,13 +1186,7 @@ def execute_hub_decision(
         return out
 
     # Local authoritative execution under per-store atomic lock
-    resolved_db = _resolve_local_db_for_goal(
-        clean_goal_id,
-        db_path=db_path,
-        item_id=item_id,
-        node_id="local",
-        registry_path=registry_path,
-    )
+    resolved_db = _resolve_local_db_for_goal(clean_goal_id, db_path=db_path, item_id=item_id, node_id="local", registry_path=registry_path)
     lock_path, journal_path = _idempotency_paths(resolved_db)
 
     with _atomic_file_lock(lock_path):
@@ -1349,11 +1231,7 @@ def execute_hub_decision(
             if clean_decision_id is not None:
                 apr_re = ro_store.get_approval(clean_decision_id)
                 replay_out["approval"] = {**apr_re, "idempotent_replay": True}
-            entries[clean_idem] = {
-                "command_digest": command_digest,
-                "recorded_at": time.time(),
-                "response": replay_out,
-            }
+            entries[clean_idem] = {"command_digest": command_digest, "recorded_at": time.time(), "response": replay_out}
             _save_idempotency_journal(journal_path, entries)
             return replay_out
 
@@ -1470,11 +1348,7 @@ def execute_hub_decision(
                 "goal": updated_goal,
             }
 
-        entries[clean_idem] = {
-            "command_digest": command_digest,
-            "recorded_at": time.time(),
-            "response": result,
-        }
+        entries[clean_idem] = {"command_digest": command_digest, "recorded_at": time.time(), "response": result}
         _save_idempotency_journal(journal_path, entries)
         return result
 
@@ -1555,10 +1429,7 @@ def make_hub_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
-            )
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1579,17 +1450,11 @@ def make_hub_server(
 
         def _read_json_body(self) -> dict[str, Any] | None:
             if (self.headers.get("X-Kapi-Action") or "").strip() != "1":
-                self._send_json(
-                    403,
-                    {"ok": False, "error": "missing_csrf_header", "message": "X-Kapi-Action: 1 header required"},
-                )
+                self._send_json(403, {"ok": False, "error": "missing_csrf_header", "message": "X-Kapi-Action: 1 header required"})
                 return None
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
-                self._send_json(
-                    400,
-                    {"ok": False, "error": "invalid_content_type", "message": "Content-Type: application/json required"},
-                )
+                self._send_json(400, {"ok": False, "error": "invalid_content_type", "message": "Content-Type: application/json required"})
                 return None
             try:
                 clen = int(self.headers.get("Content-Length") or "0")
@@ -1597,10 +1462,7 @@ def make_hub_server(
                 self._send_json(400, {"ok": False, "error": "invalid_content_length"})
                 return None
             if clen <= 0 or clen > MAX_HUB_POST_BODY_BYTES:
-                self._send_json(
-                    400,
-                    {"ok": False, "error": "invalid_body_size", "message": f"Body must be 1..{MAX_HUB_POST_BODY_BYTES} bytes"},
-                )
+                self._send_json(400, {"ok": False, "error": "invalid_body_size", "message": f"Body must be 1..{MAX_HUB_POST_BODY_BYTES} bytes"})
                 return None
             raw = self.rfile.read(clen)
             try:
@@ -1620,11 +1482,7 @@ def make_hub_server(
                 self._send_json(200, {"ok": True, "version": __version__, "service": "kapi-hub"})
                 return
             if path in ("/", "/index.html"):
-                self._send_bytes(
-                    200,
-                    _render_hub_ui_html(default_include_remote=bool(include_remote)).encode("utf-8"),
-                    "text/html; charset=utf-8",
-                )
+                self._send_bytes(200, _render_hub_ui_html(default_include_remote=bool(include_remote)).encode("utf-8"), "text/html; charset=utf-8")
                 return
             if not self._check_auth():
                 return
@@ -1837,22 +1695,13 @@ def make_hub_server(
                         allowed_dbs=allowed_dbs,
                     )
                 except ValueError as exc:
-                    self._send_json(
-                        400,
-                        {"ok": False, "error": "invalid_store_path", "message": _oracle._redact(str(exc))[:300]},
-                    )
+                    self._send_json(400, {"ok": False, "error": "invalid_store_path", "message": _oracle._redact(str(exc))[:300]})
                     return
                 except ConflictError as exc:
-                    self._send_json(
-                        409,
-                        {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]},
-                    )
+                    self._send_json(409, {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]})
                     return
                 except NotFoundError as exc:
-                    self._send_json(
-                        404,
-                        {"ok": False, "error": "not_found", "message": _oracle._redact(str(exc))[:300]},
-                    )
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": _oracle._redact(str(exc))[:300]})
                     return
 
             try:

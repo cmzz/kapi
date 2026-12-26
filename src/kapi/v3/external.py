@@ -201,7 +201,15 @@ def _check_tree(goal, att):
     return tree
 
 
-def _seal_external(store, goal, att):
+def _seal_external(
+    store,
+    goal,
+    att,
+    *,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    actual_usd: float | None = None,
+):
     """Caller holds the goal lock. Inspect dirty files and the exact sealed tree."""
     aid, base = att["attempt_id"], att["base_commit"]
     if not store.dispatch_owned(aid, att["lease_token"]):
@@ -267,12 +275,33 @@ def _seal_external(store, goal, att):
         )
     if not daemon._has_real_tree_diff(tree, base, head):
         raise ValueError("no_code_diff_produced")
+    has_tokens = (input_tokens is not None) or (output_tokens is not None)
+    has_usd = actual_usd is not None
+    if has_tokens or has_usd:
+        for label, iv in (("input_tokens", input_tokens), ("output_tokens", output_tokens)):
+            if iv is not None and (isinstance(iv, bool) or not isinstance(iv, int) or iv < 0):
+                raise ValueError(f"{label} must be a non-negative integer")
+        if actual_usd is not None and (
+            isinstance(actual_usd, bool) or not isinstance(actual_usd, (int, float))
+            or not (actual_usd >= 0 and actual_usd < 1e9)
+        ):
+            raise ValueError("actual_usd must be a finite non-negative number")
+    eff_usd = float(actual_usd) if has_usd else float(att["reserved_usd"] or 0.0)
+    if has_usd:
+        usage_src = "host_reported"
+    elif has_tokens:
+        usage_src = "host_tokens_only"
+    else:
+        usage_src = "host_unreported"
     store.record_attempt_committed(
         attempt_id=aid,
         lease_token=att["lease_token"],
         candidate_commit=head,
         artifact_hash=hashlib.sha256(head.encode()).hexdigest(),
-        actual_usd=att["reserved_usd"],
+        actual_usd=eff_usd,
+        input_tokens=int(input_tokens or 0) if (has_tokens or has_usd) else 0,
+        output_tokens=int(output_tokens or 0) if (has_tokens or has_usd) else 0,
+        usage_source=usage_src,
     )
 
 
