@@ -20,11 +20,11 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
 
 <p>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex">Agent Collaboration</a> &nbsp;&nbsp;
-  <a href="#whats-new-in-v20-the-meta-harness-pivot">v2.0 Highlights</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v23-the-velocity-release">v2.3 Velocity</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v20-the-meta-harness-pivot">v2.0 Architecture</a> &nbsp;&nbsp;
   <a href="#try-it-in-60-seconds">60s Demo</a> &nbsp;&nbsp;
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane">Dual-Mode &amp; Hub</a> &nbsp;&nbsp;
   <a href="#first-class-orca-support">Orca &amp; Multi-Repo</a> &nbsp;&nbsp;
-  <a href="#deterministic-check-ratchet--benchmark">Check Ratchet</a> &nbsp;&nbsp;
   <a href="README.zh-CN.md">中文</a>
 </p>
 
@@ -125,6 +125,17 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor*
 
 ---
 
+## What's new in v2.3: The Velocity Release
+
+Real-world stopwatch telemetry across production repos showed that heavy multi-worktree orchestration can add a 3–4× wall-clock tax on daily `< 30 min` tasks. **Kapi v2.3.0** eliminates that overhead **without weakening a single zero-trust invariant**:
+
+- **One-Shot Zero-Trust Fast-Track (`kapi gate`)**: Stay inside one hot native coding session at 100% speed, commit cleanly, and verify in ONE shot (`kapi gate --auto-deps --review codex --author-vendor <vendor>`). Fails closed on dirty trees, `base == head`, repo hooks, `.kapi/v3-router.toml` / `.kapi/verify.toml` tampering, and AST test-tampering (zero auto-exemption for `Kapi-Test-Refactor:`), runs full `final`-tier checks in an isolated detached checkout, and cleans up every temporary worktree automatically.
+- **Two-Tier Stage vs Final Oracle (`tier = "stage" | "final" | "both"`)**: Mark fast unit/typecheck recipes `tier = "stage"` and heavy E2E/build checks `tier = "final"` in `.kapi/verify.toml`. Intermediate stage commits skip slow checks (with scope-aware `run_preflight`), while final promotion enforces 100% of checks; both `stage_required_recipe_ids` and `required_recipe_ids` are cryptographically bound into `oracle_digest`.
+- **Hot-Session Section Batching (`kapi goal from-spec --batch-by-section`)**: Contracts tightly coupled checkboxes within each markdown section into 1 macro hot-session task (eliminating 5× cold-start context amnesia), strictly separating narrow `write_scopes` from unscoped/wildcard tasks and guaranteeing cycle-free DAG contraction.
+- **Opt-In `--auto-deps` CoW Cache & Lifecycle Hardening (`v2.2`–`v2.3`)**: Zero-trust CoW dependency cache for unambiguous JS/TS lockfiles (`--ignore-scripts` + Node/Bun ABI in cache key), built-in OpenSpec update checks (`kapi openspec status|update`), systemic garbage collection (`kapi gc [--apply]`), and updated Tier-1 IDE routing rules (`kapi doctor --wire --apply`).
+
+---
+
 ## What's new in v2.0: the Meta-Harness pivot
 
 Kapi v2.0 is a deliberate architectural reset grounded in a three-repository source audit (Kapi × T3Code × MiniMax Code) and verified through two rounds of independent cross-audit:
@@ -185,7 +196,7 @@ Add `--keep` to keep the SQLite database and open the local **Mission Control** 
 **Option A — Let your Agent install & wire it up** (paste into Claude Code, Codex, Antigravity, Kimi Code, or Orca):
 
 ```text
-Install Kapi v2.0 from https://github.com/cmzz/kapi (run scripts/install.sh or follow INSTALL.md), register the plugin for my current host, then run `kapi doctor`, `kapi router probe`, and `kapi bench run` to confirm readiness.
+Install Kapi v2.3 from https://github.com/cmzz/kapi (run scripts/install.sh or follow INSTALL.md), register the plugin for my current host, then run `kapi doctor --wire --apply`, `kapi router probe`, and `kapi bench run` to confirm readiness.
 ```
 
 **Option B — One-line auto-installer**:
@@ -198,8 +209,8 @@ curl -fsSL https://raw.githubusercontent.com/cmzz/kapi/main/scripts/install.sh |
 
 ```bash
 uv tool install git+https://github.com/cmzz/kapi.git
-kapi --version       # kapi 2.1.0
-kapi doctor
+kapi --version       # kapi 2.3.0
+kapi doctor --wire --apply
 kapi router probe
 kapi bench run
 ```
@@ -219,9 +230,16 @@ kapi bench run
 <summary><b>Zero-friction <code>from-spec</code>, <code>workspace</code>, and <code>constrain</code> walkthrough</b></summary>
 
 ```bash
-# Single repo: preview DAG & SHA-pinned Oracle, then launch (defaults to track-only observe budget)
-kapi goal from-spec --change add-export
-kapi goal from-spec --change add-export --yes
+# Fast-Track (< 30 min): code natively in one hot session, commit, then verify in ONE shot
+kapi gate --auto-deps --review codex --author-vendor google
+
+# Heavy Goal (overnight / multi-stream): batch tightly-coupled steps + CoW deps cache
+kapi goal from-spec --change add-export --batch-by-section --auto-deps
+kapi goal from-spec --change add-export --batch-by-section --auto-deps --yes
+
+# Reclaim stale worktrees/temp artifacts safely (dry-run by default; add --apply to delete)
+kapi gc
+kapi gc --apply
 
 # Add a working-state constraint mid-goal (tail-injected, <= 500 tokens, zero prefix-cache bust)
 kapi goal constrain add --goal-id "$GOAL_ID" --body "Keep CSV escaping strictly RFC 4180; never touch v1 schema"
@@ -331,7 +349,9 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| **Meta-Harness Core & 6 Native Clients** | Stable (`v2.0.0`) | `antigravity`, `codex`, `claude`, `orca`, `t3code`, `mcode`; 7 patterns (probe, Warm Retry, ACP/App-Server, quota park, TurnLifecycle, Git checkpoints, RunawayGuard); `59.9k` LOC permanently locked by `R-KAPI-4` |
+| **Velocity Fast-Track (`kapi gate`), Two-Tier Oracles & Batching** | Stable (`v2.3.0`) | One-shot clean-checkout `kapi gate`, `tier = "stage" \| "final"` in `.kapi/verify.toml`, `--batch-by-section` cycle-safe DAG contraction, `--auto-deps` CoW cache |
+| **Lifecycle Hardening, OpenSpec Updater & GC (`kapi gc` / `openspec`)** | Stable (`v2.2.0`) | Compatibility-gated `kapi openspec status\|update`, `[deps]` CoW cache, host-native final-review remediation loop, safe `kapi gc` cleanup |
+| **Meta-Harness Core & 7 Native Clients** | Stable (`v2.0`–`v2.3`) | `antigravity`, `codex`, `claude`, `cursor`, `orca`, `t3code`, `mcode`; 7 patterns; `59.4k` LOC permanently locked by `R-KAPI-4` (`<= 60,000`) |
 | **MiniMax T1 Control Plane & `kapi bench`** | Stable (`v2.0.0`) | Task-local blocking, `<= 500`-token `kapi goal constrain`, Shared DAG Workbench in `kapi hub`, single-snapshot incremental `kapi goal digest --since`, `kapi bench run` |
 | **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live parallel native subagent cards in AGY, Codex, Claude Code & Orca + lossless lease reclaim & WIP `.patch` archival |
 | **Federated Decision Hub & Ultra-Thin MCP (`kapi hub` / `inbox` / `mcp`)** | Stable | Aggregates local stores + remote nodes, Owner-Routed CAS writes, 5-tool pure-stdlib MCP with zero silent approvals |
@@ -353,7 +373,7 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 | Host plugins & durable goal playbook | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca multi-harness runtime spec | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | Collaboration probes (`solo/relay/swarm`) | [docs/collaboration.md](docs/collaboration.md) |
-| Releases and roadmap | [GitHub Releases (v2.1.0)](https://github.com/cmzz/kapi/releases/tag/v2.1.0) · [docs/roadmap.md](docs/roadmap.md) |
+| Releases and roadmap | [GitHub Releases (v2.3.0)](https://github.com/cmzz/kapi/releases/tag/v2.3.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## Development
 

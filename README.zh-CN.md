@@ -20,11 +20,11 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 
 <p>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作">协作分工与 1+1&gt;2</a> &nbsp;&nbsp;
-  <a href="#v20-架构大变革核心瘦身与-meta-harness-升级">v2.0 核心升级</a> &nbsp;&nbsp;
+  <a href="#v23-极速版the-velocity-release核心升级">v2.3 极速提速</a> &nbsp;&nbsp;
+  <a href="#v20-架构大变革核心瘦身与-meta-harness-升级">v2.0 架构瘦身</a> &nbsp;&nbsp;
   <a href="#60-秒零密钥体验">60 秒演示</a> &nbsp;&nbsp;
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面">双模式与决策中心</a> &nbsp;&nbsp;
   <a href="#完整原生支持-orca-与多仓工作区">Orca 与多仓</a> &nbsp;&nbsp;
-  <a href="#确定性检查棘轮与诊断基准">检查棘轮</a> &nbsp;&nbsp;
   <a href="README.md">English</a>
 </p>
 
@@ -97,17 +97,23 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 | **跨重启、跨会话与长程韧性** | 单会话上下文易衰减、关窗即断 | SQLite WAL 唯一状态真源、断点续传、单任务局部阻断、Warm Retry 与账号配额停泊 |
 | **人工审批与长期工程免疫** | 分散在各个终端/标签页里反复切窗确认 | `kapi hub` / `kapi inbox` 跨宿主统一审批 + `kapi checks` 0-Token 永久机械防线 |
 
-### 三种实战配合方式
+### 四种实战配合方式
 
-1. **配合方式 A · 控制反转（`kapi task`，适合你在 Antigravity / Claude Code / Codex 会话内交互干活）**
-   你的宿主依然是前台主角，Kapi 当**仓库管理员 + 铁面裁判**：
+1. **配合方式 A · 一键零信任快车道（`kapi gate`，适合 `< 30 min` 单会话日常需求，零冷启动税）**
+   在原生热会话里 100% 满速写完并提交，收口时**一步 `kapi gate`** 完成零信任验收：
+   ```bash
+   kapi gate --auto-deps --review codex --author-vendor google
+   ```
+   脏工作区、基线等于 HEAD、仓库 hooks、篡改 `.kapi/verify.toml` 或 `.kapi/v3-router.toml`、删弱测试（`Kapi-Test-Refactor:` 零自动豁免）全部 Fail-Closed 拦截；在全新隔离检出跑全量 `final` 验收（可选 CoW 依赖缓存与 OS-readonly 异源复审），用完自动清理零残留 worktree。
+2. **配合方式 B · 控制反转（`kapi task`，适合 Antigravity / Claude Code / Codex 会话内多路并行）**
+   用 `kapi goal from-spec --change <id> --batch-by-section --auto-deps --yes` 将同章节紧耦合步骤合并为热会话大任务，并利用两级分层 Oracle（`tier = "stage"` vs `tier = "final"`）跳过中间提交的重型 E2E：
    - `kapi task next`：查看当前 DAG 就绪且写范围不相交的任务；
    - `kapi task checkout --host agy`：Kapi 原子签出隔离 Git Worktree + `$KAPI_SCRATCH_DIR` + 只读 `.kapi-spec/` 并给出薄 Prompt；
    - 宿主用**自己的原生并发工具**（AGY `invoke_subagent`/Swarm、Claude Code Agent Teams、Codex subagents）拉起原生可见的多路并发子 Agent 卡片写代码；
    - `kapi task submit`：自动销毁 scratch、在全新干净检出跑独立 Oracle + 跨厂商异源复审 + 串行 Merge Queue 晋升。
-2. **配合方式 B · 外层驱动内层（`kapi daemon` / `--runtime orca` / `kapi serve`，适合过夜、合盖、Mac Mini 与异构混编）**
-   当你要合盖睡觉或跨厂商混编（例如 Codex 写后端 + Claude 审架构 + `mcode` 跑测试）时，Kapi 通过 `src/kapi/v3/providers/` 的 6 大一等适配器原生驱动各客户端（复用 `--resume`、`--effort`、`--json-schema`、ACP、App-Server、Orca CLI）：单任务遇歧义仅局部阻断、兄弟分支照常推进；撞账号配额上限自动停泊等 `resetAt`；人类审批集中推到 `kapi hub` 或手机端（`ntfy`/飞书/Webhook）。
-3. **配合方式 C · 跨宿主无缝接力（同一份 SQLite 状态真源）**
+3. **配合方式 C · 外层驱动内层（`kapi daemon` / `--runtime orca` / `kapi serve`，适合过夜、合盖、Mac Mini 与异构混编）**
+   当你要合盖睡觉或跨厂商混编（例如 Codex 写后端 + Claude 审架构 + `mcode` 跑测试）时，Kapi 通过 `src/kapi/v3/providers/` 的一等适配器原生驱动各客户端（复用 `--resume`、`--effort`、`--json-schema`、ACP、App-Server、Orca CLI）：单任务遇歧义仅局部阻断、兄弟分支照常推进；撞账号配额上限自动停泊等 `resetAt`；人类审批集中推到 `kapi hub` 或手机端（`ntfy`/飞书/Webhook）。
+4. **配合方式 D · 跨宿主无缝接力（同一份 SQLite 状态真源）**
    早上在 Claude Code 里跑 `/kapi-spec` 定好契约 → 中午切到 Antigravity 里通过 `kapi task` 4 路原生并发开写 → 晚上合盖前交由 Mac Mini（`kapi node`）或 Orca 跑完收口，全程共用同一份 SQLite 目标库、`kapi goal constrain` 约束账本与验收回执。
 
 ### 真的能做到 `1 + 1 > 2` 吗？（实事求是的适用边界）
@@ -116,6 +122,17 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 | --- | :---: | --- |
 | **中大型功能、多文件/多仓重构、多路并行开发、强质量红线或无人值守过夜交付** | **显著 `1 + 1 > 2`** | 既完整吃到 Claude/AGY/Codex 原生编码速度与 UI，又叠加了它们天生缺失的「零信任独立验收、隔离并行无冲突合入、跨厂商抓真 Bug、抗重启续跑、统一决策中心与 0-Token 永久防回归」。 |
 | **5 分钟一次性小脚本、单文件改文案、纯主观探索性草图** | **直接裸用原客户端更快** | 没有合入冲突风险或可自动化验收契约时，隔离 Worktree + 干净检出 Oracle 反而是额外摩擦。 |
+
+---
+
+## v2.3 极速版（The Velocity Release）核心升级
+
+真实生产仓库的秒表统计表明，把 `< 30 min` 日常需求塞进重型多 worktree 流水线会带来 3–4 倍耗时税。**Kapi v2.3.0 在绝不削弱任何零信任底线的前提下，彻底砍掉多余等待**：
+
+- **一键零信任快车道（`kapi gate`）**：日常开发留在单热会话 100% 满速推进，提交后一步 `kapi gate --auto-deps --review codex --author-vendor <vendor>` 跑完干净检出独立 Oracle + 防篡改（`.kapi/verify.toml` / `.kapi/v3-router.toml` / `src/kapi/` / AST 删弱测试拦截）+ 可选 OS-readonly 异源复审，零残留 worktree。
+- **Stage / Final 两级分层 Oracle（`tier = "stage" | "final" | "both"`）**：在 `.kapi/verify.toml` 中将秒级单测/类型检查标为 `stage`，重型 E2E/全量构建标为 `final`。中间提交跳过重型检查（`run_preflight` 同步按 scope 过滤），最终晋升强制 100% 全量过检；`stage_required_recipe_ids` 与 `required_recipe_ids` 双双锁进 `oracle_digest`。
+- **按章节热会话批处理（`kapi goal from-spec --batch-by-section`）**：将同一章节紧耦合步骤合并为 1 个热会话大任务，消除 5× 冷启动上下文失忆；严格隔离窄 `write_scopes` 与通配符/无界任务，并通过精确收缩桶祖先集保证任意交错 DAG 100% 无环。
+- **`--auto-deps` CoW 依赖缓存与生命周期加固（`v2.2`–`v2.3`）**：对单一无歧义 JS/TS 锁文件启用 `--ignore-scripts` + Node/Bun ABI 键控的隔离 CoW 缓存；内置 OpenSpec 兼容性更新检查（`kapi openspec status|update`）、安全垃圾回收（`kapi gc [--apply]`）与多 IDE Tier-1 路由同步（`kapi doctor --wire --apply`）。
 
 ---
 
@@ -179,7 +196,7 @@ uv run python examples/quickstart/run_demo.py
 **方式 A — 直接交给你的 Agent 安装**（复制粘贴给 Claude Code、Codex、Antigravity、Kimi Code 或 Orca）：
 
 ```text
-请从 https://github.com/cmzz/kapi 安装 Kapi v2.0（运行 scripts/install.sh 或按 INSTALL.md 步骤），为当前宿主注册插件，并运行 `kapi doctor`、`kapi router probe` 与 `kapi bench run` 确认环境就绪。
+请从 https://github.com/cmzz/kapi 安装 Kapi v2.3（运行 scripts/install.sh 或按 INSTALL.md 步骤），为当前宿主注册插件，并运行 `kapi doctor --wire --apply`、`kapi router probe` 与 `kapi bench run` 确认环境就绪。
 ```
 
 **方式 B — 一行全自动安装脚本**：
@@ -192,8 +209,8 @@ curl -fsSL https://raw.githubusercontent.com/cmzz/kapi/main/scripts/install.sh |
 
 ```bash
 uv tool install git+https://github.com/cmzz/kapi.git
-kapi --version       # kapi 2.1.0
-kapi doctor
+kapi --version       # kapi 2.3.0
+kapi doctor --wire --apply
 kapi router probe
 kapi bench run
 ```
@@ -213,9 +230,16 @@ kapi bench run
 <summary><b>零摩擦 <code>from-spec</code>、约束账本与多仓 <code>workspace</code> 常用命令</b></summary>
 
 ```bash
-# 单仓：先预览 DAG 与 SHA 锁定的 Oracle，再一键启动（默认 --budget-policy observe 不卡订阅）
-kapi goal from-spec --change add-export
-kapi goal from-spec --change add-export --yes
+# 快车道（< 30 min 日常需求）：热会话满速写完提交，一步零信任门禁收口
+kapi gate --auto-deps --review codex --author-vendor google
+
+# 重型 Goal（过夜/多路并行）：按章节批处理 + CoW 依赖缓存
+kapi goal from-spec --change add-export --batch-by-section --auto-deps
+kapi goal from-spec --change add-export --batch-by-section --auto-deps --yes
+
+# 安全垃圾回收（默认 dry-run 预览，加 --apply 回收过期 worktree 与临时产物）
+kapi gc
+kapi gc --apply
 
 # 运行中动态追加全局边界约束（<= 500 Token 尾注入，不破坏 KV Prefix Cache）
 kapi goal constrain add --goal-id "$GOAL_ID" --body "严格遵循 RFC 4180 转义，不得改动 v1 schema"
@@ -325,7 +349,9 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| **Meta-Harness 核心与 6 大原生客户端** | 稳定（`v2.0.0`） | `antigravity`、`codex`、`claude`、`orca`、`t3code`、`mcode`；7 大模式；`59.9k` LOC 由 `R-KAPI-4` 永久锁死 |
+| **极速快车道（`kapi gate`）、两级 Oracle 与章节批处理** | 稳定（`v2.3.0`） | 一键零信任 `kapi gate`、`.kapi/verify.toml` `tier = "stage" \| "final"`、`--batch-by-section` 无环收缩、`--auto-deps` CoW 缓存 |
+| **生命周期加固、OpenSpec 更新与垃圾回收（`kapi gc` / `openspec`）** | 稳定（`v2.2.0`） | 兼容性门禁 `kapi openspec status\|update`、`[deps]` CoW 缓存、宿主原生终审修复环、安全 `kapi gc` |
+| **Meta-Harness 核心与 7 大原生客户端** | 稳定（`v2.0`–`v2.3`） | `antigravity`、`codex`、`claude`、`cursor`、`orca`、`t3code`、`mcode`；7 大模式；`59.4k` LOC 由 `R-KAPI-4` 永久锁死（`<= 60,000`） |
 | **MiniMax T1 控制面与 `kapi bench`** | 稳定（`v2.0.0`） | 单任务局部阻断、`<= 500` Token `kapi goal constrain`、`kapi hub` Shared DAG Workbench、单快照增量 `kapi goal digest --since`、`kapi bench run` |
 | **宿主原生并发子 Agent 驱动（`kapi task`）** | 稳定 | AGY / Codex / Claude Code / Orca 原生并发子 Agent 卡片 + 无损续租与 WIP `.patch` 归档 |
 | **联邦决策中心与超薄 MCP（`kapi hub` / `inbox` / `mcp`）** | 稳定 | 聚合本地与远端节点、Owner-Routed CAS 写回、5 工具纯 stdlib MCP 且零静默审批 |
@@ -347,7 +373,7 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 | 宿主插件与持久目标手册 | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca 多 Harness 运行时规格 | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
-| 发布说明与路线图 | [GitHub Releases (v2.1.0)](https://github.com/cmzz/kapi/releases/tag/v2.1.0) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v2.3.0)](https://github.com/cmzz/kapi/releases/tag/v2.3.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 

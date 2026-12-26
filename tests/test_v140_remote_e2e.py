@@ -53,7 +53,14 @@ from kapi.v3.store import ConflictError, KapiStore
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        [
+            "git", "-C", str(repo),
+            "-c", "commit.gpgsign=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "user.name=Kapi E2E",
+            "-c", "user.email=kapi-e2e@example.com",
+            *args,
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -930,7 +937,8 @@ def test_live_kapi_http_transport_full_lifecycle(tmp_path: Path, monkeypatch: py
 # ---------------------------------------------------------------------------
 
 
-def test_p0_1_orca_paired_async_lifecycle_and_finally_close() -> None:
+def test_p0_1_orca_paired_async_lifecycle_and_finally_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("shutil.which", lambda b: "/usr/local/bin/orca" if b == "orca" else None)
     node = NodeConfig(
         name="mini-orca-p0",
         transport="orca_paired",

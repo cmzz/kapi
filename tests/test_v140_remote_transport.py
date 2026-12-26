@@ -49,7 +49,14 @@ from kapi.v3.store import ConflictError, KapiStore
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        [
+            "git", "-C", str(repo),
+            "-c", "commit.gpgsign=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "user.name=Kapi Test",
+            "-c", "user.email=kapi-test@example.com",
+            *args,
+        ],
         capture_output=True,
         text=True,
         check=True,
