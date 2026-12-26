@@ -1555,6 +1555,14 @@ class KapiStore:
                 invalidation_condition=invalidation_condition,
                 supersedes_id=supersedes_id,
             )
+            new_rev = int(grow["revision"])
+            if expected_revision is not None:
+                new_rev += 1
+                conn.execute(
+                    "UPDATE goals SET revision = ?, updated_at = ? WHERE goal_id = ?",
+                    (new_rev, _utc_now(), goal_id),
+                )
+            rec["goal_revision"] = new_rev
             self._append_event(conn, goal_id, "goal.constraint_added", {"constraint_id": rec["constraint_id"]})
             return rec
 
@@ -1577,6 +1585,14 @@ class KapiStore:
             if expected_revision is not None and int(grow["revision"]) != int(expected_revision):
                 raise ConflictError("stale goal revision")
             rec = _constraints.close_constraint(conn, goal_id=goal_id, constraint_id=constraint_id, reason=reason)
+            new_rev = int(grow["revision"])
+            if expected_revision is not None:
+                new_rev += 1
+                conn.execute(
+                    "UPDATE goals SET revision = ?, updated_at = ? WHERE goal_id = ?",
+                    (new_rev, _utc_now(), goal_id),
+                )
+            rec["goal_revision"] = new_rev
             self._append_event(
                 conn, goal_id, "goal.constraint_closed", {"constraint_id": constraint_id, "reason": reason}
             )
@@ -1615,7 +1631,7 @@ class KapiStore:
         provider: str,
         wait_kind: str = "quota",
     ) -> dict[str, Any]:
-        """Atomically settle attempt (consume_retry=False) and park goal until quota resetAt."""
+        """Atomically settle attempt (consume_retry=False) and park goal until quota resetAt in ONE transaction."""
         att_res = self.fail_attempt(
             attempt_id=attempt_id,
             reason=f"quota_wait:{reason}",
@@ -1623,32 +1639,13 @@ class KapiStore:
             budget_violation=False,
             usage_source=usage_source,
             consume_retry=False,
+            quota_park={
+                "wait_kind": wait_kind,
+                "reset_at": float(reset_at),
+                "provider": provider,
+                "reason": reason,
+            },
         )
-        now = _utc_now()
-        with self._tx() as conn:
-            conn.execute(
-                "UPDATE goals SET wait_kind = ?, wake_at = ?, blocked_code = 'quota_wait', "
-                "blocked_message = ?, updated_at = ? WHERE goal_id = ? AND phase = 'active'",
-                (
-                    wait_kind,
-                    float(reset_at),
-                    f"Account quota exhausted ({reason}); auto-resuming at resetAt.",
-                    now,
-                    goal_id,
-                ),
-            )
-            self._append_event(
-                conn,
-                goal_id,
-                "goal.quota_parked",
-                {
-                    "attempt_id": attempt_id,
-                    "provider": provider,
-                    "wait_kind": wait_kind,
-                    "reset_at": float(reset_at),
-                    "reason": reason,
-                },
-            )
         return {
             "ok": True,
             "goal_id": goal_id,
@@ -1994,7 +1991,7 @@ class KapiStore:
         with self._tx() as conn:
             now = _utc_now()
             arow = conn.execute(
-                "SELECT goal_id, goal_revision FROM attempts WHERE attempt_id = ?",
+                "SELECT goal_id, task_id, goal_revision FROM attempts WHERE attempt_id = ?",
                 (attempt_id,),
             ).fetchone()
             if arow is None:
@@ -2008,7 +2005,7 @@ class KapiStore:
                     f"cannot mark running: goal {arow['goal_id']} is no longer active at revision {arow['goal_revision']}"
                 )
             snap_run = self._budget_snapshot_in_conn(conn, arow["goal_id"], utc_day=_utc_day(now))
-            self._check_reservation(conn, grow, snap_run, 0.0, dispatching=True)
+            self._check_reservation(conn, grow, snap_run, 0.0, dispatching=True, task_id=arow["task_id"])
             cur = conn.execute(
                 """
                 UPDATE attempts SET status = 'running', updated_at = ?
@@ -2074,15 +2071,16 @@ class KapiStore:
     def dispatch_owned(self, attempt_id: str, lease_token: str) -> bool:
         """Read-only cancellation check. A heartbeat cannot renew ownership."""
         with self._ro() as conn:
-            return conn.execute(
-                """SELECT 1 FROM attempts a JOIN goals g ON a.goal_id=g.goal_id
+            row = conn.execute(
+                """SELECT a.goal_id, a.task_id FROM attempts a JOIN goals g ON a.goal_id=g.goal_id
                    WHERE a.attempt_id=? AND a.lease_token=? AND a.status='running'
                      AND a.lease_expires_at>? AND g.phase='active' AND g.wait_id IS NULL
-                     AND g.revision=a.goal_revision
-                     AND NOT EXISTS (SELECT 1 FROM human_approvals
-                         WHERE goal_id=a.goal_id AND status='pending')""",
+                     AND g.revision=a.goal_revision""",
                 (attempt_id, lease_token, _utc_now()),
-            ).fetchone() is not None
+            ).fetchone()
+            if row is None:
+                return False
+            return not self._pending_approval(conn, row["goal_id"], task_id=row["task_id"])
 
     def renew_lease(
         self, attempt_id: str, lease_token: str, extend_sec: float = 600.0,
@@ -3019,6 +3017,7 @@ class KapiStore:
         usage_source: str | None = None,
         consume_retry: bool = True,
         pause_on_same_revision: dict[str, Any] | None = None,
+        quota_park: dict[str, Any] | None = None,
         require_expired_before: float | None = None,
     ) -> dict[str, Any]:
         """Mark an in-flight (reserved/running) attempt failed/timed_out, settle cost, update stagnation."""
@@ -3402,6 +3401,39 @@ class KapiStore:
                 )
                 goal_paused_atomically = True
                 final_goal_phase = p_phase
+            elif same_revision and isinstance(quota_park, dict) and grow is not None and grow["phase"] == "active":
+                q_wait_kind = str(quota_park.get("wait_kind") or "quota")
+                q_reset_at = float(quota_park["reset_at"])
+                q_reason = str(quota_park.get("reason") or reason)
+                q_provider = str(quota_park.get("provider") or arow["provider"] or "")
+                conn.execute(
+                    """
+                    UPDATE goals
+                    SET wait_kind = ?, wake_at = ?, blocked_code = 'quota_wait',
+                        blocked_message = ?, updated_at = ?
+                    WHERE goal_id = ? AND revision = ? AND phase = 'active'
+                    """,
+                    (
+                        q_wait_kind,
+                        q_reset_at,
+                        f"Account quota exhausted ({q_reason}); auto-resuming at resetAt.",
+                        now,
+                        arow["goal_id"],
+                        int(grow["revision"]),
+                    ),
+                )
+                self._append_event(
+                    conn,
+                    arow["goal_id"],
+                    "goal.quota_parked",
+                    {
+                        "attempt_id": attempt_id,
+                        "provider": q_provider,
+                        "wait_kind": q_wait_kind,
+                        "reset_at": q_reset_at,
+                        "reason": q_reason,
+                    },
+                )
             elif same_revision and consume_retry and grow is not None and grow["phase"] == "active":
                 new_streak = int(grow["no_progress_streak"]) + 1
                 new_rounds = int(grow["rounds_completed"]) + 1

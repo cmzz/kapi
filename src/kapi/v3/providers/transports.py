@@ -12,6 +12,7 @@ Zero external dependencies:
 from __future__ import annotations
 
 import json
+import os
 import select
 import subprocess
 import time
@@ -45,6 +46,7 @@ class _StdioJsonRpcBase:
         self._popen_fn = popen_fn
         self._proc: Any = None
         self._next_id = 0
+        self._rx_buf = bytearray()
         self.notifications: list[dict[str, Any]] = []
 
     def start(self) -> None:
@@ -105,18 +107,37 @@ class _StdioJsonRpcBase:
 
     def _readline_with_deadline(self, deadline: float | None) -> str:
         stdout = self._proc.stdout
-        if deadline is not None and hasattr(stdout, "fileno"):
+        fd: int | None = None
+        if hasattr(stdout, "fileno"):
             try:
-                fd = stdout.fileno()
+                fd = int(stdout.fileno())
+            except (OSError, ValueError, TypeError):
+                fd = None
+        if fd is None:
+            return stdout.readline()
+        while True:
+            nl = self._rx_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._rx_buf[: nl + 1])
+                del self._rx_buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+            timeout: float | None = None
+            if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise JsonRpcTransportError("timeout waiting for JSON-RPC response", code=-32001)
-                rlist, _, _ = select.select([fd], [], [], rem)
-                if not rlist:
-                    raise JsonRpcTransportError("timeout waiting for JSON-RPC response", code=-32001)
-            except (OSError, ValueError, TypeError):
-                pass
-        return stdout.readline()
+                timeout = rem
+            rlist, _, _ = select.select([fd], [], [], timeout)
+            if not rlist:
+                raise JsonRpcTransportError("timeout waiting for JSON-RPC response", code=-32001)
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if self._rx_buf:
+                    line = bytes(self._rx_buf)
+                    self._rx_buf.clear()
+                    return line.decode("utf-8", errors="replace")
+                return ""
+            self._rx_buf.extend(chunk)
 
     def request(
         self,

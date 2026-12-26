@@ -274,6 +274,7 @@ def dispatch_tool_free_openai_compat(
         err_floor = 0.0
         err_body_ok = False
         err_has_choices = False
+        err_has_any_usage = False
         try:
             err_body = json.loads(err_bytes.decode("utf-8", errors="replace"))
             if isinstance(err_body, dict):
@@ -285,9 +286,12 @@ def dispatch_tool_free_openai_compat(
                     or err_body.get("content")
                     or err_body.get("text")
                 )
-                if isinstance(err_body.get("usage"), dict):
+                raw_usage = err_body.get("usage")
+                if raw_usage is not None and raw_usage != {}:
+                    err_has_any_usage = True
+                if isinstance(raw_usage, dict):
                     err_in, err_out, err_cached, exact_u, err_floor = _parse_usage(
-                        profile, err_body["usage"], estimate_cost_usd=_r.estimate_cost_usd
+                        profile, raw_usage, estimate_cost_usd=_r.estimate_cost_usd
                     )
                     err_cost = exact_u if exact_u is not None else (err_floor if err_floor > 0 else None)
         except Exception:
@@ -305,6 +309,7 @@ def dispatch_tool_free_openai_compat(
             and err_read_complete
             and (err_body_ok or not err_bytes.strip())
             and not err_has_choices
+            and not err_has_any_usage
             and err_in == 0
             and err_out == 0
             and err_cached == 0

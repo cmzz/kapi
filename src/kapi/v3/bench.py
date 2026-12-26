@@ -105,7 +105,7 @@ def run_benchmark_slice(*, cli_bin: str = "kapi") -> dict[str, Any]:
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "B"], check=True)
             (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
-            subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(repo), "commit", "-m", "init"], check=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
             store = KapiStore(root / "bench.db")
             g = store.create_goal(
                 title="Bench Local Block",
@@ -162,7 +162,7 @@ def run_benchmark_slice(*, cli_bin: str = "kapi") -> dict[str, Any]:
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "B"], check=True)
             (repo / "f.py").write_text("v = 1\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "f.py"], check=True)
-            subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(repo), "commit", "-m", "init"], check=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
             head0 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
             (repo / "wip.py").write_text("wip = 1\n", encoding="utf-8")
             ckpt = _providers.create_attempt_checkpoint(repo, goal_id="bg", attempt_id="att1")

@@ -3954,6 +3954,9 @@ def run_tick(
 
         # Pattern 2 (v2.0): Evaluate 9-field Warm Retry eligibility against prior session lineage
         warm_retry_strategy = "cold_forced"
+        warm_parent_attempt_id = ""
+        warm_native_session_id = ""
+        task_worktree_identity = f"{goal_id}:{task['task_id']}"
         try:
             from . import providers as _providers
 
@@ -3962,19 +3965,22 @@ def run_tick(
                     _wconn, goal_id=goal_id, task_id=task["task_id"]
                 )
             if _prior_sess is not None:
+                warm_parent_attempt_id = str(_prior_sess.get("attempt_id") or "")
                 _wdec = _providers.evaluate_warm_retry_eligibility(
                     _prior_sess,
                     current_context={
                         "provider_instance": _router.profile_fingerprint(gen_profile)[:16],
-                        "parent_attempt_id": str(_prior_sess.get("attempt_id") or ""),
+                        "parent_attempt_id": warm_parent_attempt_id,
                         "goal_revision": int(goal.get("revision") or 1),
                         "base_commit": str(base_sha),
-                        "worktree_identity": str(wt_path or repo_root),
+                        "worktree_identity": task_worktree_identity,
                         "permission_fingerprint": str(gen_profile.tool_mode),
                         "model_identity": _router.canonical_profile_identity(gen_profile),
                     },
                 )
                 warm_retry_strategy = _wdec.strategy
+                if _wdec.eligible:
+                    warm_native_session_id = _wdec.native_session_id
         except Exception:
             warm_retry_strategy = "cold_forced"
 
@@ -4054,6 +4060,10 @@ def run_tick(
         if thread:
             from . import external
             dispatch_kwargs.update(attempt_id=aid,session_path=external.session_path(store,aid))
+        if warm_native_session_id and _dispatch_accepts_kw(dispatch_fn, "resume_session_id"):
+            dispatch_kwargs["resume_session_id"] = warm_native_session_id
+        if _dispatch_accepts_kw(dispatch_fn, "retry_strategy"):
+            dispatch_kwargs["retry_strategy"] = warm_retry_strategy
         if can_observe and base_sha:
             dispatch_kwargs["progress_callback"] = _progress_callback(
                 store, attempt, exec_cwd, base_sha, window
@@ -4364,11 +4374,11 @@ def run_tick(
                         provider=gen_profile.name,
                         provider_instance=_router.profile_fingerprint(gen_profile)[:16],
                         native_session_id=str(exec_res.session_id),
-                        native_turn_id=str(aid),
-                        parent_attempt_id=str(aid),
+                        native_turn_id=f"turn-{aid}",
+                        parent_attempt_id=warm_parent_attempt_id or str(aid),
                         goal_revision=int(goal.get("revision") or 1),
                         base_commit=str(base_sha),
-                        worktree_identity=str(wt_path or repo_root),
+                        worktree_identity=task_worktree_identity,
                         permission_fingerprint=str(gen_profile.tool_mode),
                         model_identity=_router.canonical_profile_identity(gen_profile),
                         retry_strategy=warm_retry_strategy,

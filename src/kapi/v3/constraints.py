@@ -63,17 +63,19 @@ def add_constraint(
     now = time.time()
     cid = f"cst-{uuid.uuid4().hex[:10]}"
     if supersedes_id:
-        row = conn.execute(
-            "SELECT constraint_id FROM goal_constraints WHERE constraint_id = ? AND goal_id = ?",
-            (supersedes_id, goal_id),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"superseded constraint not found: {supersedes_id}")
-        conn.execute(
+        cur = conn.execute(
             "UPDATE goal_constraints SET status = 'superseded', close_reason = ?, updated_at = ? "
-            "WHERE constraint_id = ? AND goal_id = ?",
+            "WHERE constraint_id = ? AND goal_id = ? AND status = 'active'",
             (f"superseded_by:{cid}", now, supersedes_id, goal_id),
         )
+        if cur.rowcount == 0:
+            exists = conn.execute(
+                "SELECT status FROM goal_constraints WHERE constraint_id = ? AND goal_id = ?",
+                (supersedes_id, goal_id),
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"superseded constraint not found: {supersedes_id}")
+            raise ValueError(f"constraint_already_superseded_or_closed:{supersedes_id}")
     conn.execute(
         """
         INSERT INTO goal_constraints (

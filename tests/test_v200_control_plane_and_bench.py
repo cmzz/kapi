@@ -194,12 +194,22 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
         )
         assert st == 200 and c_res["ok"] is True
         cid = c_res["constraint"]["constraint_id"]
+        rev_after_c = c_res["constraint"]["goal_revision"]
+        assert rev_after_c == rev + 1
+
+        # Concurrent CAS mutation with stale rev -> 409 Conflict!
+        st_stale_c, _ = _req(
+            "POST",
+            f"/api/v1/workbench/{gid}/constraints",
+            {"body": "Contradictory replace", "supersedes_id": cid, "expected_revision": rev},
+        )
+        assert st_stale_c == 409
 
         # Stale CAS revision -> 409 Conflict
         st_bad, _ = _req(
             "POST",
             f"/api/v1/workbench/{gid}/task/edit",
-            {"task_id": t1["task_id"], "expected_revision": rev + 50, "action": "requeue"},
+            {"task_id": t1["task_id"], "expected_revision": rev_after_c + 50, "action": "requeue"},
         )
         assert st_bad == 409
 
@@ -207,7 +217,7 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
         st_ok, rq = _req(
             "POST",
             f"/api/v1/workbench/{gid}/task/edit",
-            {"task_id": t1["task_id"], "expected_revision": rev, "action": "requeue", "reason": "unblocked"},
+            {"task_id": t1["task_id"], "expected_revision": rev_after_c, "action": "requeue", "reason": "unblocked"},
         )
         assert st_ok == 200 and rq["ok"] is True
         new_rev = rq["goal_revision"]
@@ -259,6 +269,9 @@ def test_codex_audit_p1_regressions_quota_reserve_requeue_pagination_and_rpc(
         estimated_max_usd=0.5,
     )
     assert att_t2["task_id"] == t2["task_id"]
+    # Round-2 P1-03: mark_attempt_running + dispatch_owned MUST ALSO succeed for sibling T2 while T1 is locally blocked!
+    store.mark_attempt_running(att_t2["attempt_id"], att_t2["lease_token"])
+    assert store.dispatch_owned(att_t2["attempt_id"], att_t2["lease_token"]) is True
 
     # P1-04: requeue_task MUST reject active/owned task T2 while its attempt is reserved!
     cur_rev = int(store.get_goal(gid)["revision"])
@@ -367,9 +380,60 @@ def test_codex_audit_p1_regressions_quota_reserve_requeue_pagination_and_rpc(
         tail = _constraints.render_constraints_tail(ro_conn, g2["goal_id"], max_tokens=500)
     assert tail["truncated"] is True and tail["tokens"] <= 500
 
-    # Buro P1-9: Secret scanning rejects API keys in constraints
+    # Buro P1-9: Secret scanning rejects API keys in constraints + double supersede rejected
     with pytest.raises(ValueError, match="constraint_contains_secrets"):
         store2.add_constraint(g2["goal_id"], body="Use sk-1234567890abcdef1234567890abcdef")
+    base_c = store2.add_constraint(g2["goal_id"], body="Original rule")
+    store2.add_constraint(g2["goal_id"], body="Replacement A", supersedes_id=base_c["constraint_id"])
+    with pytest.raises(ValueError, match="constraint_already_superseded_or_closed"):
+        store2.add_constraint(g2["goal_id"], body="Replacement B", supersedes_id=base_c["constraint_id"])
+
+    # Codex Round-2 P1-07: HTTP 429 with ANY non-empty usage dict (cached_tokens / string tokens) MUST fail closed (not $0.00)!
+    from dataclasses import replace as _replace
+    http_p = _replace(_router.resolve_profile("deepseek"), api_key_env="")
+    for bad_usage in ({"cached_tokens": 1000}, {"prompt_tokens": "100"}):
+        def _err_429(req, timeout=None, _u=bad_usage):
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", hdrs={}, fp=io.BytesIO(json.dumps({"error": "rate", "usage": _u}).encode())
+            )
+        r_429 = _router.dispatch_profile(http_p, prompt="hi", cwd=tmp_path, enable_tools=False, http_opener=_err_429)
+        assert r_429.pre_inference_auth_failure is False and r_429.actual_usd is None
+
+    # Codex Round-2 P1-06: Real OS pipe multi-frame write + partial-line deadline
+    import os as _os
+    r_fd, w_fd = _os.pipe()
+    try:
+        _os.write(
+            w_fd,
+            (
+                json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"n": 1}}) + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}) + "\n"
+            ).encode(),
+        )
+        r_f = _os.fdopen(r_fd, "r", encoding="utf-8")
+        r_fd = -1
+        class _PipeProc:
+            def __init__(self, ro):
+                self.stdin = io.StringIO()
+                self.stdout = ro
+                self.stderr = io.StringIO()
+            def terminate(self): pass
+            def wait(self, timeout=None): return 0
+        with _prov.AcpStdioClient(["fake"], popen_fn=lambda *a, **kw: _PipeProc(r_f)) as pcli:
+            out_r = pcli.request("ping", {}, timeout_sec=0.5)
+            assert out_r == {"ok": True}
+            assert len(pcli.notifications) == 1
+            # Partial line without newline must respect 0.08s deadline even while writer stays open!
+            _os.write(w_fd, b'{"jsonrpc":"2.0","id":2')
+            t_start = time.monotonic()
+            with pytest.raises(_prov.JsonRpcTransportError):
+                pcli.request("ping2", {}, timeout_sec=0.08)
+            assert (time.monotonic() - t_start) < 0.5
+        r_f.close()
+    finally:
+        if r_fd >= 0:
+            _os.close(r_fd)
+        _os.close(w_fd)
 
     # Buro P0-4: Legacy user_version=40 DB preserves writer32_* triggers on ALL 5 auxiliary tables
     import sqlite3 as _sqlite3

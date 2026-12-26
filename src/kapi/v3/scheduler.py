@@ -504,6 +504,30 @@ def _run_local_attempt_worker(
 
             if not exec_res.ok and not has_tree_change:
                 fail_reason = exec_res.error or f"worker_failed:rc={exec_res.exit_code}"
+                from . import providers as _providers
+
+                _ul = _providers.classify_usage_limit(f"{fail_reason}\n{exec_res.output or ''}")
+                if _ul.auto_resumable and _ul.reset_at is not None:
+                    store.park_goal_quota_wait(
+                        goal_id,
+                        attempt_id=aid,
+                        reason=_ul.reason,
+                        actual_usd=settle_actual,
+                        usage_source=exec_usage_src,
+                        reset_at=float(_ul.reset_at),
+                        provider=gen_profile.name,
+                        wait_kind=_ul.wait_kind or "quota",
+                    )
+                    return {
+                        "ok": True,
+                        "goal_id": goal_id,
+                        "task_id": task_id,
+                        "attempt_id": aid,
+                        "action": "quota_parked",
+                        "wait_kind": "quota",
+                        "wake_at": float(_ul.reset_at),
+                        "reason": _ul.reason,
+                    }
                 store.fail_attempt(
                     attempt_id=aid,
                     reason=fail_reason,
@@ -752,6 +776,8 @@ def dispatch_local_parallel_batch(
     for task in code_selected:
         task_gen = _resolve_task_generator_profile(goal, task, gen_profile, eff_profiles)
         if task_gen.adapter == "handoff":
+            continue
+        if eff_dispatch_fn is _router.dispatch_profile and task_gen.adapter == "openai_compat":
             continue
         if task_gen.name != gen_profile.name:
             try:
