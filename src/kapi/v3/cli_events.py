@@ -495,14 +495,13 @@ def _extract_usage_limit_payload(*records: Any) -> dict[str, Any] | None:
 def _assign_reply_failure(reply: Reply, *records: Any, include_result_fields: bool = False) -> None:
     ul_ev = _extract_usage_limit_payload(*records)
     if ul_ev is not None:
-        if reply.usage_limit_event is None:
+        prev = reply.usage_limit_event
+        if prev is None:
             reply.usage_limit_event = ul_ev
         else:
-            prev_ts, new_ts = _valid_reset_ts(reply.usage_limit_event), _valid_reset_ts(ul_ev)
-            if prev_ts is None and new_ts is not None:
-                reply.usage_limit_event = {**reply.usage_limit_event, "resetAt": new_ts}
-            elif not _has_quota_code(reply.usage_limit_event) and _has_quota_code(ul_ev):
-                reply.usage_limit_event = {**ul_ev, **({"resetAt": prev_ts} if (prev_ts is not None and new_ts is None) else {})}
+            base = ul_ev if (not _has_quota_code(prev) and _has_quota_code(ul_ev)) else prev
+            ts = _valid_reset_ts(base) or _valid_reset_ts(prev) or _valid_reset_ts(ul_ev)
+            reply.usage_limit_event = {**base, "resetAt": ts} if (ts is not None and _valid_reset_ts(base) is None) else dict(base)
     classified = classify_provider_failure_text(
         _extract_structured_error_text(*records, include_result_fields=include_result_fields)
     )

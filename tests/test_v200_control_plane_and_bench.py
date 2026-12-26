@@ -751,8 +751,9 @@ def test_pass2_self_review_regressions_warm_retry_turn_id_quota_and_atomic_swap(
     ul_info = _prov.classify_usage_limit(dec_ul.failure, payload=dec_ul.usage_limit_event)
     assert ul_info.auto_resumable is True and ul_info.reset_at == float(future_reset)
 
-    # Two-event sequence where event 1 ONLY carries quota code (and empty/zero/malformed resetAt) and event 2 ONLY carries valid data.resetAt
-    for bad_reset in (None, "", 0, "soon"):
+    # Two-event sequences: (a) empty/zero/malformed/superscript/overflow resetAt + later valid resetAt;
+    # (b) retry_after-only error followed by turn.failed carrying BOTH error.code and data.resetAt
+    for bad_reset in (None, "", 0, "soon", "²", "9" * 320):
         ev1_err = {"code": "usage_limit_reached", "message": "Usage limit reached"}
         if bad_reset is not None:
             ev1_err["resetAt"] = bad_reset
@@ -764,6 +765,16 @@ def test_pass2_self_review_regressions_warm_retry_turn_id_quota_and_atomic_swap(
         assert dec_two.usage_limit_event is not None
         ul_two = _prov.classify_usage_limit(dec_two.failure, payload=dec_two.usage_limit_event)
         assert ul_two.auto_resumable is True and ul_two.reset_at == float(future_reset), (bad_reset, ul_two)
+
+    retry_after_then_quota = "\n".join([
+        json.dumps({"type": "error", "retry_after": 30, "message": "slow down"}),
+        json.dumps({"type": "turn.failed", "error": {"code": "usage_limit_reached"}, "data": {"resetAt": future_reset}}),
+    ]) + "\n"
+    dec_ra = _ce.decode("codex", retry_after_then_quota)
+    assert dec_ra.usage_limit_event is not None
+    ul_ra = _prov.classify_usage_limit(dec_ra.failure, payload=dec_ra.usage_limit_event)
+    assert ul_ra.auto_resumable is True and ul_ra.reset_at == float(future_reset)
+    assert _prov.classify_usage_limit("err", payload={"code": "usage_limit_reached", "resetAt": float("inf")}).auto_resumable is False
 
     # 2b. CodexWorker.build_fork_argv preserves --sandbox workspace-write BEFORE fork
     fk_argv = _prov.CodexWorker().build_fork_argv(

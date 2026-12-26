@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -239,22 +240,12 @@ def record_provider_session(
         ),
     )
     return {
-        "session_key": session_key,
-        "goal_id": goal_id,
-        "task_id": task_id,
-        "attempt_id": attempt_id,
-        "provider": provider,
-        "provider_instance": provider_instance,
-        "native_session_id": native_session_id,
-        "native_turn_id": native_turn_id,
-        "parent_attempt_id": parent_attempt_id,
-        "goal_revision": int(goal_revision),
-        "base_commit": base_commit,
-        "worktree_identity": worktree_identity,
-        "permission_fingerprint": permission_fingerprint,
-        "model_identity": model_identity,
-        "retry_strategy": retry_strategy,
-        "status": status,
+        "session_key": session_key, "goal_id": goal_id, "task_id": task_id, "attempt_id": attempt_id,
+        "provider": provider, "provider_instance": provider_instance, "native_session_id": native_session_id,
+        "native_turn_id": native_turn_id, "parent_attempt_id": parent_attempt_id, "goal_revision": int(goal_revision),
+        "base_commit": base_commit, "worktree_identity": worktree_identity,
+        "permission_fingerprint": permission_fingerprint, "model_identity": model_identity,
+        "retry_strategy": retry_strategy, "status": status,
     }
 
 
@@ -398,20 +389,27 @@ _BARE_429_RE = re.compile(
 
 def _parse_reset_timestamp(raw: Any) -> float | None:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        v = float(raw)
-        if v > 1e12:  # epoch milliseconds
-            v /= 1000.0
+        try:
+            v = float(raw)
+        except OverflowError:
+            return None
+        if not math.isfinite(v):
+            return None
+        v = v / 1000.0 if v > 1e12 else v
         return v if v > 1_000_000_000 else None
     if isinstance(raw, str):
         s = raw.strip()
         if not s:
             return None
-        if s.isdigit():
-            return _parse_reset_timestamp(int(s))
+        if s.isascii() and s.isdigit():
+            try:
+                return _parse_reset_timestamp(int(s))
+            except (ValueError, OverflowError):
+                return None
         try:
-            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
-            return _dt.datetime.fromisoformat(iso).timestamp()
-        except ValueError:
+            ts = _dt.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s).timestamp()
+            return ts if math.isfinite(ts) else None
+        except (ValueError, OverflowError):
             return None
     return None
 
