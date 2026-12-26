@@ -95,15 +95,19 @@ class DepsConfig:
     lockfiles: tuple[str, ...] = ()
     install_argv: tuple[str, ...] | None = None
     timeout_sec: int = 300
+    workspaces: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "mode": self.mode,
             "paths": list(self.paths),
             "lockfiles": list(self.lockfiles),
             "install_argv": list(self.install_argv) if self.install_argv is not None else None,
             "timeout_sec": self.timeout_sec,
         }
+        if self.workspaces:
+            out["workspaces"] = list(self.workspaces)
+        return out
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,7 @@ class VerifyConfig:
     checks: tuple[VerifyCheck, ...]
     preflight_requires_bin: tuple[str, ...] = ()
     preflight_checks: tuple[VerifyCheck, ...] = ()
+    prepare_checks: tuple[VerifyCheck, ...] = ()
     protected_paths: tuple[str, ...] = ()
     detected_stack: str | None = None
     deps: DepsConfig | None = None
@@ -130,6 +135,8 @@ class VerifyConfig:
             "checks": [c.to_dict() for c in self.checks],
             "protected_paths": list(self.protected_paths),
         }
+        if self.prepare_checks:
+            out["prepare"] = [c.to_dict() for c in self.prepare_checks]
         if self.deps is not None:
             out["deps"] = self.deps.to_dict()
         return out
@@ -549,6 +556,13 @@ def parse_verify_data(
         _parse_check_table(entry, allow_shell_cmd=False, idx=i, prefix="preflight")
         for i, entry in enumerate(pf_raw)
     )
+    prep_raw = data.get("prepare") or []
+    if not isinstance(prep_raw, list):
+        raise VerifyRecipeError("verify_invalid_prepare_section")
+    prep_checks = tuple(
+        _parse_check_table(entry, allow_shell_cmd=False, idx=i, prefix="prepare")
+        for i, entry in enumerate(prep_raw)
+    )
 
     raw_checks = data.get("check") or data.get("checks") or []
     if not isinstance(raw_checks, list) or not raw_checks:
@@ -577,7 +591,7 @@ def parse_verify_data(
     for p in extra_top_protect:
         protected.add(_clean_rel_path(p))
 
-    for chk in (*pf_checks, *checks):
+    for chk in (*pf_checks, *prep_checks, *checks):
         _resolve_inside(root, chk.cwd, allow_dot=True)
         for p in chk.protect_paths:
             _resolve_inside(root, p)
@@ -609,7 +623,10 @@ def parse_verify_data(
             d_to = int(raw_deps.get("timeout_sec") or 300)
             if d_to < 1 or d_to > 3600:
                 raise VerifyRecipeError("verify_invalid_deps_timeout")
-            deps_cfg = DepsConfig(mode=d_mode, paths=d_paths, lockfiles=d_locks, install_argv=d_install, timeout_sec=d_to)
+            d_ws = tuple(dict.fromkeys(_clean_rel_path(w) for w in _validate_str_list(raw_deps.get("workspaces"), "deps.workspaces")))
+            deps_cfg = DepsConfig(
+                mode=d_mode, paths=d_paths, lockfiles=d_locks, install_argv=d_install, timeout_sec=d_to, workspaces=d_ws
+            )
 
     return VerifyConfig(
         version=version,
@@ -617,6 +634,7 @@ def parse_verify_data(
         checks=tuple(checks),
         preflight_requires_bin=pf_bins,
         preflight_checks=pf_checks,
+        prepare_checks=prep_checks,
         protected_paths=tuple(sorted(protected)),
         deps=deps_cfg,
     )
@@ -630,6 +648,7 @@ def serialize_checks_spec(config: VerifyConfig) -> str:
             "requires_bin": list(config.preflight_requires_bin),
             "checks": [c.to_dict() for c in config.preflight_checks],
         },
+        **({"prepare": [c.to_dict() for c in config.prepare_checks]} if config.prepare_checks else {}),
         "checks": [
             {
                 "name": c.name,
@@ -829,6 +848,22 @@ def _check_bin_exists(bin_name: str, which_fn: Callable[[str], str | None], *, c
     return bool(which_fn(bin_name))
 
 
+def _bin_provided_by_deps(bin_name: str, cwd: Path, wt: Path, deps: DepsConfig | None) -> bool:
+    if deps is None or deps.mode == "none" or not ("/" in bin_name or "\\" in bin_name):
+        return False
+    try:
+        rel_bin = (cwd / bin_name).resolve().relative_to(wt.resolve()).as_posix()
+    except ValueError:
+        return False
+    ws_list = deps.workspaces if deps.workspaces else (".",)
+    for ws in ws_list:
+        for dp in deps.paths:
+            prefix = dp if ws == "." else f"{ws}/{dp}"
+            if rel_bin == prefix or rel_bin.startswith(prefix + "/"):
+                return True
+    return False
+
+
 def run_preflight(
     config: VerifyConfig,
     worktree: Path,
@@ -837,6 +872,7 @@ def run_preflight(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     env: dict[str, str] | None = None,
     scope: str | None = None,
+    deps_materialized: bool = False,
 ) -> dict[str, Any]:
     """Fail-Closed preflight for required binaries (including preflight checks & argv[0]) and probes."""
     wt = Path(worktree).resolve()
@@ -845,6 +881,7 @@ def run_preflight(
     failed_preflight: list[dict[str, Any]] = []
     warnings: list[str] = []
     active_preflight = [pf for pf in config.preflight_checks if pf.applies_to_scope(scope)]
+    active_prepare = [pr for pr in config.prepare_checks if pr.applies_to_scope(scope)]
     active_checks = [c for c in config.checks if c.applies_to_scope(scope)]
 
     def _record_missing(b: str, required: bool, context: str) -> None:
@@ -866,15 +903,19 @@ def run_preflight(
         if pf.argv and not _check_bin_exists(pf.argv[0], which_fn, cwd=pf_cwd):
             _record_missing(pf.argv[0], pf.required, f"preflight:{pf.name}")
 
-    for chk in active_checks:
+    for chk in (*active_prepare, *active_checks):
         chk_cwd = _resolve_inside(wt, chk.cwd, allow_dot=True)
         for b in chk.requires_bin:
+            if not deps_materialized and _bin_provided_by_deps(b, chk_cwd, wt, config.deps):
+                continue
             if not _check_bin_exists(b, which_fn, cwd=chk_cwd):
                 _record_missing(b, chk.required, chk.name)
-        if chk.argv and not _check_bin_exists(chk.argv[0], which_fn, cwd=chk_cwd):
-            _record_missing(chk.argv[0], chk.required, chk.name)
-        if chk.preflight_argv and not _check_bin_exists(chk.preflight_argv[0], which_fn, cwd=chk_cwd):
-            _record_missing(chk.preflight_argv[0], chk.required, f"{chk.name}:preflight")
+        if chk.argv and not (not deps_materialized and _bin_provided_by_deps(chk.argv[0], chk_cwd, wt, config.deps)):
+            if not _check_bin_exists(chk.argv[0], which_fn, cwd=chk_cwd):
+                _record_missing(chk.argv[0], chk.required, chk.name)
+        if chk.preflight_argv and not (not deps_materialized and _bin_provided_by_deps(chk.preflight_argv[0], chk_cwd, wt, config.deps)):
+            if not _check_bin_exists(chk.preflight_argv[0], which_fn, cwd=chk_cwd):
+                _record_missing(chk.preflight_argv[0], chk.required, f"{chk.name}:preflight")
 
     def _run_probe(name: str, argv: tuple[str, ...], cwd_rel: str, timeout_sec: int, required: bool) -> None:
         cwd = _resolve_inside(wt, cwd_rel, allow_dot=True)
@@ -901,11 +942,17 @@ def run_preflight(
                 warnings.append(f"optional_preflight_failed:{name}:{detail}")
 
     for pf in active_preflight:
-        if pf.argv and not (pf.required and missing_bins):
+        pf_cwd = _resolve_inside(wt, pf.cwd, allow_dot=True)
+        if pf.argv and not (pf.required and missing_bins) and not (
+            not deps_materialized and _bin_provided_by_deps(pf.argv[0], pf_cwd, wt, config.deps)
+        ):
             _run_probe(pf.name, pf.argv, pf.cwd, pf.timeout_sec, pf.required)
 
-    for chk in active_checks:
-        if chk.preflight_argv and not (chk.required and missing_bins):
+    for chk in (*active_prepare, *active_checks):
+        chk_cwd = _resolve_inside(wt, chk.cwd, allow_dot=True)
+        if chk.preflight_argv and not (chk.required and missing_bins) and not (
+            not deps_materialized and _bin_provided_by_deps(chk.preflight_argv[0], chk_cwd, wt, config.deps)
+        ):
             _run_probe(f"{chk.name}:preflight", chk.preflight_argv, chk.cwd, chk.timeout_sec, chk.required)
 
     infra_blocked = bool(missing_bins or failed_preflight)
@@ -1097,15 +1144,13 @@ def _copy_isolated_tree(src: Path, dst: Path, *, cow_only: bool) -> str:
         raise VerifyRecipeError(f"dep_copy_failed:{exc}") from exc
 
 
-def detect_auto_deps(repo_root: Path) -> DepsConfig | None:
-    """Detect unambiguous JS/TS lockfile for safe opt-in `--auto-deps` CoW caching (`--ignore-scripts`)."""
-    root = Path(repo_root).resolve()
-    pkg = root / "package.json"
+def _detect_single_js_dir_deps(pkg_dir: Path, repo_root: Path) -> tuple[str, tuple[str, ...]] | None:
+    pkg = pkg_dir / "package.json"
     if pkg.is_symlink() or not pkg.is_file():
         return None
-    # Refuse if node_modules is tracked in Git
+    rel_nm = (pkg_dir / "node_modules").relative_to(repo_root).as_posix()
     tr = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", "node_modules"],
+        ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", rel_nm],
         capture_output=True, text=True, check=False,
     )
     if tr.returncode == 0:
@@ -1117,16 +1162,53 @@ def detect_auto_deps(repo_root: Path) -> DepsConfig | None:
         ("bun.lock", ("bun", "install", "--frozen-lockfile", "--ignore-scripts")),
         ("bun.lockb", ("bun", "install", "--frozen-lockfile", "--ignore-scripts")),
     ]
-    present = [(lf, argv, root / lf) for lf, argv in candidates if (root / lf).exists() or (root / lf).is_symlink()]
+    present = [(lf, argv, pkg_dir / lf) for lf, argv in candidates if (pkg_dir / lf).exists() or (pkg_dir / lf).is_symlink()]
     if len(present) != 1:
-        # Fail-closed on ambiguous multiple lockfiles or zero lockfiles
         return None
     lf, argv, lf_path = present[0]
-    if lf_path.is_symlink() or not lf_path.is_file():
+    if lf_path.is_symlink() or not lf_path.is_file() or shutil.which(argv[0]) is None:
         return None
-    if shutil.which(argv[0]) is None:
+    return lf, argv
+
+
+def detect_auto_deps(repo_root: Path) -> DepsConfig | None:
+    """Detect unambiguous JS/TS lockfile (root OR uniform monorepo subdirs) for safe `--auto-deps` CoW caching."""
+    root = Path(repo_root).resolve()
+    pkg = root / "package.json"
+    if pkg.is_symlink():
         return None
-    return DepsConfig(mode="cow_cache", paths=("node_modules",), lockfiles=(lf,), install_argv=argv, timeout_sec=300)
+    if pkg.is_file():
+        found = _detect_single_js_dir_deps(root, root)
+        if found is None:
+            return None
+        lf, argv = found
+        return DepsConfig(mode="cow_cache", paths=("node_modules",), lockfiles=(lf,), install_argv=argv, timeout_sec=300)
+    # Monorepo sub-package auto-detection (e.g., server/ + web/) when root has no package.json
+    sub_matches: list[tuple[str, str, tuple[str, ...]]] = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
+            continue
+        if (child / "package.json").is_symlink():
+            return None
+        if not (child / "package.json").is_file():
+            continue
+        m = _detect_single_js_dir_deps(child, root)
+        if m is None:
+            return None
+        sub_matches.append((child.name, m[0], m[1]))
+    if not sub_matches:
+        return None
+    lfs = {m[1] for m in sub_matches}
+    if len(lfs) != 1:
+        return None
+    return DepsConfig(
+        mode="cow_cache",
+        paths=("node_modules",),
+        lockfiles=(sub_matches[0][1],),
+        install_argv=sub_matches[0][2],
+        timeout_sec=300,
+        workspaces=tuple(m[0] for m in sub_matches),
+    )
 
 
 def _compute_dep_cache_key(worktree: Path, deps: DepsConfig) -> str:
@@ -1269,40 +1351,55 @@ def _materialize_deps(
     """
     wt_res = worktree.resolve()
     prot_set = set(protected_paths)
-    validated_dsts: list[tuple[str, Path]] = []
-    for rel in deps.paths:
-        if rel in prot_set or any(rel.startswith(p + "/") or p.startswith(rel + "/") for p in prot_set):
-            raise VerifyRecipeError(f"dep_path_overlaps_protected:{rel}")
-        dst = _assert_no_symlink_components_inside(wt_res, rel)
-        try:
-            tracked = subprocess.run(
-                ["git", "-C", str(wt_res), "ls-files", "--error-unmatch", "--", rel],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise VerifyRecipeError(f"dep_git_probe_failed:{exc}") from exc
-        if tracked.returncode == 0:
-            raise VerifyRecipeError(f"dep_path_git_tracked_forbidden:{rel}")
-        if dst.exists() or dst.is_symlink():
-            raise VerifyRecipeError(f"dep_path_already_exists:{rel}")
-        validated_dsts.append((rel, dst))
+    ws_targets = deps.workspaces if deps.workspaces else (".",)
+    planned: list[tuple[str, Path, list[tuple[str, str, Path]]]] = []
+    for ws in ws_targets:
+        ws_dir = wt_res if ws == "." else _assert_no_symlink_components_inside(wt_res, ws)
+        if not ws_dir.is_dir():
+            raise VerifyRecipeError(f"dep_workspace_missing:{ws}")
+        ws_dsts: list[tuple[str, str, Path]] = []
+        for rel in deps.paths:
+            full_rel = rel if ws == "." else f"{ws}/{rel}"
+            if full_rel in prot_set or any(full_rel.startswith(p + "/") or p.startswith(full_rel + "/") for p in prot_set):
+                raise VerifyRecipeError(f"dep_path_overlaps_protected:{full_rel}")
+            dst = _assert_no_symlink_components_inside(wt_res, full_rel)
+            try:
+                tracked = subprocess.run(
+                    ["git", "-C", str(wt_res), "ls-files", "--error-unmatch", "--", full_rel],
+                    capture_output=True, text=True, check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise VerifyRecipeError(f"dep_git_probe_failed:{exc}") from exc
+            if tracked.returncode == 0:
+                raise VerifyRecipeError(f"dep_path_git_tracked_forbidden:{full_rel}")
+            if dst.exists() or dst.is_symlink():
+                raise VerifyRecipeError(f"dep_path_already_exists:{full_rel}")
+            ws_dsts.append((rel, full_rel, dst))
+        planned.append((ws, ws_dir, ws_dsts))
 
-    cache_dir, key, digest, hit = _ensure_dep_cache(wt_res, deps, runner=runner, cache_root=cache_root)
-    lock_file = cache_dir.parent / f".{key}.lock"
     methods: list[str] = []
     created: list[tuple[str, Path]] = []
+    cache_checks: list[tuple[Path, Path, str, str]] = []
+    hits: list[bool] = []
+    keys: list[str] = []
+    digests: list[str] = []
     try:
-        for rel, dst in validated_dsts:
-            _assert_no_symlink_components_inside(wt_res, rel)
-            method = _copy_isolated_tree(cache_dir / rel, dst, cow_only=(deps.mode == "cow_only"))
-            methods.append(method)
-            created.append((rel, dst))
+        for ws, ws_dir, ws_dsts in planned:
+            cache_dir, key, digest, hit = _ensure_dep_cache(ws_dir, deps, runner=runner, cache_root=cache_root)
+            lock_file = cache_dir.parent / f".{key}.lock"
+            cache_checks.append((cache_dir, lock_file, key, digest))
+            hits.append(hit)
+            keys.append(key)
+            digests.append(digest)
+            for rel, full_rel, dst in ws_dsts:
+                _assert_no_symlink_components_inside(wt_res, full_rel)
+                method = _copy_isolated_tree(cache_dir / rel, dst, cow_only=(deps.mode == "cow_only"))
+                methods.append(method)
+                created.append((full_rel, dst))
     except Exception:
-        for rel, p in created:
+        for full_rel, p in created:
             try:
-                _assert_no_symlink_components_inside(wt_res, rel)
+                _assert_no_symlink_components_inside(wt_res, full_rel)
                 if p.is_symlink():
                     p.unlink(missing_ok=True)
                 elif p.exists():
@@ -1312,27 +1409,44 @@ def _materialize_deps(
         raise
 
     def _cleanup() -> None:
-        for rel, p in created:
+        for full_rel, p in created:
             try:
-                _assert_no_symlink_components_inside(wt_res, rel)
+                _assert_no_symlink_components_inside(wt_res, full_rel)
                 if p.is_symlink():
                     p.unlink(missing_ok=True)
                 elif p.exists():
                     shutil.rmtree(p, ignore_errors=True)
             except VerifyRecipeError:
                 pass
-        # Post-run zero-trust assertion under shared lock: cache manifest must remain untouched
-        with lock_file.open("a+") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
-            try:
-                after_digest = _compute_dep_tree_digest(cache_dir, deps.paths)
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-        if after_digest != digest:
-            raise VerifyRecipeError(f"dep_cache_tampered:{key}")
+        for cache_dir, lock_file, key, digest in cache_checks:
+            with lock_file.open("a+") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+                try:
+                    after_digest = _compute_dep_tree_digest(cache_dir, deps.paths)
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            if after_digest != digest:
+                raise VerifyRecipeError(f"dep_cache_tampered:{key}")
 
-    meta = {"key": key, "digest": digest, "cache_hit": hit, "methods": sorted(set(methods)), "paths": list(deps.paths)}
+    meta = {
+        "key": keys[0] if len(keys) == 1 else ",".join(keys),
+        "digest": digests[0] if len(digests) == 1 else ",".join(digests),
+        "cache_hit": all(hits),
+        "methods": sorted(set(methods)),
+        "paths": [full_rel for full_rel, _ in created],
+        **({"workspaces": list(deps.workspaces)} if deps.workspaces else {}),
+    }
     return meta, _cleanup
+
+
+def _snapshot_untracked_files(wt: Path) -> set[str] | None:
+    proc = subprocess.run(
+        ["git", "-C", str(wt), "ls-files", "--others", "--exclude-standard", "-z"],
+        capture_output=True, check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return {p.decode("utf-8", errors="replace") for p in proc.stdout.split(b"\x00") if p}
 
 
 def run_verify_recipes(
@@ -1379,11 +1493,25 @@ def run_verify_recipes(
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             }
 
+    pre_untracked = _snapshot_untracked_files(wt) if config.prepare_checks else None
     try:
         res = _run_verify_recipes_inner(
             config, wt, art, run_env=run_env, which_fn=which_fn, runner=runner, t0=t0, deps_meta=deps_meta, scope=scope
         )
     finally:
+        if pre_untracked is not None:
+            post_untracked = _snapshot_untracked_files(wt)
+            if post_untracked is not None:
+                prot_set = set(config.protected_paths)
+                for rel in sorted(post_untracked - pre_untracked):
+                    if rel in prot_set or any(rel.startswith(p + "/") for p in prot_set):
+                        continue
+                    try:
+                        target = _assert_no_symlink_components_inside(wt, rel)
+                        if target.is_file() and not target.is_symlink():
+                            target.unlink(missing_ok=True)
+                    except (VerifyRecipeError, OSError):
+                        pass
         if deps_cleanup is not None:
             try:
                 deps_cleanup()
@@ -1412,7 +1540,9 @@ def _run_verify_recipes_inner(
     scope: str | None = None,
 ) -> dict[str, Any]:
 
-    preflight = run_preflight(config, wt, which_fn=which_fn, runner=runner, env=run_env, scope=scope)
+    preflight = run_preflight(
+        config, wt, which_fn=which_fn, runner=runner, env=run_env, scope=scope, deps_materialized=True
+    )
     if preflight["infra_blocked"]:
         return {
             "passed": False,
@@ -1423,11 +1553,42 @@ def _run_verify_recipes_inner(
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
+    # Run deterministic [[prepare]] codegen steps (e.g., payload generate:types / prisma generate)
+    # AFTER CoW deps materialization and BEFORE verification checks; failures classify as infra_prereq_missing.
+    for prep in [p for p in config.prepare_checks if p.applies_to_scope(scope)]:
+        prep_cwd = _resolve_inside(wt, prep.cwd, allow_dot=True)
+        try:
+            p_proc = runner(
+                list(prep.argv or ()),
+                cwd=str(prep_cwd),
+                shell=False,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=prep.timeout_sec,
+                check=False,
+            )
+            p_ok = p_proc.returncode == 0
+            p_tail = (p_proc.stderr or p_proc.stdout or "").strip()[-300:]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            p_ok = False
+            p_tail = str(exc)
+        if not p_ok and prep.required:
+            reason = f"infra_blocked:infra_prereq_missing:prepare:{prep.name}:{p_tail}"
+            return {
+                "passed": False,
+                "infra_blocked": True,
+                "rejection_reason": reason,
+                "preflight": preflight,
+                "checks": [],
+                "deps": deps_meta,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+
     results: list[dict[str, Any]] = []
     all_required_passed = True
     required_executed = 0
 
-    active_preflight = [pf for pf in config.preflight_checks if pf.applies_to_scope(scope)]
     active_checks = [c for c in config.checks if c.applies_to_scope(scope)]
     for idx, chk in enumerate(active_checks, start=1):
         evidence_name = _safe_filename(idx, chk.name)

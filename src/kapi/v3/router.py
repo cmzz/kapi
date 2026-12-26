@@ -104,14 +104,7 @@ def exec_result_has_invalid_usage_source(res: Any, *, actual_usd: Any = None) ->
     if bool(getattr(res, "_usage_source_explicit_empty", False)):
         disp = bool(getattr(res, "dispatched", True))
         act = actual_usd if actual_usd is not None else getattr(res, "actual_usd", None)
-        is_zero_cancel = (
-            (not disp)
-            and act is not None
-            and not isinstance(act, bool)
-            and isinstance(act, (int, float))
-            and math.isfinite(float(act))
-            and float(act) == 0.0
-        )
+        is_zero_cancel = ((not disp) and act is not None and not isinstance(act, bool) and isinstance(act, (int, float)) and math.isfinite(float(act)) and float(act) == 0.0)
         if not is_zero_cancel:
             return True
     return False
@@ -322,10 +315,7 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
         input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
         passthrough_env=("MINIMAX_API_KEY",),
     ),
-    "zcode": ModelProfile(
-        name="zcode", vendor="zhipu", adapter="handoff", tier="mid", model="glm-5.4",
-        input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
-    ),
+    "zcode": ModelProfile(name="zcode", vendor="zhipu", adapter="handoff", tier="mid", model="glm-5.4", input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5),
     "t3code": ModelProfile(
         name="t3code", vendor="t3", adapter="cli", tier="premium",
         model="", cli_bin="t3", protocol="t3", transport="stdin", passthrough_env=("T3CODE_HOME",),
@@ -603,11 +593,7 @@ def identities_conflict(gen_ident: str, ver_profile: ModelProfile) -> bool:
     return len(gen) >= 3 and bool(gen[2]) and gen[1:3] == ver[1:3]
 
 
-def assert_cross_vendor(
-    generator_name: str,
-    verifier_name: str,
-    profiles: dict[str, ModelProfile] | None = None,
-) -> tuple[ModelProfile, ModelProfile]:
+def assert_cross_vendor(generator_name: str, verifier_name: str, profiles: dict[str, ModelProfile] | None = None) -> tuple[ModelProfile, ModelProfile]:
     """Enforce Constitution v3 Invariant 1: Generator upstream != Verifier upstream."""
     gen = resolve_profile(generator_name, profiles)
     ver = resolve_profile(verifier_name, profiles)
@@ -633,13 +619,7 @@ def _clamp_nonneg_tok_int(v: int) -> int:
     return 0 if v < 0 else (_MAX_SAFE_TOKEN_INT if v > _MAX_SAFE_TOKEN_INT else v)
 
 
-def estimate_cost_usd(
-    profile: ModelProfile,
-    input_tokens: int,
-    output_tokens: int,
-    *,
-    cached_input_tokens: int = 0,
-) -> float:
+def estimate_cost_usd(profile: ModelProfile, input_tokens: int, output_tokens: int, *, cached_input_tokens: int = 0) -> float:
     if not (math.isfinite(profile.input_usd_per_1m) and math.isfinite(profile.output_usd_per_1m)):
         raise RouterError(f"profile {profile.name!r} has non-finite pricing")
     if profile.input_usd_per_1m < 0 or profile.output_usd_per_1m < 0:
@@ -657,12 +637,7 @@ def estimate_cost_usd(
     return round(in_cost + out_cost, 6)
 
 
-def estimate_max_reservation_usd(
-    profile: ModelProfile,
-    *,
-    max_input_tokens: int = 80_000,
-    max_output_tokens: int = 16_000,
-) -> float:
+def estimate_max_reservation_usd(profile: ModelProfile, *, max_input_tokens: int = 80_000, max_output_tokens: int = 16_000) -> float:
     """Conservative upper-bound USD reservation before dispatching an attempt (covers cached_input_usd_per_1m too)."""
     if profile.reservation_usd is not None and profile.adapter in ("cli", "handoff"):
         if not math.isfinite(profile.reservation_usd) or profile.reservation_usd <= 0:
@@ -808,9 +783,7 @@ def profile_issue(profile: ModelProfile, role: str) -> str:
     return ""
 
 
-def check_profile_readiness(
-    profile: ModelProfile, *, role: str = "worker", budget_policy: str | None = None,
-) -> dict[str, Any]:
+def check_profile_readiness(profile: ModelProfile, *, role: str = "worker", budget_policy: str | None = None) -> dict[str, Any]:
     """Separate installed, configured, usable and real-run certification."""
     protocol = _protocol(profile)
     stamp = _executable_stamp(profile)
@@ -930,11 +903,7 @@ def resume_t3(
                       timeout_sec=timeout_sec, max_budget_usd=max_budget_usd, runner=runner)
 
 
-def _scrubbed_worker_env(
-    profile: ModelProfile,
-    *,
-    scratch_dir: Path | None = None,
-) -> dict[str, str]:
+def _scrubbed_worker_env(profile: ModelProfile, *, scratch_dir: Path | None = None) -> dict[str, str]:
     """Build a scrubbed environment for CLI workers (no Kapi DB/Oracle/unrelated secrets, preserving safe toolchain caches)."""
     safe_keys = (
         "PATH",
@@ -1008,11 +977,7 @@ def _safe_pos_usd(val: Any) -> float | None:
     return min(f, float(cli_events._MAX_SAFE_COST_USD))
 
 
-def _cli_stream_has_generated_activity(
-    protocol: str,
-    raw_out: str,
-    decoded: Any | None = None,
-) -> tuple[bool, bool, bool]:
+def _cli_stream_has_generated_activity(protocol: str, raw_out: str, decoded: Any | None = None) -> tuple[bool, bool, bool]:
     """Return (has_text_output, has_tool_activity, has_any_generation_activity)."""
     has_out = False
     has_tool = False
@@ -1150,14 +1115,7 @@ def _dispatch_cli(
             cmd[offset:offset] = ["--model", profile.model]
     if protocol == "cursor" and "--workspace" not in cmd:
         cmd[1:1] = ["--workspace", str(cwd.resolve())]
-    codex_warm = bool(
-        protocol == "codex"
-        and resume_session_id
-        and retry_strategy == "warm_resume"
-        and len(cmd) >= 2
-        and cmd[1] == "exec"
-        and "resume" not in cmd[2:4]
-    )
+    codex_warm = bool(protocol == "codex" and resume_session_id and retry_strategy == "warm_resume" and len(cmd) >= 2 and cmd[1] == "exec" and "resume" not in cmd[2:4])
     if protocol == "codex":
         from ..engines import codex_disable_mcp_args
 
@@ -1256,16 +1214,7 @@ def _dispatch_cli(
                 if effective_max_budget > 0
                 else f"cli dispatch budget cap reached ({est_in_cost:.6f} / {effective_max_budget:.6f} USD)"
             )
-            return ExecutionResult(
-                ok=False,
-                output="",
-                exit_code=1,
-                provider=profile.name,
-                model=profile.model,
-                actual_usd=0.0,
-                error=cli_err,
-                dispatched=False,
-            )
+            return ExecutionResult(ok=False, output="", exit_code=1, provider=profile.name, model=profile.model, actual_usd=0.0, error=cli_err, dispatched=False)
     use_stdin = _transport(profile) == "stdin"
     if not use_stdin:
         cmd.append(prompt)
@@ -1279,41 +1228,20 @@ def _dispatch_cli(
     except cli_events.LostLease as exc:
         started = bool(getattr(exc, "started", True))
         if not started:
-            return ExecutionResult(
-                False,
-                "",
-                125,
-                profile.name,
-                profile.model,
-                actual_usd=0.0,
-                known_usd=0.0,
-                error="progress_lease_lost",
-                uncertain=True,
-                dispatched=False,
-            )
+            return ExecutionResult(False, "", 125, profile.name, profile.model, actual_usd=0.0, known_usd=0.0, error="progress_lease_lost", uncertain=True, dispatched=False)
         raw_ll_out = getattr(exc, "stdout", None)
-        partial_out_ll = (
-            raw_ll_out
-            if isinstance(raw_ll_out, str)
-            else (raw_ll_out.decode("utf-8", errors="replace") if isinstance(raw_ll_out, (bytes, bytearray)) else "")
-        )
+        partial_out_ll = (raw_ll_out if isinstance(raw_ll_out, str) else (raw_ll_out.decode("utf-8", errors="replace") if isinstance(raw_ll_out, (bytes, bytearray)) else ""))
         est_in_ll = max(1, len(prompt.encode("utf-8")) // 4) if partial_out_ll else 0
         est_out_ll = max(0, len(partial_out_ll.encode("utf-8")) // 4) if partial_out_ll else 0
         partial_ll = (cli_events.decode(protocol, partial_out_ll) if (partial_out_ll and _cli_requests_json_output(profile.cli_args)) else cli_events.Reply())
         if partial_out_ll:
-            est_in_ll, est_out_ll, cached_on_ll, _exact_on_ll, reported_ll_cost = _extract_cli_billing(
-                profile, partial_out_ll, est_in_ll, est_out_ll, partial_ll
-            )
+            est_in_ll, est_out_ll, cached_on_ll, _exact_on_ll, reported_ll_cost = _extract_cli_billing(profile, partial_out_ll, est_in_ll, est_out_ll, partial_ll)
         else:
             cached_on_ll = 0
             reported_ll_cost = 0.0
         has_known_ll = bool(partial_out_ll and (partial_ll.billing or reported_ll_cost > 0.0) and math.isfinite(reported_ll_cost) and reported_ll_cost >= 0.0)
         over_eff_ll = effective_max_budget is not None and reported_ll_cost > effective_max_budget + 1e-9
-        actual_on_ll: float | None = (
-            reported_ll_cost
-            if (over_eff_ll and max_budget_usd is not None and reported_ll_cost > float(max_budget_usd) + 1e-9)
-            else None
-        )
+        actual_on_ll: float | None = (reported_ll_cost if (over_eff_ll and max_budget_usd is not None and reported_ll_cost > float(max_budget_usd) + 1e-9) else None)
         err_ll = (f"cli dispatch exceeded max_budget_usd ({reported_ll_cost:.6f} > {effective_max_budget:.6f})" if over_eff_ll else "progress_lease_lost")
         return ExecutionResult(
             ok=False,
@@ -1345,11 +1273,7 @@ def _dispatch_cli(
         )
     except subprocess.TimeoutExpired as exc:
         raw_to_out = exc.stdout if exc.stdout is not None else getattr(exc, "output", None)
-        partial_out = (
-            raw_to_out
-            if isinstance(raw_to_out, str)
-            else (bytes(raw_to_out).decode("utf-8", errors="replace") if isinstance(raw_to_out, (bytes, bytearray)) else "")
-        )
+        partial_out = (raw_to_out if isinstance(raw_to_out, str) else (bytes(raw_to_out).decode("utf-8", errors="replace") if isinstance(raw_to_out, (bytes, bytearray)) else ""))
         est_in = max(1, len(prompt.encode("utf-8")) // 4)
         est_out = max(0, len(partial_out.encode("utf-8")) // 4)
         partial = cli_events.decode(protocol, partial_out) if _cli_requests_json_output(profile.cli_args) else cli_events.Reply()
@@ -1357,16 +1281,8 @@ def _dispatch_cli(
         over_eff = effective_max_budget is not None and reported_cost > effective_max_budget + 1e-9
         # A timed-out subprocess may have emitted incomplete billing; retain full reservation (None)
         # unless reported_cost strictly exceeds the full reservation cap.
-        actual_on_timeout: float | None = (
-            reported_cost
-            if (over_eff and max_budget_usd is not None and reported_cost > float(max_budget_usd) + 1e-9)
-            else None
-        )
-        err_msg = (
-            f"cli dispatch exceeded max_budget_usd ({reported_cost:.6f} > {effective_max_budget:.6f})"
-            if over_eff
-            else f"CLI execution timed out after {timeout_sec}s"
-        )
+        actual_on_timeout: float | None = (reported_cost if (over_eff and max_budget_usd is not None and reported_cost > float(max_budget_usd) + 1e-9) else None)
+        err_msg = (f"cli dispatch exceeded max_budget_usd ({reported_cost:.6f} > {effective_max_budget:.6f})" if over_eff else f"CLI execution timed out after {timeout_sec}s")
         return ExecutionResult(
             ok=False,
             output=partial_out,
@@ -1432,10 +1348,7 @@ def _dispatch_cli(
     if effective_max_budget is not None and min_known_cost > effective_max_budget + 1e-9:
         budget_err = f"cli dispatch exceeded max_budget_usd ({min_known_cost:.6f} > {effective_max_budget:.6f})"
     elif (effective_max_budget is not None and packing_ub_box and max(min_known_cost, packing_ub_box[0]) > effective_max_budget + 1e-9):
-        budget_err = (
-            f"cli dispatch exceeded max_budget_usd under uncertified bundle packing "
-            f"({max(min_known_cost, packing_ub_box[0]):.6f} > {effective_max_budget:.6f})"
-        )
+        budget_err = (f"cli dispatch exceeded max_budget_usd under uncertified bundle packing " f"({max(min_known_cost, packing_ub_box[0]):.6f} > {effective_max_budget:.6f})")
     # When exact_cost is None (ambiguous/incomplete billing), only substitute min_known_cost if it exceeds
     # the caller's full reservation cap (max_budget_usd); otherwise keep None so the store retains reserved_usd!
     actual_out_cost: float | None = (
@@ -1489,10 +1402,7 @@ def _dispatch_cli(
         or has_cli_activity
         or has_non_error_structured_event
         or getattr(decoded, "delegation_seen", False)
-        or (
-            (bool(decoded.output) or has_cli_out)
-            and not (structured and decoded.billing and all(isinstance(b, dict) and b.get("is_error") is True for b in decoded.billing))
-        )
+        or ((bool(decoded.output) or has_cli_out) and not (structured and decoded.billing and all(isinstance(b, dict) and b.get("is_error") is True for b in decoded.billing)))
     )
     pre_inf_auth = bool(
         not ok

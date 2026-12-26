@@ -62,9 +62,7 @@ class DaemonLock:
                 pass
             os.close(fd)
             detail = f" ({existing})" if existing else ""
-            raise DaemonAlreadyRunningError(
-                f"kapi daemon already running for {self.db_path}{detail}"
-            ) from exc
+            raise DaemonAlreadyRunningError(f"kapi daemon already running for {self.db_path}{detail}") from exc
         except Exception:
             os.close(fd)
             raise
@@ -159,10 +157,7 @@ def render_launchd_plist(
     if db_path is not None:
         argv.extend(["--db", _reject_control_chars(str(Path(db_path).expanduser()), "db_path")])
 
-    env_vars: dict[str, str] = {
-        "PYTHONUNBUFFERED": "1",
-        "PATH": path_env or os.environ.get("PATH") or "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-    }
+    env_vars: dict[str, str] = {"PYTHONUNBUFFERED": "1", "PATH": path_env or os.environ.get("PATH") or "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}
     if notify_config_path is not None:
         env_vars["KAPI_NOTIFY_CONFIG"] = str(Path(notify_config_path).expanduser())
 
@@ -228,15 +223,7 @@ def install_launchd_service(
         loaded = proc.returncode == 0
         launchctl_note = (proc.stderr or proc.stdout or "").strip()[:240]
 
-    return {
-        "ok": True,
-        "target": "launchd",
-        "label": service_label,
-        "plist_path": str(plist_path),
-        "log_dir": str(logs),
-        "loaded": loaded,
-        "launchctl_note": launchctl_note,
-    }
+    return {"ok": True, "target": "launchd", "label": service_label, "plist_path": str(plist_path), "log_dir": str(logs), "loaded": loaded, "launchctl_note": launchctl_note}
 
 
 def uninstall_launchd_service(
@@ -270,13 +257,7 @@ def launchd_service_status(
     plist_path = agents_dir / f"{service_label}.plist"
     uid = os.getuid()
     proc = runner(["launchctl", "print", f"gui/{uid}/{service_label}"], capture_output=True, text=True, check=False)
-    return {
-        "ok": True,
-        "label": service_label,
-        "installed": plist_path.is_file(),
-        "plist_path": str(plist_path),
-        "loaded": proc.returncode == 0,
-    }
+    return {"ok": True, "label": service_label, "installed": plist_path.is_file(), "plist_path": str(plist_path), "loaded": proc.returncode == 0}
 
 
 def _systemd_quote_arg(arg: str) -> str:
@@ -323,13 +304,7 @@ def render_systemd_unit(
     )
 
 
-def render_docker_compose(
-    *,
-    label: str = "default",
-    bind: str = "127.0.0.1",
-    port: int = 8765,
-    poll_sec: float = 5.0,
-) -> str:
+def render_docker_compose(*, label: str = "default", bind: str = "127.0.0.1", port: int = 8765, poll_sec: float = 5.0) -> str:
     """Render an optional zero-Postgres single-container Docker Compose template."""
     slug = _sanitize_label(label)
     safe_bind = _validate_service_bind(bind)
@@ -373,26 +348,12 @@ def heartbeat_path_for_db(db_path: Path) -> Path:
     return resolved.parent / f"{resolved.stem}.heartbeat.json"
 
 
-def write_scheduler_heartbeat(
-    db_path: Path,
-    *,
-    mode: str = "serve",
-    poll_sec: float = 5.0,
-    active_goals: int = 0,
-    now_ts: float | None = None,
-) -> Path:
+def write_scheduler_heartbeat(db_path: Path, *, mode: str = "serve", poll_sec: float = 5.0, active_goals: int = 0, now_ts: float | None = None) -> Path:
     """Atomically write scheduler liveness heartbeat JSON (0600 temp file + os.replace)."""
     hb_path = heartbeat_path_for_db(db_path)
     hb_path.parent.mkdir(parents=True, exist_ok=True)
     ts = float(now_ts) if now_ts is not None else time.time()
-    payload = {
-        "pid": os.getpid(),
-        "ts": ts,
-        "mode": str(mode),
-        "poll_sec": float(poll_sec),
-        "active_goals": int(active_goals),
-        "version": __version__,
-    }
+    payload = {"pid": os.getpid(), "ts": ts, "mode": str(mode), "poll_sec": float(poll_sec), "active_goals": int(active_goals), "version": __version__}
     raw = (json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     tmp_path = hb_path.parent / f".{hb_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -425,55 +386,25 @@ def clear_scheduler_heartbeat(db_path: Path) -> None:
         pass
 
 
-def read_scheduler_heartbeat(
-    db_path: Path,
-    *,
-    max_stale_sec: float | None = None,
-    now_ts: float | None = None,
-) -> dict[str, Any]:
+def read_scheduler_heartbeat(db_path: Path, *, max_stale_sec: float | None = None, now_ts: float | None = None) -> dict[str, Any]:
     """Inspect scheduler liveness heartbeat and classify missing, http_only, stale, or ok."""
     hb_path = heartbeat_path_for_db(db_path)
     if not hb_path.is_file():
-        return {
-            "alive": False,
-            "reason": "remote_scheduler_not_running",
-            "age_sec": None,
-            "heartbeat": None,
-        }
+        return {"alive": False, "reason": "remote_scheduler_not_running", "age_sec": None, "heartbeat": None}
     try:
         parsed = json.loads(hb_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return {
-            "alive": False,
-            "reason": "remote_scheduler_not_running",
-            "age_sec": None,
-            "heartbeat": None,
-        }
+        return {"alive": False, "reason": "remote_scheduler_not_running", "age_sec": None, "heartbeat": None}
     if not isinstance(parsed, dict):
-        return {
-            "alive": False,
-            "reason": "remote_scheduler_not_running",
-            "age_sec": None,
-            "heartbeat": None,
-        }
+        return {"alive": False, "reason": "remote_scheduler_not_running", "age_sec": None, "heartbeat": None}
     raw_ts = parsed.get("ts")
     if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)) or not math.isfinite(float(raw_ts)):
-        return {
-            "alive": False,
-            "reason": "remote_scheduler_not_running",
-            "age_sec": None,
-            "heartbeat": None,
-        }
+        return {"alive": False, "reason": "remote_scheduler_not_running", "age_sec": None, "heartbeat": None}
     now = float(now_ts) if now_ts is not None else time.time()
     age_sec = max(0.0, round(now - float(raw_ts), 3))
     mode = str(parsed.get("mode") or "").strip()
     if mode not in ("serve", "daemon"):
-        return {
-            "alive": False,
-            "reason": "remote_scheduler_http_only",
-            "age_sec": age_sec,
-            "heartbeat": parsed,
-        }
+        return {"alive": False, "reason": "remote_scheduler_http_only", "age_sec": age_sec, "heartbeat": parsed}
     raw_poll = parsed.get("poll_sec")
     try:
         poll_val = float(raw_poll) if (raw_poll is not None and not isinstance(raw_poll, bool)) else 5.0
@@ -483,18 +414,8 @@ def read_scheduler_heartbeat(
         poll_val = 5.0
     eff_max = float(max_stale_sec) if max_stale_sec is not None else max(30.0, 3.0 * poll_val)
     if age_sec > eff_max:
-        return {
-            "alive": False,
-            "reason": "remote_scheduler_stale",
-            "age_sec": age_sec,
-            "heartbeat": parsed,
-        }
-    return {
-        "alive": True,
-        "reason": "ok",
-        "age_sec": age_sec,
-        "heartbeat": parsed,
-    }
+        return {"alive": False, "reason": "remote_scheduler_stale", "age_sec": age_sec, "heartbeat": parsed}
+    return {"alive": True, "reason": "ok", "age_sec": age_sec, "heartbeat": parsed}
 
 
 def _safe_active_goals_count(store: KapiStore) -> int:
@@ -524,13 +445,7 @@ def is_daemon_lock_held(db_path: Path) -> bool:
 class SchedulerHeartbeat:
     """Background heartbeat refresher keeping scheduler liveness fresh during long synchronous worker runs."""
 
-    def __init__(
-        self,
-        store: KapiStore,
-        *,
-        mode: str = "serve",
-        poll_sec: float = 5.0,
-    ) -> None:
+    def __init__(self, store: KapiStore, *, mode: str = "serve", poll_sec: float = 5.0) -> None:
         self.store = store
         self.mode = mode
         self.poll_sec = float(poll_sec)
@@ -539,12 +454,7 @@ class SchedulerHeartbeat:
 
     def beat_once(self) -> None:
         try:
-            write_scheduler_heartbeat(
-                self.store.db_path,
-                mode=self.mode,
-                poll_sec=self.poll_sec,
-                active_goals=_safe_active_goals_count(self.store),
-            )
+            write_scheduler_heartbeat(self.store.db_path, mode=self.mode, poll_sec=self.poll_sec, active_goals=_safe_active_goals_count(self.store))
         except OSError:
             pass
 
@@ -600,12 +510,7 @@ def run_always_on_server(
         wrote_http_only_hb = False
         try:
             if not is_daemon_lock_held(store.db_path):
-                write_scheduler_heartbeat(
-                    store.db_path,
-                    mode="http_only",
-                    poll_sec=poll_sec,
-                    active_goals=_safe_active_goals_count(store),
-                )
+                write_scheduler_heartbeat(store.db_path, mode="http_only", poll_sec=poll_sec, active_goals=_safe_active_goals_count(store))
                 wrote_http_only_hb = True
             actual_host, actual_port = server.server_address[0], int(server.server_address[1])
             if on_ready is not None:

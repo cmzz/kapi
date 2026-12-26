@@ -113,7 +113,32 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+_ADVISORY_TOOL: dict[str, Any] = {
+    "name": "kapi_goal_advise",
+    "description": (
+        "Read or propose a non-blocking Layer-5 goal-drift observation (info/warning/critical "
+        "with evidence_ref). Strictly advisory: never approves decisions, mutates contracts, or blocks promotion."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "add"], "default": "list"},
+            "goal_id": {"type": "string"},
+            "db_path": {"type": "string"},
+            "severity": {"type": "string", "enum": ["info", "warning", "critical"], "default": "info"},
+            "message": {"type": "string"},
+            "evidence_ref": {"type": "string"},
+            "source": {"type": "string", "default": "orca-advisor"},
+            "open_only": {"type": "boolean", "default": True},
+        },
+        "required": ["goal_id"],
+        "additionalProperties": False,
+    },
+}
+
 _ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in TOOLS)
+READONLY_TOOLS: list[dict[str, Any]] = [t for t in TOOLS if t["name"] != "kapi_task_submit"] + [_ADVISORY_TOOL]
+_READONLY_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in READONLY_TOOLS)
 
 
 class _InvalidParamsError(ValueError):
@@ -269,123 +294,6 @@ def _call_with_supported_kwargs(
     return fn(**accepted), set(accepted.keys())
 
 
-def _canonical_facts_digest(payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _fallback_collect_inbox(
-    *,
-    db_path: Path | None,
-    include_delivered: bool,
-) -> dict[str, Any]:
-    """Read-only local KapiStore fallback when ``kapi.v3.hub`` is unavailable."""
-    resolved = _resolve_db_path(None, db_path)
-    items: list[dict[str, Any]] = []
-    counts = {"needs_you": 0, "delivered": 0, "running": 0, "waiting_auto": 0}
-    if not resolved.is_file():
-        return {"ok": True, "items": items, "counts": counts, "node_health": {"local": "online"}, "fallback": True}
-
-    store = KapiStore(resolved)
-    for goal in store.list_goals():
-        gid = goal["goal_id"]
-        phase = str(goal.get("phase") or "")
-        approvals = store.list_approvals(gid, status="pending")
-        if approvals:
-            budget = store.get_budget_snapshot(gid).to_dict()
-            for app in approvals:
-                details = app.get("details") or {}
-                needed_usd = details.get("needed_usd")
-                suggested_add_usd = details.get("suggested_add_usd")
-                facts = {
-                    "goal_id": gid,
-                    "goal_revision": goal["revision"],
-                    "approval_id": app["approval_id"],
-                    "kind": app.get("kind"),
-                    "total_budget_usd": budget.get("total_budget_usd"),
-                    "total_committed_usd": budget.get("total_committed_usd"),
-                    "needed_usd": needed_usd,
-                }
-                items.append(
-                    {
-                        "item_id": app["approval_id"],
-                        "decision_id": app["approval_id"],
-                        "node_id": "local",
-                        "store_id": str(resolved),
-                        "goal_id": gid,
-                        "goal_revision": goal["revision"],
-                        "priority": "P0",
-                        "kind": "approval",
-                        "approval_kind": app.get("kind"),
-                        "title": app.get("title") or goal.get("title"),
-                        "created_at": app.get("created_at"),
-                        "facts_digest": _canonical_facts_digest(facts),
-                        "needed_usd": needed_usd,
-                        "suggested_add_usd": suggested_add_usd,
-                        "budget_shortfall": (
-                            {
-                                "current_total": budget.get("total_budget_usd"),
-                                "committed_usd": budget.get("total_committed_usd"),
-                                "needed_usd": needed_usd,
-                                "suggested_add_usd": suggested_add_usd,
-                            }
-                            if needed_usd is not None
-                            else None
-                        ),
-                        "allowed_actions": ["approved", "rejected"],
-                        "details": details,
-                    }
-                )
-                counts["needs_you"] += 1
-        elif phase in ("needs_human", "paused", "paused_budget"):
-            facts = {"goal_id": gid, "goal_revision": goal["revision"], "phase": phase, "blocked_code": goal.get("blocked_code")}
-            items.append(
-                {
-                    "item_id": f"blocker:{gid}",
-                    "decision_id": None,
-                    "node_id": "local",
-                    "store_id": str(resolved),
-                    "goal_id": gid,
-                    "goal_revision": goal["revision"],
-                    "priority": "P1",
-                    "kind": "blocker",
-                    "title": goal.get("title"),
-                    "blocked_code": goal.get("blocked_code") or phase,
-                    "reason": goal.get("blocked_message"),
-                    "created_at": goal.get("updated_at") or goal.get("created_at"),
-                    "facts_digest": _canonical_facts_digest(facts),
-                    "allowed_actions": ["resume", "retry_failed"],
-                }
-            )
-            counts["needs_you"] += 1
-        elif phase == "verified":
-            counts["delivered"] += 1
-            if include_delivered:
-                items.append(
-                    {
-                        "item_id": f"delivered:{gid}",
-                        "decision_id": f"delivered:{gid}",
-                        "node_id": "local",
-                        "store_id": str(resolved),
-                        "goal_id": gid,
-                        "goal_revision": goal["revision"],
-                        "priority": "P2",
-                        "kind": "delivered",
-                        "title": goal.get("title"),
-                        "created_at": goal.get("updated_at") or goal.get("created_at"),
-                        "allowed_actions": ["fetch"],
-                    }
-                )
-        elif goal.get("wait_kind"):
-            counts["waiting_auto"] += 1
-        elif phase == "active":
-            counts["running"] += 1
-
-    priority_rank = {"P0": 0, "P1": 1, "P2": 2}
-    items.sort(key=lambda it: (priority_rank.get(str(it.get("priority")), 9), float(it.get("created_at") or 0.0)))
-    return {"ok": True, "items": items, "counts": counts, "node_health": {"local": "online"}, "fallback": True}
-
-
 def _collect_inbox(
     *,
     include_remote: bool,
@@ -407,13 +315,9 @@ def _collect_inbox(
     if inbox_provider is not None:
         raw, passed = _call_with_supported_kwargs(inbox_provider, candidate_kwargs)
     else:
-        try:
-            from . import hub as _hub
-        except ImportError:
-            raw = _fallback_collect_inbox(db_path=db_path, include_delivered=include_delivered)
-            passed = {"include_delivered"}
-        else:
-            raw, passed = _call_with_supported_kwargs(_hub.collect_inbox, candidate_kwargs)
+        from . import hub as _hub
+
+        raw, passed = _call_with_supported_kwargs(_hub.collect_inbox, candidate_kwargs)
 
     if isinstance(raw, list):
         payload: dict[str, Any] = {"ok": True, "items": [_to_plain_dict(x) for x in raw]}
@@ -762,6 +666,53 @@ def _tool_task_submit(
     return _tool_json_result(compact, is_error=False)
 
 
+def _tool_goal_advise(arguments: dict[str, Any], *, db_path: Path | None) -> dict[str, Any]:
+    import sqlite3
+
+    from .. import _legacy as _legacy
+    from . import constraints as _constraints
+
+    _check_extra_keys(
+        arguments,
+        {"action", "goal_id", "db_path", "severity", "message", "evidence_ref", "source", "open_only"},
+    )
+    goal_id = _require_str(arguments, "goal_id")
+    action = (_optional_str(arguments, "action") or "list").lower()
+    if action not in ("list", "add"):
+        raise _InvalidParamsError("argument 'action' must be 'list' or 'add'")
+    arg_db = _optional_str(arguments, "db_path")
+    resolved_db = _resolve_db_path(arg_db, db_path).resolve()
+    # Restrict caller-supplied db_path to configured db_path or Kapi-managed home dir
+    if arg_db is not None:
+        allowed_home = _legacy.home_dir().resolve()
+        cfg_db = Path(db_path).expanduser().resolve() if db_path is not None else None
+        if not (resolved_db == cfg_db or resolved_db.is_relative_to(allowed_home)):
+            return _tool_json_result({"ok": False, "error": "db_path_not_authorized", "db_path": str(resolved_db)}, is_error=True)
+    if not resolved_db.is_file():
+        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
+    if action == "list":
+        open_only = _optional_bool(arguments, "open_only", True)
+        conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            if conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
+                return _tool_json_result({"ok": False, "error": "goal_not_found", "goal_id": goal_id}, is_error=True)
+            advs = _constraints.list_advisories(conn, goal_id, open_only=open_only)
+        finally:
+            conn.close()
+        return _tool_json_result({"ok": True, "goal_id": goal_id, "advisories": advs})
+    store = KapiStore(resolved_db)
+    try:
+        sev = _optional_str(arguments, "severity") or "info"
+        msg = _require_str(arguments, "message")
+        ev_ref = _optional_str(arguments, "evidence_ref") or ""
+        src = _optional_str(arguments, "source") or "orca-advisor"
+        rec = store.add_advisory(goal_id, severity=sev, message=msg, evidence_ref=ev_ref, source=src)
+        return _tool_json_result({"ok": True, "advisory": rec, "advisory_only": True})
+    except (NotFoundError, ValueError) as exc:
+        return _tool_json_result({"ok": False, "error": str(exc)}, is_error=True)
+
+
 def handle_jsonrpc_message(
     msg: dict[str, Any],
     *,
@@ -769,6 +720,7 @@ def handle_jsonrpc_message(
     registry_path: Path | None = None,
     nodes_path: Path | None = None,
     inbox_provider: Callable[..., Any] | None = None,
+    readonly: bool = False,
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a response dict or ``None`` for notifications."""
     if not isinstance(msg, dict):
@@ -792,6 +744,9 @@ def handle_jsonrpc_message(
     if method == "notifications/initialized":
         return None
 
+    active_tools = READONLY_TOOLS if readonly else TOOLS
+    active_names = _READONLY_TOOL_NAMES if readonly else _ALLOWED_TOOL_NAMES
+
     if method == "initialize":
         return _jsonrpc_result(
             req_id,
@@ -799,7 +754,10 @@ def handle_jsonrpc_message(
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                "instructions": ("Ultra-thin Kapi read/propose MCP bridge (5 tools). " + HUMAN_APPROVAL_POLICY),
+                "instructions": (
+                    ("Read-only Kapi advisor MCP bridge (no submit/approval mutations). " if readonly else "Ultra-thin Kapi read/propose MCP bridge (5 tools). ")
+                    + HUMAN_APPROVAL_POLICY
+                ),
             },
         )
 
@@ -807,7 +765,7 @@ def handle_jsonrpc_message(
         return _jsonrpc_result(req_id, {})
 
     if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": TOOLS})
+        return _jsonrpc_result(req_id, {"tools": active_tools})
 
     if method == "tools/call":
         params = msg.get("params")
@@ -818,12 +776,12 @@ def handle_jsonrpc_message(
             return _jsonrpc_error(req_id, _ERR_INVALID_PARAMS, "Invalid params: missing tool name")
         tool_name = tool_name.strip()
 
-        if tool_name not in _ALLOWED_TOOL_NAMES:
+        if tool_name not in active_names:
             return _jsonrpc_error(
                 req_id,
                 _ERR_METHOD_NOT_FOUND,
                 f"tool_not_found_or_forbidden: {tool_name}",
-                data={"error": "tool_not_found_or_forbidden", "tool": tool_name, "allowed_tools": [t["name"] for t in TOOLS], "policy": HUMAN_APPROVAL_POLICY},
+                data={"error": "tool_not_found_or_forbidden", "tool": tool_name, "allowed_tools": [t["name"] for t in active_tools], "policy": HUMAN_APPROVAL_POLICY},
             )
 
         raw_args = params.get("arguments")
@@ -845,7 +803,9 @@ def handle_jsonrpc_message(
                 res = _tool_task_next(arguments, db_path=db_path)
             elif tool_name == "kapi_task_submit":
                 res = _tool_task_submit(arguments, db_path=db_path)
-            else:  # pragma: no cover - guarded by _ALLOWED_TOOL_NAMES
+            elif tool_name == "kapi_goal_advise":
+                res = _tool_goal_advise(arguments, db_path=db_path)
+            else:  # pragma: no cover - guarded by active_names
                 return _jsonrpc_error(req_id, _ERR_METHOD_NOT_FOUND, f"tool_not_found_or_forbidden: {tool_name}")
         except _InvalidParamsError as exc:
             return _jsonrpc_error(req_id, _ERR_INVALID_PARAMS, str(exc))
@@ -966,6 +926,7 @@ def serve_stdio(
     registry_path: Path | None = None,
     nodes_path: Path | None = None,
     inbox_provider: Callable[..., Any] | None = None,
+    readonly: bool = False,
 ) -> int:
     """Run the JSON-RPC 2.0 MCP server loop on stdio, exiting ``0`` cleanly on EOF."""
     in_stream = stdin if stdin is not None else sys.stdin
@@ -988,7 +949,14 @@ def serve_stdio(
             continue
 
         try:
-            response = handle_jsonrpc_message(parsed, db_path=db_path, registry_path=registry_path, nodes_path=nodes_path, inbox_provider=inbox_provider)
+            response = handle_jsonrpc_message(
+                parsed,
+                db_path=db_path,
+                registry_path=registry_path,
+                nodes_path=nodes_path,
+                inbox_provider=inbox_provider,
+                readonly=readonly,
+            )
         except Exception as exc:  # pragma: no cover - defensive boundary
             print(f"[kapi-mcp] unhandled server error: {exc}", file=sys.stderr)
             req_id = parsed.get("id") if isinstance(parsed, dict) else None

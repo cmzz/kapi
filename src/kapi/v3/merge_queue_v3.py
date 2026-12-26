@@ -98,12 +98,7 @@ def is_wildcard_scopes(scopes: list[str] | tuple[str, ...]) -> bool:
     return any(not normalize_scope(s) for s in scopes)
 
 
-def scopes_allow_concurrent(
-    scopes_a: list[str] | tuple[str, ...],
-    scopes_b: list[str] | tuple[str, ...],
-    *,
-    optimistic_wildcards: bool = True,
-) -> bool:
+def scopes_allow_concurrent(scopes_a: list[str] | tuple[str, ...], scopes_b: list[str] | tuple[str, ...], *, optimistic_wildcards: bool = True) -> bool:
     """Return True when two code tasks may safely run concurrently in isolated worktrees.
 
     - Tasks with explicit narrow scopes are checked strictly via ``scopes_disjoint`` so
@@ -120,12 +115,7 @@ def scopes_allow_concurrent(
     return False
 
 
-def check_paths_against_task(
-    paths: list[str],
-    *,
-    write_scopes: list[str] | None,
-    protected_paths: list[str] | None,
-) -> None:
+def check_paths_against_task(paths: list[str], *, write_scopes: list[str] | None, protected_paths: list[str] | None) -> None:
     """Enforce task ``write_scopes`` and goal ``protected_paths`` for any goal (contract or not)."""
     prot_raw: list[str] = []
     for p in (protected_paths or []):
@@ -150,51 +140,28 @@ def check_paths_against_task(
             raise ValueError(f"write_scope_violation:{gp}")
 
 
-def check_worktree_write_scopes(
-    worktree: Path,
-    *,
-    base_commit: str,
-    write_scopes: list[str] | None,
-    protected_paths: list[str] | None,
-) -> None:
+def check_worktree_write_scopes(worktree: Path, *, base_commit: str, write_scopes: list[str] | None, protected_paths: list[str] | None) -> None:
     """Check dirty + committed changes in a worktree against task scopes and protected paths."""
     if not write_scopes and not protected_paths:
         return
     collected: list[str] = []
-    for args in (
-        ["diff", "--no-renames", "--name-only", "-z", base_commit, "--"],
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-    ):
+    for args in (["diff", "--no-renames", "--name-only", "-z", base_commit, "--"], ["ls-files", "--others", "--exclude-standard", "-z"]):
         proc = _git_hermetic(args, worktree)
         if proc.returncode != 0:
             raise RuntimeError("scope_check_failed")
         collected.extend(p for p in (proc.stdout or "").split("\0") if p)
-    check_paths_against_task(
-        collected, write_scopes=write_scopes, protected_paths=protected_paths
-    )
+    check_paths_against_task(collected, write_scopes=write_scopes, protected_paths=protected_paths)
 
 
-def check_commit_write_scopes(
-    repo_root: Path,
-    *,
-    base_commit: str,
-    candidate_commit: str,
-    write_scopes: list[str] | None,
-    protected_paths: list[str] | None,
-) -> None:
+def check_commit_write_scopes(repo_root: Path, *, base_commit: str, candidate_commit: str, write_scopes: list[str] | None, protected_paths: list[str] | None) -> None:
     """Check exact Git tree diff ``base_commit..candidate_commit`` against scopes and protected paths."""
     if not write_scopes and not protected_paths:
         return
-    proc = _git_hermetic(
-        ["diff", "--no-renames", "--name-only", "-z", base_commit, candidate_commit, "--"],
-        repo_root,
-    )
+    proc = _git_hermetic(["diff", "--no-renames", "--name-only", "-z", base_commit, candidate_commit, "--"], repo_root)
     if proc.returncode != 0:
         raise ValueError("scope_check_failed")
     changed = [p for p in (proc.stdout or "").split("\0") if p]
-    check_paths_against_task(
-        changed, write_scopes=write_scopes, protected_paths=protected_paths
-    )
+    check_paths_against_task(changed, write_scopes=write_scopes, protected_paths=protected_paths)
 
 
 def explain_parallel_selection(
@@ -223,12 +190,7 @@ def explain_parallel_selection(
     if cap == 1:
         selected = [ready_tasks[0]]
         blocked = [
-            {
-                "task_id": t.get("task_id"),
-                "task_key": t.get("task_key") or t.get("item_key"),
-                "reason": "concurrency_cap_reached",
-                "detail": "max_concurrency=1",
-            }
+            {"task_id": t.get("task_id"), "task_key": t.get("task_key") or t.get("item_key"), "reason": "concurrency_cap_reached", "detail": "max_concurrency=1"}
             for t in ready_tasks[1:]
         ]
         return selected, blocked
@@ -265,12 +227,7 @@ def explain_parallel_selection(
             continue
         if len(selected) >= slots:
             blocked.append(
-                {
-                    "task_id": task.get("task_id"),
-                    "task_key": task.get("task_key") or task.get("item_key"),
-                    "reason": "concurrency_cap_reached",
-                    "detail": f"max_concurrency={cap}",
-                }
+                {"task_id": task.get("task_id"), "task_key": task.get("task_key") or task.get("item_key"), "reason": "concurrency_cap_reached", "detail": f"max_concurrency={cap}"}
             )
             continue
         t_scopes = list(task.get("write_scopes") or [])
@@ -278,13 +235,7 @@ def explain_parallel_selection(
             selected.append(task)
             active_scopes.append((t_label, t_scopes))
             continue
-        conflict_with = [
-            ex_label
-            for ex_label, existing in active_scopes
-            if not scopes_allow_concurrent(
-                t_scopes, existing, optimistic_wildcards=optimistic_wildcards
-            )
-        ]
+        conflict_with = [ex_label for ex_label, existing in active_scopes if not scopes_allow_concurrent(t_scopes, existing, optimistic_wildcards=optimistic_wildcards)]
         if not conflict_with:
             selected.append(task)
             active_scopes.append((t_label, t_scopes))
@@ -308,12 +259,7 @@ def select_parallel_ready_tasks(
     optimistic_wildcards: bool = True,
 ) -> list[dict[str, Any]]:
     """Select up to ``max_concurrency - len(inflight)`` ready tasks safe to run in parallel."""
-    selected, _blocked = explain_parallel_selection(
-        ready_tasks,
-        inflight_code_tasks,
-        max_concurrency=max_concurrency,
-        optimistic_wildcards=optimistic_wildcards,
-    )
+    selected, _blocked = explain_parallel_selection(ready_tasks, inflight_code_tasks, max_concurrency=max_concurrency, optimistic_wildcards=optimistic_wildcards)
     return selected
 
 
@@ -375,15 +321,7 @@ def _git_hermetic(args: list[str], cwd: Path, *, timeout: int = 60) -> subproces
     )
 
 
-def rebase_candidate_onto_goal_branch(
-    *,
-    repo_root: Path,
-    goal_id: str,
-    attempt_id: str,
-    goal_branch: str,
-    old_base_sha: str,
-    candidate_commit: str,
-) -> RebaseResult:
+def rebase_candidate_onto_goal_branch(*, repo_root: Path, goal_id: str, attempt_id: str, goal_branch: str, old_base_sha: str, candidate_commit: str) -> RebaseResult:
     """Rebase a diverged parallel candidate onto current ``goal_branch`` in an isolated checkout.
 
     Caller MUST hold ``daemon._goal_git_lock(store, goal_id)``.
@@ -392,9 +330,7 @@ def rebase_candidate_onto_goal_branch(
     """
     cur_proc = _git_hermetic(["rev-parse", "--verify", f"refs/heads/{goal_branch}"], repo_root)
     if cur_proc.returncode != 0 or not cur_proc.stdout.strip():
-        return RebaseResult(
-            "error", old_base_sha, candidate_commit, error=f"goal_branch_unreadable:{goal_branch}"
-        )
+        return RebaseResult("error", old_base_sha, candidate_commit, error=f"goal_branch_unreadable:{goal_branch}")
     current_head = cur_proc.stdout.strip()
 
     # Fast path: candidate is already a strict descendant of current goal_branch.
@@ -407,42 +343,21 @@ def rebase_candidate_onto_goal_branch(
         mq_wt = Path(tmpdir) / "rebase-wt"
         add = _git_hermetic(["worktree", "add", "--detach", str(mq_wt), candidate_commit], repo_root)
         if add.returncode != 0:
-            return RebaseResult(
-                "error",
-                current_head,
-                candidate_commit,
-                error=f"merge_queue_checkout_failed:{add.stderr.strip()}",
-            )
+            return RebaseResult("error", current_head, candidate_commit, error=f"merge_queue_checkout_failed:{add.stderr.strip()}")
         try:
-            rb = _git_hermetic(
-                ["rebase", "--onto", current_head, old_base_sha, candidate_commit],
-                mq_wt,
-            )
+            rb = _git_hermetic(["rebase", "--onto", current_head, old_base_sha, candidate_commit], mq_wt)
             if rb.returncode != 0:
                 conf = _git_hermetic(["diff", "--name-only", "--diff-filter=U"], mq_wt)
                 files = tuple(f.strip() for f in (conf.stdout or "").splitlines() if f.strip())
                 _git_hermetic(["rebase", "--abort"], mq_wt)
-                return RebaseResult(
-                    "conflict",
-                    current_head,
-                    candidate_commit,
-                    conflict_files=files,
-                    error=(rb.stderr or rb.stdout or "rebase_conflict").strip()[:400],
-                )
+                return RebaseResult("conflict", current_head, candidate_commit, conflict_files=files, error=(rb.stderr or rb.stdout or "rebase_conflict").strip()[:400])
             head_proc = _git_hermetic(["rev-parse", "HEAD"], mq_wt)
             if head_proc.returncode != 0 or not head_proc.stdout.strip():
-                return RebaseResult(
-                    "error", current_head, candidate_commit, error="rebased_head_unreadable"
-                )
+                return RebaseResult("error", current_head, candidate_commit, error="rebased_head_unreadable")
             new_sha = head_proc.stdout.strip()
             pin = _git_hermetic(["update-ref", ref_name, new_sha], repo_root)
             if pin.returncode != 0:
-                return RebaseResult(
-                    "error",
-                    current_head,
-                    candidate_commit,
-                    error=f"merge_queue_ref_pin_failed:{pin.stderr.strip()}",
-                )
+                return RebaseResult("error", current_head, candidate_commit, error=f"merge_queue_ref_pin_failed:{pin.stderr.strip()}")
             return RebaseResult("rebased", current_head, new_sha, pinned_ref=ref_name)
         finally:
             _git_hermetic(["worktree", "remove", "--force", str(mq_wt)], repo_root)
@@ -480,11 +395,7 @@ def verify_and_promote_rebased_candidate(
 
     cur_base = str(attempt.get("base_commit") or "")
     cur_cand = str(attempt.get("candidate_commit") or "")
-    eff_gen_name = (
-        attempt.get("provider")
-        if attempt.get("provider") not in (None, "", "oracle")
-        else goal["generator_profile"]
-    )
+    eff_gen_name = (attempt.get("provider") if attempt.get("provider") not in (None, "", "oracle") else goal["generator_profile"])
 
     for _round in range(max(1, int(max_rebase_retries))):
         early_fail: tuple[str, str, dict[str, Any]] | None = None
@@ -580,9 +491,7 @@ def verify_and_promote_rebased_candidate(
                                     "rejection_reason": "stale_goal_revision",
                                 }
                                 if store.get_attempt(aid).get("oracle_receipt") is None:
-                                    store.record_oracle_receipt(
-                                        attempt_id=aid, receipt=stale_receipt, verify_token=vtoken
-                                    )
+                                    store.record_oracle_receipt(attempt_id=aid, receipt=stale_receipt, verify_token=vtoken)
                                 fin = store.finalize_attempt_verification(
                                     attempt_id=aid,
                                     passed=False,

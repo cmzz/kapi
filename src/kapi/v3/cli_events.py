@@ -188,25 +188,7 @@ _ASSERTION_TYPE_RE = re.compile(r"^(?:[\w.]+\.)?AssertionError$", re.IGNORECASE)
 _HTTP_STATUS_NORM_KEYS: frozenset[str] = frozenset({"status", "statuscode", "httpstatus", "httpstatuscode", "code", "errorcode"})
 _MAX_ERROR_INSPECT_DEPTH = 16
 _RECURSIVE_ERROR_SUBCONTAINER_NORM_KEYS: frozenset[str] = frozenset(
-    {
-        "result",
-        "response",
-        "httpresponse",
-        "output",
-        "error",
-        "errors",
-        "data",
-        "item",
-        "part",
-        "message",
-        "content",
-        "body",
-        "details",
-        "detail",
-        "cause",
-        "reason",
-        "event",
-    }
+    {"result", "response", "httpresponse", "output", "error", "errors", "data", "item", "part", "message", "content", "body", "details", "detail", "cause", "reason", "event"}
 )
 _NESTED_ERROR_CONTAINER_NORM_KEYS: frozenset[str] = frozenset({*_RECURSIVE_ERROR_SUBCONTAINER_NORM_KEYS, "type", "name"})
 _TOP_ERROR_CONTAINER_NORM_KEYS: frozenset[str] = frozenset({"httpresponse", "cause", "details", "error", "errors", "message", "detail", "reason", "body"})
@@ -221,8 +203,7 @@ _CODEX_NONFATAL_CONFIG_WARNING_RE = re.compile(
 _CODEX_WARNING_ALLOWED_KEYS: frozenset[str] = frozenset({"type", "message", "thread_id", "session_id", "timestamp"})
 
 
-_CODEX_WARNING_DETAIL_LINE_RE = re.compile(
-    r"(?i)\A\s*(?:user|project|system)\s*\([^)]+\):\s*`[a-z0-9_.-]+`\s+is\s+(?:ignored|deprecated(?:\s+and\s+ignored)?)\.?\s*\Z"
+_CODEX_WARNING_DETAIL_LINE_RE = re.compile(r"(?i)\A\s*(?:user|project|system)\s*\([^)]+\):\s*`[a-z0-9_.-]+`\s+is\s+(?:ignored|deprecated(?:\s+and\s+ignored)?)\.?\s*\Z"
 )
 
 
@@ -295,9 +276,7 @@ def _record_has_assertion_error(rec: dict[str, Any]) -> bool:
     return False
 
 
-def _record_has_http_failure_status(
-    rec: dict[str, Any], *, allow_recoverable_tool_items: bool = False
-) -> bool:
+def _record_has_http_failure_status(rec: dict[str, Any], *, allow_recoverable_tool_items: bool = False) -> bool:
     """Return True when a record or nested error/result envelope carries an explicit HTTP failure status code."""
     if not isinstance(rec, dict) or _record_has_assertion_error(rec):
         return False
@@ -383,12 +362,7 @@ def _extract_structured_error_text(*records: Any, include_result_fields: bool = 
                         continue
                     _collect(sub_v, depth + 1, key_name=str(k))
         elif isinstance(val, list):
-            err_dict_items = [
-                el
-                for el in val
-                if isinstance(el, dict)
-                and inspect_error_and_status_flags(el, check_nested_type=True, allow_recoverable_tool_items=False)[0]
-            ]
+            err_dict_items = [el for el in val if isinstance(el, dict) and inspect_error_and_status_flags(el, check_nested_type=True, allow_recoverable_tool_items=False)[0]]
             if err_dict_items:
                 for item in err_dict_items:
                     _collect(item, depth + 1)
@@ -586,18 +560,10 @@ def _select_conservative_dup_value(key: str, vals: list[Any]) -> Any:
             return non_ignorable[-1]
         return vals[-1]
     if key in _BILLING_MAX_INT_KEYS:
-        valid_ints = [
-            (_MAX_SAFE_TOKEN_INT if is_oversized_pos_token_num(v) else int(v))
-            for v in vals
-            if (type(v) is int and v >= 0) or is_oversized_pos_token_num(v)
-        ]
+        valid_ints = [(_MAX_SAFE_TOKEN_INT if is_oversized_pos_token_num(v) else int(v)) for v in vals if (type(v) is int and v >= 0) or is_oversized_pos_token_num(v)]
         return max(valid_ints) if valid_ints else vals[-1]
     if key in _BILLING_MIN_INCL_CACHE_KEYS:
-        valid_ints = [
-            (_MAX_SAFE_TOKEN_INT if is_oversized_pos_token_num(v) else int(v))
-            for v in vals
-            if (type(v) is int and v >= 0) or is_oversized_pos_token_num(v)
-        ]
+        valid_ints = [(_MAX_SAFE_TOKEN_INT if is_oversized_pos_token_num(v) else int(v)) for v in vals if (type(v) is int and v >= 0) or is_oversized_pos_token_num(v)]
         if valid_ints and len(valid_ints) == len(vals) and all(type(v) is int and v >= 0 for v in vals):
             return min(valid_ints)
         return next((v for v in vals if not (type(v) is int and v >= 0)), vals[-1])
@@ -611,11 +577,7 @@ def _select_conservative_dup_value(key: str, vals: list[Any]) -> Any:
     dict_vals = [v for v in vals if isinstance(v, dict)]
     if len(dict_vals) >= 2:
         any_incl_ck = [ck for ck in _BILLING_MIN_INCL_CACHE_KEYS if any(ck in dv for dv in dict_vals)]
-        any_det_ck = [
-            dk
-            for dk in ("prompt_tokens_details", "input_tokens_details")
-            if any(isinstance(dv.get(dk), dict) and "cached_tokens" in dv[dk] for dv in dict_vals)
-        ]
+        any_det_ck = [dk for dk in ("prompt_tokens_details", "input_tokens_details") if any(isinstance(dv.get(dk), dict) and "cached_tokens" in dv[dk] for dv in dict_vals)]
         merged_pairs: list[tuple[str, Any]] = []
         for dv in dict_vals:
             dv_dups = dv.get("_json_dup_keys") if isinstance(dv.get("_json_dup_keys"), dict) else {}
@@ -748,9 +710,7 @@ _EXPLICIT_USD_NESTED_CONTAINER_KEYS: tuple[str, ...] = (
 )
 
 
-def _iter_nested_container_dicts(
-    val: Any, *, max_list_depth: int = 4
-) -> tuple[list[dict[str, Any]], bool]:
+def _iter_nested_container_dicts(val: Any, *, max_list_depth: int = 4) -> tuple[list[dict[str, Any]], bool]:
     """Extract child dicts from either a dict or nested list container."""
     out: list[dict[str, Any]] = []
     overflow = False
@@ -771,12 +731,7 @@ def _iter_nested_container_dicts(
     return out, overflow
 
 
-def extract_nested_explicit_usd_floor(
-    event: dict[str, Any],
-    _depth: int = 0,
-    *,
-    _in_cost_container: bool = False,
-) -> tuple[bool, bool, float]:
+def extract_nested_explicit_usd_floor(event: dict[str, Any], _depth: int = 0, *, _in_cost_container: bool = False) -> tuple[bool, bool, float]:
     """Return ``(found_explicit_usd, all_valid, max_usd_floor)`` across nested dict/list envelopes."""
     if not isinstance(event, dict):
         return False, True, 0.0
@@ -920,14 +875,7 @@ def _event_carries_any_billing_signal(event: dict[str, Any], _depth: int = 0) ->
     return False
 
 
-def _promote_kind_for_event_field(
-    base_kind: str | None,
-    event: dict[str, Any],
-    *,
-    protocol: str = "",
-    has_dup_type: bool = False,
-    from_event_only: bool = False,
-) -> str | None:
+def _promote_kind_for_event_field(base_kind: str | None, event: dict[str, Any], *, protocol: str = "", has_dup_type: bool = False, from_event_only: bool = False) -> str | None:
     dup_keys = event.get("_json_dup_keys")
     if isinstance(dup_keys, dict) and isinstance(dup_keys.get("event"), list):
         for ev_c in dup_keys["event"]:
@@ -1026,21 +974,7 @@ def resolve_protocol_event_kind(protocol: str, event: dict[str, Any]) -> str | N
     elif protocol == "opencode":
         prio_order = ("step_finish", "error", "step_error", "step-error", "turn.failed", "response.failed", "failed", "failure", "text", "session.started")
     elif protocol == "agy":
-        prio_order = (
-            "result",
-            "complete",
-            "done",
-            "error",
-            "turn.failed",
-            "response.failed",
-            "failed",
-            "failure",
-            "tool_call",
-            "tool",
-            "tool_use",
-            "system",
-            "session.started",
-        )
+        prio_order = ("result", "complete", "done", "error", "turn.failed", "response.failed", "failed", "failure", "tool_call", "tool", "tool_use", "system", "session.started")
     else:
         prio_order = (
             "result",
@@ -1093,10 +1027,7 @@ def normalize_opencode_tokens_dict(usage: dict[str, Any]) -> tuple[dict[str, Any
     extra_tok_keys = set(usage) - ({"input", "output", "reasoning", "total", "cache"} | _INTERNAL_DUP_META_KEYS)
     extra_cache_keys = (set(cache) - ({"read", "write"} | _INTERNAL_DUP_META_KEYS)) if cache_ok else set()
     if extra_tok_keys or extra_cache_keys:
-        norm_usage["_unmodeled_token_fields"] = {
-            **{f"tokens.{k}": usage[k] for k in sorted(extra_tok_keys)},
-            **{f"cache.{k}": cache[k] for k in sorted(extra_cache_keys)},
-        }
+        norm_usage["_unmodeled_token_fields"] = {**{f"tokens.{k}": usage[k] for k in sorted(extra_tok_keys)}, **{f"cache.{k}": cache[k] for k in sorted(extra_cache_keys)}}
     if usage.get("_json_dup_conflict") or cache.get("_json_dup_conflict"):
         norm_usage["_json_dup_conflict"] = True
     return norm_usage, cache_ok
@@ -1121,9 +1052,7 @@ def _coerce_opencode_or_std_usage_dict(d: dict[str, Any]) -> list[tuple[dict[str
     return [(dict(d), not bool(d.get("_json_dup_conflict")))]
 
 
-def normalize_opencode_usage_candidates(
-    item: dict[str, Any], raw_event: dict[str, Any]
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool, bool]:
+def normalize_opencode_usage_candidates(item: dict[str, Any], raw_event: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool, bool]:
     """Collect and normalize all OpenCode ``part.tokens``, ``part.usage``, ``event.tokens``, and ``event.usage`` candidates."""
     raw_dicts: list[dict[str, Any]] = []
     had_conflict = False
@@ -1176,9 +1105,7 @@ def normalize_opencode_usage_candidates(
     return norm_list[0], (norm_list if len(norm_list) >= 2 else []), all_cache_ok, had_conflict
 
 
-def extract_opencode_alt_norm_usages(
-    item: dict[str, Any], raw_event: dict[str, Any]
-) -> list[dict[str, Any]]:
+def extract_opencode_alt_norm_usages(item: dict[str, Any], raw_event: dict[str, Any]) -> list[dict[str, Any]]:
     """Collect normalized alternative ``usage`` dicts from OpenCode ``part`` / ``tokens`` / ``usage`` / ``cache`` objects."""
     _, alt_norm, _, _ = normalize_opencode_usage_candidates(item, raw_event)
     return alt_norm
@@ -1194,10 +1121,7 @@ def flatten_agy_result_envelope(event: dict[str, Any], result: dict[str, Any]) -
                 if isinstance(dvals, list):
                     merged_dups.setdefault(dk, []).extend(dvals)
     has_conflict = bool(event.get("_json_dup_conflict") or result.get("_json_dup_conflict"))
-    flattened: dict[str, Any] = {
-        **{k: v for k, v in event.items() if k not in _INTERNAL_DUP_META_KEYS},
-        **{k: v for k, v in result.items() if k not in _INTERNAL_DUP_META_KEYS},
-    }
+    flattened: dict[str, Any] = {**{k: v for k, v in event.items() if k not in _INTERNAL_DUP_META_KEYS}, **{k: v for k, v in result.items() if k not in _INTERNAL_DUP_META_KEYS}}
     for k in (set(event) & set(result)) - ({"type", "result"} | _INTERNAL_DUP_META_KEYS):
         ev_v = event[k]
         res_v = result[k]
@@ -1217,9 +1141,7 @@ def flatten_agy_result_envelope(event: dict[str, Any], result: dict[str, Any]) -
     return flattened
 
 
-def _reconcile_opencode_cost_keys(
-    item: dict[str, Any], raw_event: dict[str, Any], key_names: tuple[str, ...]
-) -> tuple[bool, Any, bool]:
+def _reconcile_opencode_cost_keys(item: dict[str, Any], raw_event: dict[str, Any], key_names: tuple[str, ...]) -> tuple[bool, Any, bool]:
     candidates: list[Any] = []
     dup_cost_conflict = False
     for k_name in key_names:
@@ -1261,23 +1183,17 @@ def _reconcile_opencode_cost_keys(
     return True, max(valid_nums), conflict
 
 
-def reconcile_opencode_step_cost(
-    item: dict[str, Any], raw_event: dict[str, Any]
-) -> tuple[bool, Any, bool]:
+def reconcile_opencode_step_cost(item: dict[str, Any], raw_event: dict[str, Any]) -> tuple[bool, Any, bool]:
     """Reconcile nested/top-level ``cost`` and ``step_cost_usd`` without losing positive floors or hiding conflicts."""
     return _reconcile_opencode_cost_keys(item, raw_event, ("cost", "step_cost_usd"))
 
 
-def reconcile_opencode_total_cost(
-    item: dict[str, Any], raw_event: dict[str, Any]
-) -> tuple[bool, Any, bool]:
+def reconcile_opencode_total_cost(item: dict[str, Any], raw_event: dict[str, Any]) -> tuple[bool, Any, bool]:
     """Reconcile nested/top-level ``total_cost_usd`` on OpenCode events."""
     return _reconcile_opencode_cost_keys(item, raw_event, ("total_cost_usd",))
 
 
-def resolve_opencode_step_id(
-    item: dict[str, Any], raw_event: dict[str, Any], *, part_is_dict: bool
-) -> tuple[bool, str]:
+def resolve_opencode_step_id(item: dict[str, Any], raw_event: dict[str, Any], *, part_is_dict: bool) -> tuple[bool, str]:
     """Return ``(id_valid, canonical_str_id)``. Non-string, blank, or duplicate-conflicting IDs fail closed."""
     if part_is_dict and isinstance(item.get("_json_dup_keys"), dict) and "id" in item["_json_dup_keys"]:
         return False, ""
@@ -1328,9 +1244,7 @@ def _is_ignorable_nested_child(nd: dict[str, Any]) -> bool:
     return nt in _IGNORABLE_EVENT_TYPES or nr in _NON_ASSISTANT_ROLES
 
 
-def resolve_event_session_scope(
-    event: dict[str, Any], *, part: dict[str, Any] | None = None
-) -> tuple[bool, str | None]:
+def resolve_event_session_scope(event: dict[str, Any], *, part: dict[str, Any] | None = None) -> tuple[bool, str | None]:
     """Return ``(scope_valid, session_or_none)`` across ``session_id``/``sessionID``/``thread_id`` recursively."""
     if part is not None and not isinstance(part, dict):
         return False, None
@@ -1408,9 +1322,7 @@ def resolve_event_session_scope(
     return True, next(iter(uniq))
 
 
-def _collect_codex_turn_and_request_ids(
-    event: dict[str, Any], *, include_request_id: bool = True
-) -> tuple[bool, bool, list[str], list[str]]:
+def _collect_codex_turn_and_request_ids(event: dict[str, Any], *, include_request_id: bool = True) -> tuple[bool, bool, list[str], list[str]]:
     """Return ``(found_any_id, valid_ids, tid_vals, rid_vals)`` across recursive wrapper envelopes."""
     tid_vals: list[str] = []
     rid_vals: list[str] = []
@@ -1566,9 +1478,7 @@ class CodexTurnRequestTracker:
         self._untagged_tids: set[tuple[Any, str]] = set()
         self._mixed_tids: set[tuple[Any, str]] = set()
 
-    def observe_terminal(
-        self, sess: Any, tid: str, event: dict[str, Any]
-    ) -> tuple[bool, frozenset[str], bool]:
+    def observe_terminal(self, sess: Any, tid: str, event: dict[str, Any]) -> tuple[bool, frozenset[str], bool]:
         tkey = (sess, tid)
         rids_ok, rids_fin = extract_codex_request_ids(event)
         if not rids_ok:
@@ -1589,14 +1499,7 @@ class CodexTurnRequestTracker:
         return True, rids_fin, (tkey in self._mixed_tids)
 
 
-def resolve_codex_turn_key(
-    event: dict[str, Any],
-    anon_idx: int,
-    *,
-    include_session: bool = True,
-    ambient_session: Any = None,
-    default_epoch: int = 0,
-) -> tuple[bool, Any, int]:
+def resolve_codex_turn_key(event: dict[str, Any], anon_idx: int, *, include_session: bool = True, ambient_session: Any = None, default_epoch: int = 0) -> tuple[bool, Any, int]:
     """Return ``(id_valid, disjoint_key, next_anon_idx)``. Non-string, blank, or duplicate-conflicting IDs fail closed."""
     sess_id: Any = None
     if include_session:
@@ -1632,9 +1535,7 @@ _CDX_SENTINEL_COMPETING_UNTAGGED = ("_cdx_sentinel", "competing_untagged")
 _CDX_SENTINEL_BAD_TID = ("_cdx_sentinel", "bad_tid")
 
 
-def find_codex_turn_id_on_event(
-    nd: dict[str, Any], depth_t: int = 0, *, allow_request_id_fallback: bool = True
-) -> tuple[bool, bool, str]:
+def find_codex_turn_id_on_event(nd: dict[str, Any], depth_t: int = 0, *, allow_request_id_fallback: bool = True) -> tuple[bool, bool, str]:
     """Return ``(found_turn_key, id_valid, turn_id_str)`` searching ``nd`` and nested wrappers."""
     if has_malformed_codex_ids(nd):
         return True, False, ""
@@ -1653,13 +1554,7 @@ def find_codex_turn_id_on_event(
     return False, True, ""
 
 
-def collect_raw_model_usage_maps(
-    event: dict[str, Any],
-    *,
-    recursive: bool = True,
-    stop_keys: tuple[str, ...] = (),
-    _depth: int = 0,
-) -> tuple[list[Any], bool]:
+def collect_raw_model_usage_maps(event: dict[str, Any], *, recursive: bool = True, stop_keys: tuple[str, ...] = (), _depth: int = 0) -> tuple[list[Any], bool]:
     if not isinstance(event, dict) or _depth > 16:
         return [], False
     cands: list[Any] = []
@@ -1677,11 +1572,7 @@ def collect_raw_model_usage_maps(
     return cands, False
 
 
-def extract_model_usage_floor(
-    event: dict[str, Any],
-    *,
-    recursive: bool = True,
-) -> tuple[bool, float, int, int, int, int, bool]:
+def extract_model_usage_floor(event: dict[str, Any], *, recursive: bool = True) -> tuple[bool, float, int, int, int, int, bool]:
     cands, cf = collect_raw_model_usage_maps(event, recursive=recursive)
     return (bool(cands), 0.0, 0, 0, 0, 0, cf)
 
@@ -1730,9 +1621,7 @@ def split_jsonl_lines(text: str) -> list[str]:
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-_FAILURE_STATUS_SET: frozenset[str] = frozenset(
-    {"failed", "failure", "error", "errored", "cancelled", "canceled", "aborted", "incomplete", "timed_out", "timeout", "rejected"}
-)
+_FAILURE_STATUS_SET: frozenset[str] = frozenset({"failed", "failure", "error", "errored", "cancelled", "canceled", "aborted", "incomplete", "timed_out", "timeout", "rejected"})
 
 
 _NESTED_FAILURE_TYPE_SET: frozenset[str] = frozenset(
@@ -1930,12 +1819,7 @@ def inspect_error_and_status_flags(
                 return
             for el in seq:
                 if isinstance(el, dict):
-                    c_err, c_bad = inspect_error_and_status_flags(
-                        el,
-                        check_nested_type=True,
-                        allow_recoverable_tool_items=allow_recoverable_tool_items,
-                        _depth=next_d,
-                    )
+                    c_err, c_bad = inspect_error_and_status_flags(el, check_nested_type=True, allow_recoverable_tool_items=allow_recoverable_tool_items, _depth=next_d)
                     has_err = has_err or c_err
                     bad_schema = bad_schema or c_bad
                 elif isinstance(el, list):
@@ -1953,12 +1837,7 @@ def inspect_error_and_status_flags(
                 sub_cands.extend(rec_dups[raw_k])
             for sub_v in sub_cands:
                 if isinstance(sub_v, dict):
-                    c_err, c_bad = inspect_error_and_status_flags(
-                        sub_v,
-                        check_nested_type=True,
-                        allow_recoverable_tool_items=allow_recoverable_tool_items,
-                        _depth=_depth + 1,
-                    )
+                    c_err, c_bad = inspect_error_and_status_flags(sub_v, check_nested_type=True, allow_recoverable_tool_items=allow_recoverable_tool_items, _depth=_depth + 1)
                     has_err = has_err or c_err
                     bad_schema = bad_schema or c_bad
                 elif isinstance(sub_v, list):
@@ -2084,11 +1963,7 @@ def decode(protocol: str, text: str) -> Reply:
         if _is_codex_nonfatal_config_warning(protocol, kind, event):
             continue
         # A failed result can still identify the actual model and carry a bill.
-        ev_type_dups = (
-            event["_json_dup_keys"]["type"]
-            if (isinstance(event.get("_json_dup_keys"), dict) and isinstance(event["_json_dup_keys"].get("type"), list))
-            else ()
-        )
+        ev_type_dups = (event["_json_dup_keys"]["type"] if (isinstance(event.get("_json_dup_keys"), dict) and isinstance(event["_json_dup_keys"].get("type"), list)) else ())
         allow_recov_tools = not is_terminal_or_failure_cli_event(protocol, kind, event)
         ev_flag_err, ev_flag_bad = inspect_error_and_status_flags(event, allow_recoverable_tool_items=allow_recov_tools)
         if ev_flag_bad:
@@ -2471,22 +2346,13 @@ def decode(protocol: str, text: str) -> Reply:
         reply.output = "".join(messages)
     if (not records and text and protocol not in ("codex", "opencode", "claude", "qwen", "kimi", "qoder", "agy", "mcode")):
         reply.output = text
-    if saw_conflicting_event_type and (
-        not reply.failure
-        or (reply.failure not in _CANONICAL_PROVIDER_FAILURE_CODES and not classify_provider_failure_text(reply.failure))
-    ):
+    if saw_conflicting_event_type and (not reply.failure or (reply.failure not in _CANONICAL_PROVIDER_FAILURE_CODES and not classify_provider_failure_text(reply.failure))):
         reply.failure = "invalid_response_schema: conflicting cli event type"
     return reply
 
 
 class LostLease(Exception):
-    def __init__(
-        self,
-        *,
-        started: bool = True,
-        stdout: str | bytes | None = None,
-        stderr: str | bytes | None = None,
-    ) -> None:
+    def __init__(self, *, started: bool = True, stdout: str | bytes | None = None, stderr: str | bytes | None = None) -> None:
         super().__init__()
         self.started = started
         self.stdout = stdout
@@ -2516,14 +2382,7 @@ def _merge_stream_text(prev: str, cur: str) -> str:
     return prev + cur
 
 
-def monitored_run(
-    cmd: list[str],
-    *,
-    timeout: float,
-    input: str | None,
-    progress: Callable[[], bool] | None,
-    **kwargs: Any,
-) -> subprocess.CompletedProcess:
+def monitored_run(cmd: list[str], *, timeout: float, input: str | None, progress: Callable[[], bool] | None, **kwargs: Any) -> subprocess.CompletedProcess:
     """A disappearing owner must not leave an editable CLI or descendant running."""
     deadline = time.monotonic() + timeout
     if progress:

@@ -2,17 +2,17 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.3
+# Kapi v2.4
 
-**Stop replacing your coding agent. Stand above all of them — at native velocity.**
+**Stop replacing your coding agent. Stand above all of them — closed-loop at native velocity.**
 
-Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: one-shot Fast-Track verification (`kapi gate`), two-tier stage/final clean-checkout oracles (`tier = "stage" | "final"` + CoW `--auto-deps`), hot-session section batching (`--batch-by-section`), blind-rubric specs, cross-vendor verification, serial merge queues, bidirectional IDE discovery (`kapi doctor --wire` + `kapi mcp`), and a 0-token check ratchet.
+Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: one-shot Fast-Track verification (`kapi gate`), cumulative final review & host-native `kapi task finalize` remediation loops, monorepo `[deps]` workspaces + `[[prepare]]` codegen, non-hijacking Layer-5 Advisor queue (`kapi goal advise` + `kapi mcp --readonly` + Orca Bot integration), blind-rubric specs, serial merge queues, bidirectional IDE discovery, and a 0-token check ratchet.
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.3.0"><img src="https://img.shields.io/badge/version-2.3.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.4.0"><img src="https://img.shields.io/badge/version-2.4.0-2563eb" alt="Version"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
-  <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--41.1%25%20LOC-7c3aed" alt="-41.1% LOC"></a>
+  <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--42.1%25%20LOC-7c3aed" alt="-42.1% LOC"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a" alt="License"></a>
@@ -20,11 +20,11 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
 
 <p>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex">Agent Collaboration</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v24-closed-loop--layer-5-advisor-release">v2.4 Closed-Loop</a> &nbsp;&nbsp;
   <a href="#whats-new-in-v23-the-velocity-release">v2.3 Velocity</a> &nbsp;&nbsp;
   <a href="#whats-new-in-v20-the-meta-harness-pivot">v2.0 Architecture</a> &nbsp;&nbsp;
   <a href="#try-it-in-60-seconds">60s Demo</a> &nbsp;&nbsp;
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane">Dual-Mode &amp; Hub</a> &nbsp;&nbsp;
-  <a href="#first-class-orca-support">Orca &amp; Multi-Repo</a> &nbsp;&nbsp;
   <a href="README.zh-CN.md">中文</a>
 </p>
 
@@ -49,8 +49,8 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
       <sub>One <code>kapi hub</code> / <code>kapi inbox</code> across all hosts &amp; Mac Mini, task-local blocking, <code>&lt;= 500</code>-token <code>kapi goal constrain</code>, and 5-tool <code>kapi mcp</code>.</sub>
     </td>
     <td align="left" width="25%" valign="top">
-      <b>41% Slimmer + 0-Token Ratchet</b><br>
-      <sub>Permanently slimmed (<code>101.7k -&gt; 59.9k</code> LOC, enforced by <code>R-KAPI-4</code>), 7 battle-tested Meta-Harness patterns, <code>kapi checks</code> &amp; <code>kapi bench</code>.</sub>
+      <b>42% Slimmer + 0-Token Ratchet</b><br>
+      <sub>Permanently slimmed (<code>101.7k -&gt; 58.9k</code> LOC, enforced by <code>R-KAPI-4</code>), 7 battle-tested Meta-Harness patterns, <code>kapi checks</code> &amp; <code>kapi bench</code>.</sub>
     </td>
   </tr>
 </table>
@@ -122,6 +122,17 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor*
 | --- | :---: | --- |
 | **Multi-file features, refactors, parallel DAG waves, multi-repo changes, overnight delivery** | **Strong `1 + 1 > 2`** | Combines your native agent's full coding speed with zero-trust clean-checkout grading, conflict-free worktree parallelism, cross-vendor bug catches, crash recovery, and 0-token permanent regression checks. |
 | **5-minute one-off script, quick typo fix, or purely subjective UI sketching** | **Use bare agent directly** | Worktree isolation + clean-checkout Oracle adds unnecessary overhead when there is no real merge risk or automatable acceptance contract. |
+
+---
+
+## What's new in v2.4: Closed-Loop & Layer-5 Advisor Release
+
+Driven by empirical telemetry across 14 production goal databases, **Kapi v2.4.0** closes the `host_native` final-review lifecycle, upgrades monorepo/codegen verification, and introduces a non-hijacking Layer-5 Advisor plane ready for `orca bot`:
+
+- **Cumulative Final-Review Diff Baseline**: Final cross-vendor and tool-free reviews now diff against the goal's original `contract.base_sha` across all promoted commits (fixing the zero-diff `base_commit == candidate_commit` blind spot on multi-commit goals).
+- **Complete `host_native` Finalization & Remediation Loop (`kapi task finalize`)**: `kapi task next` surfaces `ready_for_final` (prioritizing final acceptance over optional work); `kapi task finalize --goal-id <id>` (or `kapi task submit --auto-finalize`) runs final Oracle + cross-vendor review in `final_only` mode without ever dispatching rogue code tasks; exhausted final rejections transition atomically to `needs_human(final_review_remediation_required)` with remediation unlocked from `active`, `needs_human`, and `paused`.
+- **Monorepo `[deps]` Workspaces + Deterministic `[[prepare]]` Codegen**: `.kapi/verify.toml` supports `workspaces = ["server", "web"]` (plus auto-detection under `--auto-deps`) and shell-free `[[prepare]]` steps (e.g. `prisma generate`) that clean newly generated untracked artifacts in `finally:` and classify failures as `infra_blocked:infra_prereq_missing`.
+- **Non-Hijacking Layer-5 Advisor Plane (`kapi goal advise` · `--brief` · `kapi mcp --readonly` · `kapi goal orca bot-setup`)**: Parallel advisors (or Orca Bots) inspect goals via `kapi mcp --readonly` (strictly forbidding `kapi_task_submit`) and write graded `info`/`warning`/`critical` advisories with mandatory `evidence_ref` — surfaced to the working session only at task boundaries (`kapi task next` / `kapi goal status --brief`) without ever mutating contracts, approvals, or budgets.
 
 ---
 

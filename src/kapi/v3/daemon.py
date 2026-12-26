@@ -3107,7 +3107,11 @@ def _run_independent_evidence_review(
 
     # 5. Prepare review inputs before reserving budget. Only the diff is
     # excerpted. Each group includes its complete scenario materials.
-    base_sha = attempt.get("base_commit") or ""
+    # For `final` verification, always diff from the frozen contract base_sha
+    # (attempt["base_commit"] == cand_sha on existing-commit verification!).
+    task_row = store.get_task(attempt["task_id"]) if attempt.get("task_id") else {}
+    contract_base = str((goal.get("contract") or {}).get("base_sha") or "")
+    base_sha = contract_base if (task_row.get("kind") == "final" and contract_base) else (attempt.get("base_commit") or "")
     diff_stat = ""
     diff_excerpt = ""
     diff_truncated = False
@@ -3726,12 +3730,13 @@ def run_tick(
     max_replans: int = 3,
     use_worktree: bool = True,
     orca_client: Any = None,
+    final_only: bool = False,
 ) -> dict[str, Any]:
     """Execute one deterministic outer-loop tick for a goal."""
     _g_init = store.get_goal(goal_id)
     if (_g_init.get("contract") or {}).get("allow_kapi_source_edits"):
         contracts.assert_external_kapi_install(_g_init["repo_root"])
-    if _g_init.get("execution_runtime") == "orca":
+    if _g_init.get("execution_runtime") == "orca" and not final_only:
         from . import external_backend as _ext_backend
 
         return _ext_backend.tick_orca_goal(
@@ -3805,6 +3810,8 @@ def run_tick(
     if goal.get("contract"):
         if ready and ready[0]["kind"] in ("final","verify"):
             return _verify_existing(store,goal,ready[0],dispatch_fn,profiles,oracle_fn)
+    if final_only:
+        return {"ok": False, "goal_id": goal_id, "action": "not_ready_for_final", "phase": goal["phase"]}
     # Enforce cross-vendor invariant before any work is dispatched or replanned
     try:
         gen_profile, ver_profile = _router.assert_cross_vendor(

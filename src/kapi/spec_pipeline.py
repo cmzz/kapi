@@ -213,13 +213,7 @@ def _discover_workspace_extra_repos(repo_root: Path) -> list[Path]:
     return peers
 
 
-def _resolve_anchor_file(
-    raw_file: str,
-    *,
-    repo_root: Path | None,
-    change_dir: Path | None,
-    extra_repos: list[Path] | tuple[Path, ...] | None,
-) -> bool:
+def _resolve_anchor_file(raw_file: str, *, repo_root: Path | None, change_dir: Path | None, extra_repos: list[Path] | tuple[Path, ...] | None) -> bool:
     """Return True if ``raw_file`` resolves to an actual existing path inside the repo, change, or extra repos."""
     cleaned = (raw_file or "").strip()
     if not cleaned or cleaned in ("-", "N/A", "none"):
@@ -253,13 +247,7 @@ def _resolve_anchor_file(
     return False
 
 
-def _has_concrete_anchor(
-    finding: dict,
-    *,
-    repo_root: Path | None,
-    change_dir: Path | None,
-    extra_repos: list[Path] | tuple[Path, ...] | None,
-) -> tuple[bool, str]:
+def _has_concrete_anchor(finding: dict, *, repo_root: Path | None, change_dir: Path | None, extra_repos: list[Path] | tuple[Path, ...] | None) -> tuple[bool, str]:
     """Deterministically verify whether a finding has a real file/line or spec anchor."""
     raw_file = str(finding.get("file") or "").strip()
     raw_anchor = str(finding.get("anchor") or "").strip()
@@ -317,13 +305,7 @@ def parse_spec_review(
         sev = str(f.get("severity") or "")
         cat = str(f.get("category") or "")
         if filter_noise and sev != "critical":
-            dedup_key = (
-                sev,
-                cat,
-                str(f.get("file") or "").strip(),
-                str(f.get("line_range") or "").strip(),
-                " ".join(str(f.get("title") or "").strip().lower().split()),
-            )
+            dedup_key = (sev, cat, str(f.get("file") or "").strip(), str(f.get("line_range") or "").strip(), " ".join(str(f.get("title") or "").strip().lower().split()))
             if dedup_key in seen_dedup:
                 continue
             seen_dedup.add(dedup_key)
@@ -383,12 +365,7 @@ def parse_spec_review(
 # ============================================================
 
 
-def _effective_spec_routing(
-    cfg: Config,
-    p: _paths.Paths,
-    *,
-    engine_name: str | None = None,
-) -> tuple[Config, str, str]:
+def _effective_spec_routing(cfg: Config, p: _paths.Paths, *, engine_name: str | None = None) -> tuple[Config, str, str]:
     """返回（有效配置、实际 writer、实际 reviewer）。
 
     spec writer 恒为宿主内 agent，因此非 Claude runtime（Codex/Kimi）的 writer
@@ -410,12 +387,7 @@ def _effective_spec_routing(
     return effective_cfg, writer_backend, selected_engine
 
 
-def _spec_routing_violations(
-    cfg: Config,
-    p: _paths.Paths,
-    *,
-    engine_name: str | None = None,
-) -> list[dict]:
+def _spec_routing_violations(cfg: Config, p: _paths.Paths, *, engine_name: str | None = None) -> list[dict]:
     """只取 spec violation；实际宿主身份参与同源判定。"""
     effective_cfg, writer_backend, _ = _effective_spec_routing(cfg, p, engine_name=engine_name)
     violations: list[dict] = []
@@ -444,12 +416,7 @@ def _spec_routing_violations(
 # ============================================================
 
 
-def _run_gate_cmd(
-    gate_cmd: tuple[str, ...] | list[str] | None,
-    change_id: str,
-    repo_root: Path,
-    runner=subprocess.run,
-) -> dict:
+def _run_gate_cmd(gate_cmd: tuple[str, ...] | list[str] | None, change_id: str, repo_root: Path, runner=subprocess.run) -> dict:
     """执行 ``[spec_review] gate_cmd``。返回 dict：
 
     ``{"skipped": bool, "ok": bool, "rule_hits": dict, "error": str|None, "argv": list|None}``
@@ -529,9 +496,7 @@ def _write_pre_head_marker(p: _paths.Paths, base: Path, marker_name: str) -> Non
     (base / marker_name).write_text(head, encoding="utf-8")
 
 
-def _scope_guard_violation(
-    p: _paths.Paths, change_id: str, base: Path, marker_name: str
-) -> dict | None:
+def _scope_guard_violation(p: _paths.Paths, change_id: str, base: Path, marker_name: str) -> dict | None:
     """越界扫描：返回 None 表示通过，否则返回违规 dict（含 ``error``/其它字段）。"""
     paths = _git_status_paths(p.repo_root)
     out_of_scope = _out_of_scope_paths(paths, change_id)
@@ -608,13 +573,7 @@ def _pattern_interrogation_path(repo_root: Path, change_id: str) -> Path:
 # ============================================================
 
 
-def spec_interrogate_run(
-    p: _paths.Paths,
-    change_id: str,
-    *,
-    config_path: Path | None = None,
-    goal: str | None = None,
-) -> dict:
+def spec_interrogate_run(p: _paths.Paths, change_id: str, *, config_path: Path | None = None, goal: str | None = None) -> dict:
     """渲染 interrogate 轮 prompt，恒 in-session（``deferred=true``）。
 
     与 :func:`spec_write_run`/:func:`spec_fix_run` 复用**同一套** routing 检查
@@ -665,12 +624,7 @@ def spec_interrogate_record(p: _paths.Paths, change_id: str, result_line: str) -
 
     art_path = _pattern_interrogation_path(p.repo_root, change_id)
     if not art_path.is_file():
-        return {
-            "ok": False,
-            "change": change_id,
-            "error": "pattern_interrogation_missing",
-            "detail": f"{art_path} 不存在（interrogate 轮 MUST 产出 pattern-interrogation.md）",
-        }
+        return {"ok": False, "change": change_id, "error": "pattern_interrogation_missing", "detail": f"{art_path} 不存在（interrogate 轮 MUST 产出 pattern-interrogation.md）"}
 
     text = art_path.read_text(encoding="utf-8")
     missing_sections = _missing_pattern_sections(text)
@@ -706,14 +660,7 @@ def spec_interrogate_decide(p: _paths.Paths, change_id: str, decisions_md: str) 
 # ============================================================
 
 
-def spec_write_run(
-    p: _paths.Paths,
-    change_id: str,
-    *,
-    config_path: Path | None = None,
-    goal: str | None = None,
-    lessons_path: str | None = None,
-) -> dict:
+def spec_write_run(p: _paths.Paths, change_id: str, *, config_path: Path | None = None, goal: str | None = None, lessons_path: str | None = None) -> dict:
     """``goal``：来自 ``/kapi-spec`` 的用户一句话原始目标（原文透传给
     ``render_spec_writer``）。为 ``None``/空串时不渲染目标段落（已存在
     change-id 补全/修复分支）。
@@ -766,13 +713,7 @@ def spec_write_record(p: _paths.Paths, change_id: str, result_line: str) -> dict
     if violation is not None:
         return {"ok": False, "change": change_id, **violation}
 
-    return {
-        "ok": True,
-        "change": change_id,
-        "artifacts": parsed.get("artifacts", "-"),
-        "validate": parsed.get("validate", "-"),
-        "summary": parsed.get("summary", "-"),
-    }
+    return {"ok": True, "change": change_id, "artifacts": parsed.get("artifacts", "-"), "validate": parsed.get("validate", "-"), "summary": parsed.get("summary", "-")}
 
 
 # ============================================================
@@ -795,9 +736,7 @@ def _max_spec_review_round(base: Path) -> int | None:
     return max(rounds) if rounds else None
 
 
-def spec_fix_run(
-    p: _paths.Paths, change_id: str, round_n: int, *, config_path: Path | None = None
-) -> dict:
+def spec_fix_run(p: _paths.Paths, change_id: str, round_n: int, *, config_path: Path | None = None) -> dict:
     try:
         cfg = load_config(p.repo_root, override_path=config_path)
     except ConfigError as e:
@@ -831,11 +770,7 @@ def spec_fix_run(
             "change": change_id,
             "round": round_n,
             "error": "stale_review_input",
-            "detail": (
-                f"消费的 round-{prev_round}.spec-review.json 已过期："
-                f"该 change 目录下存在更高轮次 round-{max_round}.spec-review.json"
-                f"（fix 轮 {round_n} 应消费最新一轮 review 输入）"
-            ),
+            "detail": (f"消费的 round-{prev_round}.spec-review.json 已过期：" f"该 change 目录下存在更高轮次 round-{max_round}.spec-review.json" f"（fix 轮 {round_n} 应消费最新一轮 review 输入）"),
             "max_round": max_round,
         }
 
@@ -858,13 +793,7 @@ def spec_fix_run(
             pass
 
     try:
-        parsed = parse_spec_review(
-            prev_review,
-            repo_root=p.repo_root,
-            change_dir=_change_dir(p.repo_root, change_id),
-            extra_repos=fix_extra_repos,
-            filter_noise=fix_filter_noise,
-        )
+        parsed = parse_spec_review(prev_review, repo_root=p.repo_root, change_dir=_change_dir(p.repo_root, change_id), extra_repos=fix_extra_repos, filter_noise=fix_filter_noise)
     except ValueError as e:
         return {"ok": False, "change": change_id, "round": round_n, "error": "invalid_schema", "detail": str(e)}
 
@@ -963,12 +892,7 @@ def _spec_engine_exec(
     )
 
 
-def _render_spec_review_focus(
-    change_id: str,
-    change_dir: Path,
-    *,
-    extra_repos: list[Path] | tuple[Path, ...] | None = None,
-) -> str:
+def _render_spec_review_focus(change_id: str, change_dir: Path, *, extra_repos: list[Path] | tuple[Path, ...] | None = None) -> str:
     """spec review 的 focus 文本：让引擎读 change 目录下 artifact 并给出语义判定。
 
     与 code review 的 focus（diff 驱动）不同，spec review 直接指向 artifact
@@ -1090,15 +1014,7 @@ def spec_review_run(
         osp = _find_openspec_bin(openspec_bin)
     except FileNotFoundError as e:
         _emit_failure(gate_failed="openspec_validate", outcome_reason="openspec_missing")
-        return {
-            "ok": False,
-            "change": change_id,
-            "round": round_n,
-            "gate_failed": "openspec_validate",
-            "gate_skipped": False,
-            "error": "openspec_missing",
-            "detail": str(e),
-        }
+        return {"ok": False, "change": change_id, "round": round_n, "gate_failed": "openspec_validate", "gate_skipped": False, "error": "openspec_missing", "detail": str(e)}
 
     val = validate_runner([osp, "validate", change_id, "--type", "change", "--strict"], cwd=str(p.repo_root), capture_output=True, text=True)
     if val.returncode != 0:
@@ -1238,15 +1154,7 @@ def spec_review_run(
             state_json=p.state_json,
             run_events=p.run_events,
         )
-        return {
-            "ok": False,
-            "change": change_id,
-            "round": round_n,
-            "gate_failed": None,
-            "gate_skipped": gate_result["skipped"],
-            "error": error_code,
-            "detail": last_error,
-        }
+        return {"ok": False, "change": change_id, "round": round_n, "gate_failed": None, "gate_skipped": gate_result["skipped"], "error": error_code, "detail": last_error}
 
     try:
         jsonschema.validate(review_data, active_schema)
@@ -1324,10 +1232,7 @@ def spec_review_run(
     }
     # Persist review context metadata so `spec_fix_run` reuses exact extra_repos and filter_noise.
     meta_path = base / f"round-{round_n}.spec-review.meta.json"
-    meta_path.write_text(
-        json.dumps({"extra_repos": [str(r) for r in resolved_extra_repos], "filter_noise": bool(filter_noise)}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    meta_path.write_text(json.dumps({"extra_repos": [str(r) for r in resolved_extra_repos], "filter_noise": bool(filter_noise)}, ensure_ascii=False), encoding="utf-8")
 
     if resolved_extra_repos:
         out_payload["extra_repos"] = [str(r) for r in resolved_extra_repos]
@@ -1335,11 +1240,7 @@ def spec_review_run(
         import shlex
 
         ws_parent = next(
-            (
-                cand.parent.parent
-                for cand in (p.repo_root.parent / ".kapi" / "workspace.toml", p.repo_root.resolve().parent / ".kapi" / "workspace.toml")
-                if cand.is_file()
-            ),
+            (cand.parent.parent for cand in (p.repo_root.parent / ".kapi" / "workspace.toml", p.repo_root.resolve().parent / ".kapi" / "workspace.toml") if cand.is_file()),
             None,
         )
         if resolved_extra_repos and ws_parent is not None:
@@ -1439,12 +1340,7 @@ def cli_spec_interrogate_run(args: argparse.Namespace) -> None:
         _io.emit_error("env_missing", str(e), exit_code=3)
         return
     try:
-        result = spec_interrogate_run(
-            p,
-            args.change_id,
-            config_path=Path(args.config) if getattr(args, "config", None) else None,
-            goal=getattr(args, "goal", None),
-        )
+        result = spec_interrogate_run(p, args.change_id, config_path=Path(args.config) if getattr(args, "config", None) else None, goal=getattr(args, "goal", None))
     except ValueError as e:
         _io.emit_error("invalid_args", str(e), exit_code=2)
         return

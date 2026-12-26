@@ -96,20 +96,7 @@ _SCP_REMOTE_RE = re.compile(r"^(?:[^@/\s]+@)?([a-zA-Z0-9._-]+):(.+)$")
 _SAFE_REF_SEG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 _FORBIDDEN_SECRET_KEYS = frozenset(
-    {
-        "token",
-        "bearer_token",
-        "auth_token",
-        "access_token",
-        "password",
-        "passwd",
-        "secret",
-        "api_key",
-        "apikey",
-        "private_key",
-        "ssh_password",
-        "webhook_secret",
-    }
+    {"token", "bearer_token", "auth_token", "access_token", "password", "passwd", "secret", "api_key", "apikey", "private_key", "ssh_password", "webhook_secret"}
 )
 
 DEFAULT_MAX_BUNDLE_BYTES = 10 * 1024 * 1024
@@ -119,13 +106,7 @@ DEFAULT_HEARTBEAT_STALE_SEC = 30.0
 class RemoteNodeError(RuntimeError):
     """Structured fail-closed error for remote node configuration, Git anchoring, or transport."""
 
-    def __init__(
-        self,
-        code: str,
-        message: str = "",
-        *,
-        details: dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, code: str, message: str = "", *, details: dict[str, Any] | None = None) -> None:
         self.code = str(code or "remote_node_error")
         self.details = dict(details or {})
         super().__init__(message or self.code)
@@ -386,14 +367,7 @@ def _adhoc_node_name(prefix: str, target: str) -> str:
     return candidate
 
 
-def resolve_node_spec(
-    spec: str,
-    *,
-    nodes_path: Path | None = None,
-    remote_repo_root: str = "",
-    remote_runtime: str | None = None,
-    token_env: str = "",
-) -> NodeConfig:
+def resolve_node_spec(spec: str, *, nodes_path: Path | None = None, remote_repo_root: str = "", remote_runtime: str | None = None, token_env: str = "") -> NodeConfig:
     """Resolve either a registered node name or an ad-hoc `orca:`, `ssh:`, or `http(s)://` spec."""
     raw = _reject_control_chars(spec, "node_spec").strip()
     if not raw:
@@ -522,11 +496,7 @@ def get_remote_receipt(goal_or_submission_id: str, path: Path | None = None) -> 
 # ---------------------------------------------------------------------------
 
 
-def _run_git(
-    repo_root: Path,
-    *args: str,
-    timeout_sec: float = 60.0,
-) -> subprocess.CompletedProcess[str]:
+def _run_git(repo_root: Path, *args: str, timeout_sec: float = 60.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo_root), "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True,
@@ -660,12 +630,7 @@ def compute_submission_digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def create_git_bundle_b64(
-    repo_root: Path,
-    ref_or_sha: str,
-    *,
-    max_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
-) -> str:
+def create_git_bundle_b64(repo_root: Path, ref_or_sha: str, *, max_bytes: int = DEFAULT_MAX_BUNDLE_BYTES) -> str:
     """Create a standalone git bundle for `ref_or_sha` in a temp dir and return base64 text."""
     root = Path(repo_root).resolve()
     target = _reject_control_chars(str(ref_or_sha or "").strip(), "ref_or_sha")
@@ -724,14 +689,7 @@ def _validate_target_ref(target_ref: str) -> str:
     return clean
 
 
-def apply_git_bundle_b64(
-    repo_root: Path,
-    bundle_b64: str,
-    *,
-    expected_sha: str,
-    target_ref: str,
-    max_bytes: int = DEFAULT_MAX_BUNDLE_BYTES * 2,
-) -> str:
+def apply_git_bundle_b64(repo_root: Path, bundle_b64: str, *, expected_sha: str, target_ref: str, max_bytes: int = DEFAULT_MAX_BUNDLE_BYTES * 2) -> str:
     """Decode a base64 git bundle, fetch into `repo_root`, verify `expected_sha`, and update `target_ref`."""
     root = Path(repo_root).resolve()
     exp_sha = str(expected_sha or "").strip().lower()
@@ -861,12 +819,7 @@ def _read_scheduler_heartbeat(db_path: Path, *, max_stale_sec: float | None = No
     }
 
 
-def _check_remote_submission(
-    store: Any,
-    *,
-    submission_id: str,
-    payload_digest: str,
-) -> dict[str, Any] | None:
+def _check_remote_submission(store: Any, *, submission_id: str, payload_digest: str) -> dict[str, Any] | None:
     """Check idempotent submission record on store; raise ConflictError on digest mismatch."""
     checker = getattr(store, "check_remote_submission", None)
     if callable(checker):
@@ -928,13 +881,7 @@ def _record_remote_submission(
         else:
             call_kwargs = {k: v for k, v in full_kwargs.items() if k in params}
     except (TypeError, ValueError):
-        call_kwargs = {
-            "submission_id": submission_id,
-            "payload_digest": payload_digest,
-            "goal_id": goal_id,
-            "repo_canonical_key": repo_canonical_key,
-            "base_sha": base_sha,
-        }
+        call_kwargs = {"submission_id": submission_id, "payload_digest": payload_digest, "goal_id": goal_id, "repo_canonical_key": repo_canonical_key, "base_sha": base_sha}
     return recorder(**call_kwargs)
 
 
@@ -971,12 +918,7 @@ def remote_probe(
     try:
         actual_repo_key = compute_repo_canonical_key(root)
         if expected_repo_key and actual_repo_key != expected_repo_key:
-            errors.append(
-                {
-                    "code": "repo_identity_mismatch",
-                    "message": (f"Destination repo canonical key {actual_repo_key!r} does not match " f"expected {expected_repo_key!r}"),
-                }
-            )
+            errors.append({"code": "repo_identity_mismatch", "message": (f"Destination repo canonical key {actual_repo_key!r} does not match " f"expected {expected_repo_key!r}")})
         if expected_base_sha:
             base_sha_present = _commit_exists(root, expected_base_sha)
     except RemoteNodeError as exc:
@@ -995,13 +937,7 @@ def remote_probe(
             resolved_ver = ver_p.name
             gen_issue = _router.profile_issue(gen_p, "worker")
             ver_issue = _router.profile_issue(ver_p, "worker")
-            profile_readiness = {
-                "cross_vendor_ok": True,
-                "generator": gen_p.name,
-                "verifier": ver_p.name,
-                "generator_issue": gen_issue,
-                "verifier_issue": ver_issue,
-            }
+            profile_readiness = {"cross_vendor_ok": True, "generator": gen_p.name, "verifier": ver_p.name, "generator_issue": gen_issue, "verifier_issue": ver_issue}
         except (_router.CrossVendorViolationError, _router.RouterError) as exc:
             profile_readiness = {"cross_vendor_ok": False, "error": str(exc)}
             errors.append({"code": "cross_vendor_violation", "message": str(exc)})
@@ -1025,13 +961,7 @@ def remote_probe(
     }
 
 
-def remote_accept(
-    *,
-    store: KapiStore,
-    payload: dict[str, Any],
-    require_scheduler: bool = True,
-    skip_preflight: bool = False,
-) -> dict[str, Any]:
+def remote_accept(*, store: KapiStore, payload: dict[str, Any], require_scheduler: bool = True, skip_preflight: bool = False) -> dict[str, Any]:
     """Destination idempotent Goal acceptance handler (replay-safe, SHA-verified)."""
     if not isinstance(payload, dict):
         raise RemoteNodeError("invalid_submission_payload", "Submission payload must be a JSON object")
@@ -1246,13 +1176,7 @@ def remote_status(*, store: KapiStore, goal_id: str) -> dict[str, Any]:
     }
 
 
-def remote_cancel(
-    *,
-    store: KapiStore,
-    goal_id: str,
-    expected_revision: int,
-    reason: str = "remote_cancel",
-) -> dict[str, Any]:
+def remote_cancel(*, store: KapiStore, goal_id: str, expected_revision: int, reason: str = "remote_cancel") -> dict[str, Any]:
     """Pause/cancel a remote Goal with strict compare-and-set revision check."""
     if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
         raise RemoteNodeError("invalid_revision", "expected_revision must be an integer")
@@ -1266,12 +1190,7 @@ def remote_cancel(
     return {"ok": True, "goal_id": updated["goal_id"], "phase": updated["phase"], "revision": updated["revision"], "goal": updated}
 
 
-def remote_export_bundle(
-    *,
-    store: KapiStore,
-    goal_id: str,
-    max_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
-) -> dict[str, Any]:
+def remote_export_bundle(*, store: KapiStore, goal_id: str, max_bytes: int = DEFAULT_MAX_BUNDLE_BYTES) -> dict[str, Any]:
     """Export base64 git bundle of a Goal's verified checkpoint or `goal_branch` tip."""
     goal = store.get_goal(goal_id)
     repo_root = Path(goal["repo_root"]).expanduser().resolve()
@@ -1314,23 +1233,14 @@ def remote_export_bundle(
     }
 
 
-def remote_decisions(
-    *,
-    store: KapiStore,
-    include_delivered: bool = True,
-    goal_id: str | None = None,
-) -> dict[str, Any]:
+def remote_decisions(*, store: KapiStore, include_delivered: bool = True, goal_id: str | None = None) -> dict[str, Any]:
     """Destination handler projecting this node's authoritative store into Hub inbox items."""
     from . import hub as _hub
 
     return _hub.collect_inbox(local_stores=[store.db_path], include_remote=False, include_delivered=bool(include_delivered), goal_id=goal_id)
 
 
-def remote_decide(
-    *,
-    store: KapiStore,
-    payload: dict[str, Any],
-) -> dict[str, Any]:
+def remote_decide(*, store: KapiStore, payload: dict[str, Any]) -> dict[str, Any]:
     """Destination handler executing an authoritative CAS Hub decision on this node's store."""
     if not isinstance(payload, dict):
         raise RemoteNodeError("invalid_decision_payload", "Decision payload must be a JSON object")
@@ -1361,13 +1271,7 @@ def remote_decide(
 # ---------------------------------------------------------------------------
 
 
-def _prepare_repo_sync(
-    repo_root: Path,
-    base_sha: str,
-    submission_id: str,
-    *,
-    max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
-) -> dict[str, Any]:
+def _prepare_repo_sync(repo_root: Path, base_sha: str, submission_id: str, *, max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES) -> dict[str, Any]:
     """Sync exact `base_sha` via shared `origin` transfer ref when possible, else base64 git bundle."""
     root = Path(repo_root).resolve()
     sha = str(base_sha or "").strip().lower()
@@ -1508,21 +1412,11 @@ class RemoteNodeTransport(ABC):
     def fetch_result(self, remote_goal_id: str, local_repo: Path) -> dict[str, Any]:
         """Fetch and SHA-verify a remote Goal's result commit into `local_repo`."""
 
-    def list_decisions(
-        self,
-        *,
-        include_delivered: bool = True,
-        goal_id: str | None = None,
-    ) -> dict[str, Any]:
+    def list_decisions(self, *, include_delivered: bool = True, goal_id: str | None = None) -> dict[str, Any]:
         """List actionable Hub decision items from this remote node."""
         raise NotImplementedError("list_decisions is not implemented by this transport")
 
-    def get_decision(
-        self,
-        item_id: str,
-        *,
-        include_delivered: bool = True,
-    ) -> dict[str, Any]:
+    def get_decision(self, item_id: str, *, include_delivered: bool = True) -> dict[str, Any]:
         """Fetch a single Hub decision item from this remote node."""
         needle = str(item_id or "").strip()
         alt = ("local:" + needle[len(f"{self.node.name}:") :] if needle.startswith(f"{self.node.name}:") else needle)
@@ -1602,13 +1496,7 @@ class OrcaPairedTransport(RemoteNodeTransport):
                 return entry
         raise RemoteNodeError("paired_environment_not_found", f"Orca paired environment {target!r} not found in `orca environment list`")
 
-    def _invoke_remote(
-        self,
-        subcommand: str,
-        payload: dict[str, Any],
-        *,
-        allow_not_ready: bool = False,
-    ) -> dict[str, Any]:
+    def _invoke_remote(self, subcommand: str, payload: dict[str, Any], *, allow_not_ready: bool = False) -> dict[str, Any]:
         self._verify_paired_environment()
         remote_argv = ["kapi"]
         if self.node.db_path:
@@ -1634,18 +1522,7 @@ class OrcaPairedTransport(RemoteNodeTransport):
             "sys.exit(p.returncode)"
         )
         remote_cmd = f"exec {shlex.join(['python3', '-c', py_wrapper])}"
-        cmd = [
-            self.orca_bin,
-            "terminal",
-            "create",
-            "--environment",
-            self.node.orca_environment,
-            "--title",
-            f"Kapi Remote: {subcommand}",
-            "--json",
-            "--command",
-            remote_cmd,
-        ]
+        cmd = [self.orca_bin, "terminal", "create", "--environment", self.node.orca_environment, "--title", f"Kapi Remote: {subcommand}", "--json", "--command", remote_cmd]
         try:
             proc = self.runner(cmd, input=stdin_json, capture_output=True, text=True, errors="replace", timeout=self.timeout_sec, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1677,28 +1554,11 @@ class OrcaPairedTransport(RemoteNodeTransport):
                 ]
                 w_proc = self.runner(wait_cmd, capture_output=True, text=True, errors="replace", timeout=self.timeout_sec + 5.0, check=False)
                 if w_proc.returncode != 0:
-                    raise RemoteNodeError(
-                        "transport_failed",
-                        f"orca terminal wait failed (rc={w_proc.returncode}): {(w_proc.stderr or w_proc.stdout).strip()[:240]}",
-                    )
-                read_cmd = [
-                    self.orca_bin,
-                    "terminal",
-                    "read",
-                    "--environment",
-                    self.node.orca_environment,
-                    "--terminal",
-                    term_handle,
-                    "--limit",
-                    "500",
-                    "--json",
-                ]
+                    raise RemoteNodeError("transport_failed", f"orca terminal wait failed (rc={w_proc.returncode}): {(w_proc.stderr or w_proc.stdout).strip()[:240]}")
+                read_cmd = [self.orca_bin, "terminal", "read", "--environment", self.node.orca_environment, "--terminal", term_handle, "--limit", "500", "--json"]
                 r_proc = self.runner(read_cmd, capture_output=True, text=True, errors="replace", timeout=30.0, check=False)
                 if r_proc.returncode != 0:
-                    raise RemoteNodeError(
-                        "transport_failed",
-                        f"orca terminal read failed (rc={r_proc.returncode}): {(r_proc.stderr or r_proc.stdout).strip()[:240]}",
-                    )
+                    raise RemoteNodeError("transport_failed", f"orca terminal read failed (rc={r_proc.returncode}): {(r_proc.stderr or r_proc.stdout).strip()[:240]}")
                 r_parsed = _parse_json_stdout(r_proc.stdout, r_proc.stderr, context=f"orca terminal read {subcommand}")
                 r_res = r_parsed.get("result") if isinstance(r_parsed.get("result"), dict) else r_parsed
                 r_term = r_res.get("terminal") if isinstance(r_res.get("terminal"), dict) else {}
@@ -1767,12 +1627,7 @@ class OrcaPairedTransport(RemoteNodeTransport):
     def status(self, remote_goal_id: str) -> dict[str, Any]:
         return self._invoke_remote("status", {"goal_id": remote_goal_id})
 
-    def cancel(
-        self,
-        remote_goal_id: str,
-        expected_revision: int,
-        reason: str = "remote_cancel",
-    ) -> dict[str, Any]:
+    def cancel(self, remote_goal_id: str, expected_revision: int, reason: str = "remote_cancel") -> dict[str, Any]:
         return self._invoke_remote("cancel", {"goal_id": remote_goal_id, "expected_revision": int(expected_revision), "reason": reason})
 
     def fetch_result(self, remote_goal_id: str, local_repo: Path) -> dict[str, Any]:
@@ -1788,23 +1643,13 @@ class OrcaPairedTransport(RemoteNodeTransport):
             verified=bool(exported.get("verified", False)),
         )
 
-    def list_decisions(
-        self,
-        *,
-        include_delivered: bool = True,
-        goal_id: str | None = None,
-    ) -> dict[str, Any]:
+    def list_decisions(self, *, include_delivered: bool = True, goal_id: str | None = None) -> dict[str, Any]:
         req: dict[str, Any] = {"include_delivered": bool(include_delivered)}
         if goal_id:
             req["goal_id"] = str(goal_id)
         return self._invoke_remote("decisions", req)
 
-    def get_decision(
-        self,
-        item_id: str,
-        *,
-        include_delivered: bool = True,
-    ) -> dict[str, Any]:
+    def get_decision(self, item_id: str, *, include_delivered: bool = True) -> dict[str, Any]:
         return super().get_decision(item_id, include_delivered=include_delivered)
 
     def decide_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1814,14 +1659,7 @@ class OrcaPairedTransport(RemoteNodeTransport):
 class SshTransport(RemoteNodeTransport):
     """Transport #2: invoke destination `kapi remote ...` over OpenSSH with JSON on stdin."""
 
-    def __init__(
-        self,
-        node: NodeConfig,
-        *,
-        runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-        ssh_bin: str = "ssh",
-        timeout_sec: float = 60.0,
-    ) -> None:
+    def __init__(self, node: NodeConfig, *, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run, ssh_bin: str = "ssh", timeout_sec: float = 60.0) -> None:
         if node.transport != "ssh":
             raise RemoteNodeError("invalid_node_config", "SshTransport requires transport='ssh'")
         super().__init__(node)
@@ -1829,13 +1667,7 @@ class SshTransport(RemoteNodeTransport):
         self.ssh_bin = ssh_bin
         self.timeout_sec = float(timeout_sec)
 
-    def _invoke_remote(
-        self,
-        subcommand: str,
-        payload: dict[str, Any],
-        *,
-        allow_not_ready: bool = False,
-    ) -> dict[str, Any]:
+    def _invoke_remote(self, subcommand: str, payload: dict[str, Any], *, allow_not_ready: bool = False) -> dict[str, Any]:
         remote_argv = ["kapi"]
         if self.node.db_path:
             remote_argv.extend(["--db", self.node.db_path])
@@ -1872,12 +1704,7 @@ class SshTransport(RemoteNodeTransport):
     def status(self, remote_goal_id: str) -> dict[str, Any]:
         return self._invoke_remote("status", {"goal_id": remote_goal_id})
 
-    def cancel(
-        self,
-        remote_goal_id: str,
-        expected_revision: int,
-        reason: str = "remote_cancel",
-    ) -> dict[str, Any]:
+    def cancel(self, remote_goal_id: str, expected_revision: int, reason: str = "remote_cancel") -> dict[str, Any]:
         return self._invoke_remote("cancel", {"goal_id": remote_goal_id, "expected_revision": int(expected_revision), "reason": reason})
 
     def fetch_result(self, remote_goal_id: str, local_repo: Path) -> dict[str, Any]:
@@ -1893,23 +1720,13 @@ class SshTransport(RemoteNodeTransport):
             verified=bool(exported.get("verified", False)),
         )
 
-    def list_decisions(
-        self,
-        *,
-        include_delivered: bool = True,
-        goal_id: str | None = None,
-    ) -> dict[str, Any]:
+    def list_decisions(self, *, include_delivered: bool = True, goal_id: str | None = None) -> dict[str, Any]:
         req: dict[str, Any] = {"include_delivered": bool(include_delivered)}
         if goal_id:
             req["goal_id"] = str(goal_id)
         return self._invoke_remote("decisions", req)
 
-    def get_decision(
-        self,
-        item_id: str,
-        *,
-        include_delivered: bool = True,
-    ) -> dict[str, Any]:
+    def get_decision(self, item_id: str, *, include_delivered: bool = True) -> dict[str, Any]:
         return super().get_decision(item_id, include_delivered=include_delivered)
 
     def decide_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1919,14 +1736,7 @@ class SshTransport(RemoteNodeTransport):
 class KapiHttpTransport(RemoteNodeTransport):
     """Transport #3: talk directly to an authenticated `kapi serve` HTTP Control Plane."""
 
-    def __init__(
-        self,
-        node: NodeConfig,
-        *,
-        opener: Callable[..., Any] = _default_http_open,
-        env: Mapping[str, str] | None = None,
-        timeout_sec: float = 30.0,
-    ) -> None:
+    def __init__(self, node: NodeConfig, *, opener: Callable[..., Any] = _default_http_open, env: Mapping[str, str] | None = None, timeout_sec: float = 30.0) -> None:
         if node.transport != "http":
             raise RemoteNodeError("invalid_node_config", "KapiHttpTransport requires transport='http'")
         super().__init__(node)
@@ -1942,15 +1752,7 @@ class KapiHttpTransport(RemoteNodeTransport):
             raise RemoteNodeError("missing_control_plane_token", f"Bearer token env var {env_key!r} is missing or empty")
         return token
 
-    def _request_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        query: dict[str, Any] | None = None,
-        body: dict[str, Any] | None = None,
-        allow_not_ready: bool = False,
-    ) -> dict[str, Any]:
+    def _request_json(self, method: str, path: str, *, query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, allow_not_ready: bool = False) -> dict[str, Any]:
         token = self._resolve_token()
         url = f"{self.node.control_plane_url.rstrip('/')}{path}"
         if query:
@@ -2033,12 +1835,7 @@ class KapiHttpTransport(RemoteNodeTransport):
                 return {"ok": True, "goal_id": remote_goal_id, "goal": g, **g}
         raise RemoteNodeError("goal_not_found", f"Remote goal {remote_goal_id!r} not found")
 
-    def cancel(
-        self,
-        remote_goal_id: str,
-        expected_revision: int,
-        reason: str = "remote_cancel",
-    ) -> dict[str, Any]:
+    def cancel(self, remote_goal_id: str, expected_revision: int, reason: str = "remote_cancel") -> dict[str, Any]:
         encoded_gid = urllib.parse.quote(remote_goal_id, safe="")
         return self._request_json("POST", f"/api/goals/{encoded_gid}/pause", body={"expected_revision": int(expected_revision), "reason": reason})
 
@@ -2077,23 +1874,13 @@ class KapiHttpTransport(RemoteNodeTransport):
             verified=bool(latest_cp.get("commit_sha") == commit_sha or st.get("phase") == "verified"),
         )
 
-    def list_decisions(
-        self,
-        *,
-        include_delivered: bool = True,
-        goal_id: str | None = None,
-    ) -> dict[str, Any]:
+    def list_decisions(self, *, include_delivered: bool = True, goal_id: str | None = None) -> dict[str, Any]:
         query: dict[str, Any] = {"include_remote": "0", "include_delivered": "1" if include_delivered else "0"}
         if goal_id:
             query["goal_id"] = str(goal_id)
         return self._request_json("GET", "/api/v1/inbox", query=query)
 
-    def get_decision(
-        self,
-        item_id: str,
-        *,
-        include_delivered: bool = True,
-    ) -> dict[str, Any]:
+    def get_decision(self, item_id: str, *, include_delivered: bool = True) -> dict[str, Any]:
         raw_id = str(item_id or "").strip()
         if raw_id.startswith(f"{self.node.name}:"):
             raw_id = "local:" + raw_id[len(f"{self.node.name}:") :]
@@ -2255,13 +2042,7 @@ def submit_goal_to_node(
     }
 
 
-def fetch_goal_from_node(
-    *,
-    node: NodeConfig,
-    remote_goal_id: str,
-    local_repo: Path,
-    transport: RemoteNodeTransport | None = None,
-) -> dict[str, Any]:
+def fetch_goal_from_node(*, node: NodeConfig, remote_goal_id: str, local_repo: Path, transport: RemoteNodeTransport | None = None) -> dict[str, Any]:
     """Fetch a remote Goal's verified result commit into `local_repo`."""
     tx = transport if transport is not None else make_transport(node)
     return tx.fetch_result(remote_goal_id, Path(local_repo).expanduser().resolve())

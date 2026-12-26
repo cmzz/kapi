@@ -367,28 +367,41 @@ def recover_expired_verifying_attempts(
 
 
 def extract_remediation_guidance(store: KapiStore, goal_id: str) -> dict[str, Any] | None:
-    """Return structured remediation guidance when the goal has a rejected review/final attempt."""
-    rejected = next(
-        (
-            a for a in reversed(store.list_attempts(goal_id))
-            if a.get("status") in ("rejected", "failed")
-            and (
-                (a.get("evidence_review") or {}).get("status") == "reject"
-                or a.get("rejection_reason") == "readonly_review_blocking_findings"
-            )
-        ),
-        None,
-    )
+    """Return structured remediation guidance for an unremediated rejected final/review attempt."""
+    events = store.list_events(goal_id)
+    remediated_aids = {
+        str((ev.get("payload") or {}).get("source_attempt_id") or "")
+        for ev in events
+        if ev.get("kind") == "remediation.added"
+    }
+    tasks_by_id = {t["task_id"]: t for t in store.list_tasks(goal_id)}
+    rejected = None
+    for a in reversed(store.list_attempts(goal_id)):
+        if a["attempt_id"] in remediated_aids:
+            continue
+        if a.get("status") not in ("rejected", "failed"):
+            continue
+        task = tasks_by_id.get(a.get("task_id"), {})
+        if task.get("status") == "obsolete":
+            continue
+        is_review_rej = (
+            (a.get("evidence_review") or {}).get("status") == "reject"
+            or a.get("rejection_reason") == "readonly_review_blocking_findings"
+        )
+        if is_review_rej or task.get("kind") == "final":
+            rejected = a
+            break
     if rejected is None:
         return None
     proj = _digest.format_evidence_review_projection(rejected.get("evidence_review"))
-    rem_count = sum(1 for ev in store.list_events(goal_id) if ev.get("kind") == "remediation.added")
+    rem_count = sum(1 for ev in events if ev.get("kind") == "remediation.added")
     aid = rejected["attempt_id"]
+    summary = (proj or {}).get("reason") or str(rejected.get("rejection_reason") or "")
     return {
         "source_attempt_id": aid,
         "task_id": rejected.get("task_id"),
         "rejection_reason": rejected.get("rejection_reason"),
-        "summary": (proj or {}).get("reason") or "",
+        "summary": summary,
         "blocking_findings": (proj or {}).get("blocking_findings") or [],
         "remediation_count": rem_count,
         "remediation_command": (
@@ -417,6 +430,17 @@ def list_ready_tasks(
     selectable, blocked_ready = _mq.explain_parallel_selection(
         ready, inflight_code, max_concurrency=cap
     )
+    final_ready = (not inflight_code) and store.is_final_pending(goal_id)
+    if final_ready and selectable:
+        for t in selectable:
+            if t.get("kind", "code") != "final":
+                blocked_ready.append({
+                    "task_id": t["task_id"],
+                    "task_key": t.get("task_key") or t.get("item_key"),
+                    "subject": t["subject"],
+                    "reason": "final_acceptance_takes_priority",
+                })
+        selectable = []
     now = time.time()
     stale_verifying = [
         {
@@ -443,7 +467,7 @@ def list_ready_tasks(
                 "task_key": t.get("task_key") or t.get("item_key"),
                 "subject": t["subject"],
                 "kind": t.get("kind", "code"),
-                "write_scopes": t.get("write_scopes") or goal.get("contract", {}).get("write_scopes") or ["."],
+                "write_scopes": t.get("write_scopes") or (goal.get("contract") or {}).get("write_scopes") or ["."],
                 "generator_profile": t.get("generator_profile") or goal["generator_profile"],
             }
             for t in selectable
@@ -454,8 +478,65 @@ def list_ready_tasks(
     if stale_verifying:
         out["recover_command"] = f"kapi daemon reconcile --goal-id {goal_id}"
     rem = extract_remediation_guidance(store, goal_id)
-    if rem is not None and goal["phase"] in ("needs_human", "active") and not selectable:
+    if not final_ready and rem is not None and goal["phase"] in ("needs_human", "active", "paused") and not selectable:
         out["remediation_guidance"] = rem
+    if final_ready:
+        out["ready_for_final"] = True
+        out["next_action"] = "run_final"
+        out["finalize_command"] = f"kapi task finalize --goal-id {goal_id}"
+    open_advs = [
+        a for a in store.list_advisories(goal_id, open_only=True)
+        if a.get("severity") in ("warning", "critical")
+    ]
+    if open_advs:
+        out["advisories"] = open_advs
+    return out
+
+
+def finalize_goal(
+    store: KapiStore,
+    goal_id: str,
+    *,
+    profiles: dict[str, _router.ModelProfile] | None = None,
+    oracle_fn: Callable[..., _oracle.OracleReceipt] = _oracle.run_oracle,
+    dispatch_fn: Callable[..., _router.ExecutionResult] = _router.dispatch_profile,
+) -> dict[str, Any]:
+    """Run final clean-checkout Oracle + cross-vendor review for a host-native goal (final_only)."""
+    goal = store.get_goal(goal_id)
+    if not store.is_final_pending(goal_id):
+        rem = extract_remediation_guidance(store, goal_id)
+        return {
+            "ok": False,
+            "goal_id": goal_id,
+            "phase": goal["phase"],
+            "blocked_code": goal.get("blocked_code"),
+            "revision": goal["revision"],
+            "error": "not_ready_for_final",
+            **({"remediation_guidance": rem} if rem is not None else {}),
+        }
+    res = _daemon.run_tick(
+        store,
+        goal_id,
+        profiles=profiles,
+        oracle_fn=oracle_fn,
+        dispatch_fn=dispatch_fn,
+        replan_fn=None,
+        max_replans=0,
+        final_only=True,
+    )
+    goal = store.get_goal(goal_id)
+    out: dict[str, Any] = {
+        "ok": goal["phase"] == "verified",
+        "goal_id": goal_id,
+        "phase": goal["phase"],
+        "blocked_code": goal.get("blocked_code"),
+        "revision": goal["revision"],
+        "daemon_result": res,
+    }
+    if goal["phase"] != "verified":
+        rem = extract_remediation_guidance(store, goal_id)
+        if rem is not None:
+            out["remediation_guidance"] = rem
     return out
 
 
@@ -922,6 +1003,12 @@ def submit_attempt(
     bounded_receipt = _bound_oracle_receipt_copy(final_att.get("oracle_receipt"))
     review_projection = _digest.format_evidence_review_projection(final_att.get("evidence_review"))
     report_summary = format_bounded_report_summary(final_att, archived_patch=archived_patch)
+    if ready_info.get("ready_for_final"):
+        out_next_action = "run_final"
+        finalize_cmd = ready_info.get("finalize_command")
+    else:
+        out_next_action = None
+        finalize_cmd = None
     return {
         "ok": final_att["status"] == "verified",
         "goal_id": goal_id,
@@ -944,6 +1031,7 @@ def submit_attempt(
         "oracle_receipt": bounded_receipt,
         "next_ready_tasks": ready_info["selectable_tasks"],
         "blocked_ready_tasks": ready_info["blocked_ready_tasks"],
+        **({"ready_for_final": True, "next_action": out_next_action, "finalize_command": finalize_cmd} if out_next_action else {}),
     }
 
 

@@ -668,6 +668,7 @@ def launch_from_spec(
                     checks=orig_cfg.checks,
                     preflight_requires_bin=orig_cfg.preflight_requires_bin,
                     preflight_checks=orig_cfg.preflight_checks,
+                    prepare_checks=orig_cfg.prepare_checks,
                     protected_paths=orig_cfg.protected_paths,
                     detected_stack=orig_cfg.detected_stack,
                     deps=detected_deps,

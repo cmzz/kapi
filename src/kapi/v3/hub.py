@@ -195,13 +195,7 @@ def _render_hub_toml(stores: dict[str, dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def register_local_store(
-    db_path: Path,
-    repo_root: Path | None = None,
-    *,
-    label: str | None = None,
-    registry_path: Path | None = None,
-) -> dict[str, Any]:
+def register_local_store(db_path: Path, repo_root: Path | None = None, *, label: str | None = None, registry_path: Path | None = None) -> dict[str, Any]:
     """Atomically persist a non-ephemeral local store into `hub.toml` (`0o600`).
 
     Returns `{"registered": False, "reason": "ephemeral_path"}` without writing
@@ -213,20 +207,11 @@ def register_local_store(
     db_resolved = Path(db_path).expanduser().resolve()
     repo_resolved = Path(repo_root).expanduser().resolve() if repo_root is not None else None
     if is_ephemeral_repo_path(db_resolved) or (repo_resolved is not None and is_ephemeral_repo_path(repo_resolved)):
-        return {
-            "registered": False,
-            "reason": "ephemeral_path",
-            "db_path": str(db_resolved),
-            "repo_root": str(repo_resolved) if repo_resolved is not None else "",
-        }
+        return {"registered": False, "reason": "ephemeral_path", "db_path": str(db_resolved), "repo_root": str(repo_resolved) if repo_resolved is not None else ""}
 
     target = Path(registry_path).expanduser() if registry_path is not None else DEFAULT_HUB_REGISTRY_PATH
     store_id = _store_id_for_path(db_resolved)
-    eff_label = (
-        str(label).strip()
-        if label and str(label).strip()
-        else (repo_resolved.name if repo_resolved is not None else db_resolved.parent.name) or store_id
-    )
+    eff_label = (str(label).strip() if label and str(label).strip() else (repo_resolved.name if repo_resolved is not None else db_resolved.parent.name) or store_id)
     lock_path = target.parent / f".{target.name}.lock"
 
     with _atomic_file_lock(lock_path):
@@ -259,12 +244,7 @@ def register_local_store(
     }
 
 
-def discover_local_stores(
-    *,
-    registry_path: Path | None = None,
-    v3_root: Path | None = None,
-    include_v3_scan: bool = True,
-) -> list[dict[str, Any]]:
+def discover_local_stores(*, registry_path: Path | None = None, v3_root: Path | None = None, include_v3_scan: bool = True) -> list[dict[str, Any]]:
     """Merge explicit `hub.toml` entries with non-ephemeral `~/.kapi/v3/*/kapi-v3.db` stores."""
     target = Path(registry_path).expanduser() if registry_path is not None else DEFAULT_HUB_REGISTRY_PATH
     merged_by_db: dict[str, dict[str, Any]] = {}
@@ -398,11 +378,7 @@ def _as_finite_float(val: Any) -> float | None:
     return None
 
 
-def build_approval_details(
-    goal: dict[str, Any],
-    approval: dict[str, Any],
-    snap: BudgetSnapshot,
-) -> dict[str, Any]:
+def build_approval_details(goal: dict[str, Any], approval: dict[str, Any], snap: BudgetSnapshot) -> dict[str, Any]:
     """Build typed, redacted structured `details` for a `human_approvals` row."""
     raw = approval.get("details") if isinstance(approval.get("details"), dict) else {}
     current_total_usd = round(float(snap.total_budget_usd), 6)
@@ -483,13 +459,7 @@ def build_approval_details(
     }
 
 
-def compute_approval_facts_digest(
-    goal: dict[str, Any],
-    approval: dict[str, Any],
-    snap: BudgetSnapshot,
-    *,
-    details: dict[str, Any] | None = None,
-) -> str:
+def compute_approval_facts_digest(goal: dict[str, Any], approval: dict[str, Any], snap: BudgetSnapshot, *, details: dict[str, Any] | None = None) -> str:
     """Authoritative node-alias-independent `facts_digest` for a pending approval."""
     det = details if details is not None else build_approval_details(goal, approval, snap)
     return compute_facts_digest(
@@ -520,10 +490,7 @@ def _blocker_category(goal: dict[str, Any]) -> str:
     return "blocker"
 
 
-def compute_blocker_facts_digest(
-    goal: dict[str, Any],
-    snap: BudgetSnapshot,
-) -> str:
+def compute_blocker_facts_digest(goal: dict[str, Any], snap: BudgetSnapshot) -> str:
     """Authoritative node-alias-independent `facts_digest` for a non-approval blocker Goal."""
     return compute_facts_digest(
         {
@@ -566,11 +533,7 @@ def _project_store_inbox(
         snap = store.get_budget_snapshot(gid)
         pending_aprs = store.list_approvals(gid, status="pending")
         tasks = store.list_tasks(gid)
-        latest_cp = (
-            store.get_latest_checkpoint(gid)
-            if hasattr(store, "get_latest_checkpoint")
-            else (store.list_checkpoints(gid)[-1] if store.list_checkpoints(gid) else None)
-        )
+        latest_cp = (store.get_latest_checkpoint(gid) if hasattr(store, "get_latest_checkpoint") else (store.list_checkpoints(gid)[-1] if store.list_checkpoints(gid) else None))
         repo_root_str = str(g.get("repo_root") or "")
         label = (store_label or (Path(repo_root_str).name if repo_root_str else "") or Path(store.db_path).parent.name or sid)
         spend_summary = f"${snap.total_used_usd:.2f} / ${snap.total_budget_usd:.2f}"
@@ -779,12 +742,7 @@ def _project_store_inbox(
     return {"ok": True, "summary": summary, "items": items, "running_goals": running_goals}
 
 
-def _make_transport_for_node(
-    cfg: _remote_node.NodeConfig,
-    *,
-    timeout_sec: float,
-    transport_factory: Callable[..., Any] | None,
-) -> Any:
+def _make_transport_for_node(cfg: _remote_node.NodeConfig, *, timeout_sec: float, transport_factory: Callable[..., Any] | None) -> Any:
     if transport_factory is not None:
         return transport_factory(cfg)
     return _remote_node.make_transport(cfg, timeout_sec=timeout_sec)
@@ -997,11 +955,7 @@ def _resolve_local_db_for_goal(
     if allowed_dbs is not None:
         candidates = sorted(allowed_dbs)
     else:
-        candidates = [
-            Path(entry["db_path"]).expanduser().resolve()
-            for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True)
-            if entry.get("exists")
-        ]
+        candidates = [Path(entry["db_path"]).expanduser().resolve() for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True) if entry.get("exists")]
 
     if item_store_id is not None:
         store_matches = [c for c in candidates if _store_id_for_path(c) == item_store_id]
@@ -1135,11 +1089,7 @@ def execute_hub_decision(
         try:
             cfg = _remote_node.get_node(clean_node_id, path=nodes_path)
         except RemoteNodeError as exc:
-            raise RemoteNodeError(
-                "remote_node_offline",
-                f"Remote node {clean_node_id!r} is unavailable: {exc}",
-                details={"node_id": clean_node_id, "cause": exc.code},
-            ) from exc
+            raise RemoteNodeError("remote_node_offline", f"Remote node {clean_node_id!r} is unavailable: {exc}", details={"node_id": clean_node_id, "cause": exc.code}) from exc
 
         remote_payload = {
             "item_id": forwarded_item_id,
@@ -1174,11 +1124,7 @@ def execute_hub_decision(
                 details={"node_id": clean_node_id, "cause": exc.code},
             ) from exc
         except (OSError, TimeoutError) as exc:
-            raise RemoteNodeError(
-                "remote_node_offline",
-                f"Remote node {clean_node_id!r} is offline/unreachable: {exc}",
-                details={"node_id": clean_node_id},
-            ) from exc
+            raise RemoteNodeError("remote_node_offline", f"Remote node {clean_node_id!r} is offline/unreachable: {exc}", details={"node_id": clean_node_id}) from exc
 
         out = dict(remote_resp) if isinstance(remote_resp, dict) else {"ok": True}
         out["node_id"] = clean_node_id
@@ -1252,13 +1198,7 @@ def execute_hub_decision(
             if clean_facts_digest is not None and not hmac.compare_digest(clean_facts_digest, current_facts_digest):
                 raise ConflictError("stale_decision_facts")
 
-            hstore = _host.HostStore(
-                resolved_db,
-                str(caller_host or "hub"),
-                approval_id=clean_decision_id,
-                revision=int(expected_revision),
-                idempotency_key=clean_idem,
-            )
+            hstore = _host.HostStore(resolved_db, str(caller_host or "hub"), approval_id=clean_decision_id, revision=int(expected_revision), idempotency_key=clean_idem)
             apr_res = hstore.decide_approval(
                 clean_decision_id,
                 decision=clean_decision,
@@ -1393,11 +1333,7 @@ def make_hub_server(
     def _allowed_local_db_paths() -> list[Path]:
         if pinned_local_stores is not None:
             return [p for p in pinned_local_stores if p.is_file()]
-        return [
-            Path(entry["db_path"]).expanduser().resolve()
-            for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True)
-            if entry.get("exists")
-        ]
+        return [Path(entry["db_path"]).expanduser().resolve() for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True) if entry.get("exists")]
 
     def _parse_bool_query(qs: dict[str, list[str]], key: str, default: bool) -> bool:
         vals = qs.get(key)
@@ -1589,13 +1525,7 @@ def make_hub_server(
                         raise ValueError("expected_revision must be an integer")
                     exp_rev = exp_rev_raw
                     if body.get("action") == "requeue":
-                        res = st.requeue_task(
-                            wb_goal_id,
-                            tid,
-                            expected_revision=exp_rev,
-                            reason=str(body.get("reason") or "workbench_requeue"),
-                            host="hub_workbench",
-                        )
+                        res = st.requeue_task(wb_goal_id, tid, expected_revision=exp_rev, reason=str(body.get("reason") or "workbench_requeue"), host="hub_workbench")
                     else:
                         res = st.amend_task(
                             wb_goal_id,

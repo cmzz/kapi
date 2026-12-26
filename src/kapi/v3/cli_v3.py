@@ -159,6 +159,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
 
     p_gs = sub_goal.add_parser("show", aliases=["status"], help="Inspect goal details and budget snapshot (alias: status)")
     p_gs.add_argument("--goal-id", required=True)
+    p_gs.add_argument("--brief", action="store_true", help="Compact 1-line JSON summary (phase, tasks, unread advisories, next action)")
     p_gs.add_argument("--node", default=None, help="Query authoritative status from a remote node")
     p_gs.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
     p_gs.add_argument("--db", default=argparse.SUPPRESS, help="Override SQLite goal store path")
@@ -259,6 +260,26 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gd.add_argument("--since", default=None, help="Incremental cursor (`<event_id>:<revision>`) returning delta + prefix_hash + refs")
     p_gd.set_defaults(handler=cmd_goal_digest, _cmd_path="goal digest")
 
+    p_gadv = sub_goal.add_parser("advise", help="Non-hijacking Layer-5 goal-drift advisories (info/warning/critical)")
+    sub_gadv = p_gadv.add_subparsers(dest="advise_cmd", required=True)
+    p_ga_add = sub_gadv.add_parser("add", help="Record an evidence-backed non-blocking advisory")
+    p_ga_add.add_argument("--goal-id", required=True)
+    p_ga_add.add_argument("--severity", choices=["info", "warning", "critical"], default="info")
+    p_ga_add.add_argument("--message", required=True)
+    p_ga_add.add_argument("--evidence-ref", default="", help="Required for warning/critical (e.g. file:line, URL, or check id)")
+    p_ga_add.add_argument("--source", default="advisor")
+    p_ga_add.set_defaults(handler=cmd_goal_advise_add, _cmd_path="goal advise add")
+    p_ga_ls = sub_gadv.add_parser("list", help="List advisories for a goal")
+    p_ga_ls.add_argument("--goal-id", required=True)
+    p_ga_ls.add_argument("--all", dest="include_all", action="store_true")
+    p_ga_ls.set_defaults(handler=cmd_goal_advise_list, _cmd_path="goal advise list")
+    p_ga_ack = sub_gadv.add_parser("ack", help="Acknowledge or dismiss an open advisory")
+    p_ga_ack.add_argument("--goal-id", required=True)
+    p_ga_ack.add_argument("--advisory-id", required=True)
+    p_ga_ack.add_argument("--disposition", choices=["acknowledged", "dismissed"], default="acknowledged")
+    p_ga_ack.add_argument("--note", default="")
+    p_ga_ack.set_defaults(handler=cmd_goal_advise_ack, _cmd_path="goal advise ack")
+
     p_gcst = sub_goal.add_parser("constrain", help="Manage <=500-token Working-State Constraints Ledger for a goal")
     sub_gcst = p_gcst.add_subparsers(dest="constrain_cmd", required=True)
     p_gc_add = sub_gcst.add_parser("add", help="Add an active working-state constraint (tail-injected for KV cache)")
@@ -301,6 +322,11 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_og = sub_orca.add_parser("sync-gates", help="Mirror pending Kapi approvals to Orca Decision Gates")
     p_og.add_argument("--goal-id", required=True)
     p_og.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca sync-gates")
+
+    p_obs = sub_orca.add_parser("bot-setup", help="Emit Orca Bot Layer-5 Advisor setup commands wired to `kapi mcp --readonly`")
+    p_obs.add_argument("--name", default="kapi-advisor", help="Orca Bot name (default: kapi-advisor)")
+    p_obs.add_argument("--agent", default="codex", help="Advisor agent engine (default: codex)")
+    p_obs.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca bot-setup")
 
     p_oa = sub_orca.add_parser("abandon", help="Explicitly fence an Orca dispatch without claiming process exit")
     p_oa.add_argument("--goal-id", required=True)
@@ -565,7 +591,12 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_ts.add_argument("--input-tokens", type=int, default=None, help="Optional host-measured input tokens")
     p_ts.add_argument("--output-tokens", type=int, default=None, help="Optional host-measured output tokens")
     p_ts.add_argument("--actual-usd", type=float, default=None, help="Optional host-measured USD spend")
+    p_ts.add_argument("--auto-finalize", action="store_true", help="Automatically run final verification when the last code task promotes")
     p_ts.set_defaults(handler=cmd_task_submit, _cmd_path="task submit")
+
+    p_tf = sub_task.add_parser("finalize", help="Run final clean-checkout Oracle + cross-vendor review for a host-native goal")
+    p_tf.add_argument("--goal-id", required=True)
+    p_tf.set_defaults(handler=cmd_task_finalize, _cmd_path="task finalize")
 
     p_ta = sub_task.add_parser("abort", help="Abort an in-flight host-native attempt and clean up scratch + worktree")
     p_ta.add_argument("--goal-id", required=True)
@@ -759,6 +790,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_mcp.add_argument("--db", default=None, help="Default SQLite goal store path")
     p_mcp.add_argument("--registry", default=None, help="Override ~/.kapi/hub.toml path")
     p_mcp.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
+    p_mcp.add_argument("--readonly", action="store_true", help="Advisor read-only mode (exposes kapi_goal_advise, forbids kapi_task_submit)")
     p_mcp.set_defaults(handler=cmd_mcp, _cmd_path="mcp")
 
 
@@ -984,6 +1016,39 @@ def cmd_goal_show(args: argparse.Namespace) -> None:
         return
     try:
         store = _store_from_args(args)
+        if getattr(args, "brief", False):
+            from . import host_driver as _hd
+
+            goal = store.get_goal(args.goal_id)
+            tasks = store.list_tasks(args.goal_id)
+            t_counts: dict[str, int] = {}
+            for t in tasks:
+                st = str(t.get("status") or "unknown")
+                t_counts[st] = t_counts.get(st, 0) + 1
+            open_advs = store.list_advisories(args.goal_id, open_only=True)
+            ready = _hd.list_ready_tasks(store, args.goal_id)
+            rem = ready.get("remediation_guidance")
+            next_act = (
+                "run_final" if ready.get("ready_for_final") else (
+                    "remediate" if rem else (
+                        "work_tasks" if ready.get("selectable_tasks") else goal["phase"]
+                    )
+                )
+            )
+            _io.emit({
+                "ok": True,
+                "goal_id": args.goal_id,
+                "title": goal.get("title"),
+                "phase": goal["phase"],
+                "blocked_code": goal.get("blocked_code"),
+                "revision": goal["revision"],
+                "tasks": t_counts,
+                "unread_advisories": open_advs,
+                "next_action": next_act,
+                **({"finalize_command": ready["finalize_command"]} if ready.get("finalize_command") else {}),
+                **({"remediation_guidance": rem} if rem else {}),
+            })
+            return
         data = _digest.build_digest_data(store, args.goal_id)
         store.viewed(args.goal_id, "show")
         _io.emit({"ok": True, **data})
@@ -1180,6 +1245,28 @@ def cmd_goal_orca(args: argparse.Namespace) -> None:
     try:
         from . import orca_worker
 
+        if args.orca_cmd == "bot-setup":
+            import shlex
+
+            bname = str(getattr(args, "name", "kapi-advisor") or "kapi-advisor")
+            bagent = str(getattr(args, "agent", "codex") or "codex")
+            _io.emit({
+                "ok": True,
+                "bot_name": bname,
+                "mcp_command": "kapi mcp --readonly",
+                "commands": [
+                    (
+                        f"orca bot create --offer --name {shlex.quote(bname)} --agent {shlex.quote(bagent)} "
+                        f"--purpose 'Watch active Kapi goals for Layer-5 goal drift and surface graded non-blocking advice' "
+                        f"--watches 'Kapi goals, final reviews, and workspace blockers via kapi mcp --readonly' "
+                        f"--does 'Record evidence-backed advisories via kapi_goal_advise without hijacking main sessions' "
+                        f"--reports 'Post concise alerts to owner DM via orca bot post when human approval or remediation is needed'"
+                    ),
+                    f"orca bot tools add 'kapi mcp --readonly' --name kapi-readonly --bot {shlex.quote(bname)}",
+                ],
+                "security_policy": "Read-only advisor only: kapi_task_submit and human approvals remain strictly outside bot authority.",
+            })
+            return
         store = _store_from_args(args)
         if args.orca_cmd == "status":
             store.get_goal(args.goal_id)
@@ -1242,6 +1329,45 @@ def cmd_goal_digest(args: argparse.Namespace) -> None:
             _io.emit({"ok": True, **_digest.build_incremental_digest(store, args.goal_id)})
     except NotFoundError as exc:
         _io.emit_error("not_found", str(exc), exit_code=1)
+
+
+def cmd_goal_advise_add(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        rec = store.add_advisory(
+            args.goal_id,
+            severity=args.severity,
+            message=args.message,
+            evidence_ref=args.evidence_ref,
+            source=args.source,
+        )
+        _io.emit({"ok": True, "advisory": rec})
+    except (NotFoundError, ValueError) as exc:
+        _io.emit_error("advise_add_failed", str(exc), exit_code=1)
+
+
+def cmd_goal_advise_list(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        store.get_goal(args.goal_id)
+        items = store.list_advisories(args.goal_id, open_only=not getattr(args, "include_all", False))
+        _io.emit({"ok": True, "goal_id": args.goal_id, "advisories": items})
+    except NotFoundError as exc:
+        _io.emit_error("not_found", str(exc), exit_code=1)
+
+
+def cmd_goal_advise_ack(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        rec = store.ack_advisory(
+            args.goal_id,
+            args.advisory_id,
+            disposition=args.disposition,
+            note=args.note,
+        )
+        _io.emit({"ok": True, "advisory": rec})
+    except (NotFoundError, KeyError, ValueError) as exc:
+        _io.emit_error("advise_ack_failed", str(exc), exit_code=1)
 
 
 def cmd_goal_constrain_add(args: argparse.Namespace) -> None:
@@ -1783,11 +1909,29 @@ def cmd_task_submit(args: argparse.Namespace) -> None:
             output_tokens=getattr(args, "output_tokens", None),
             actual_usd=getattr(args, "actual_usd", None),
         )
+        if res.get("ok") and getattr(args, "auto_finalize", False) and res.get("ready_for_final"):
+            res["final_result"] = _hd.finalize_goal(store, args.goal_id)
+            if not res["final_result"].get("ok"):
+                res["ok"] = False
+                res["remediation_guidance"] = res["final_result"].get("remediation_guidance")
         _io.emit(res)
         if not res.get("ok"):
             sys.exit(1)
     except Exception as exc:
         _io.emit_error("task_submit_failed", str(exc), exit_code=1)
+
+
+def cmd_task_finalize(args: argparse.Namespace) -> None:
+    from . import host_driver as _hd
+
+    try:
+        store = _store_from_args(args)
+        res = _hd.finalize_goal(store, args.goal_id)
+        _io.emit(res)
+        if not res.get("ok"):
+            sys.exit(1)
+    except Exception as exc:
+        _io.emit_error("task_finalize_failed", str(exc), exit_code=1)
 
 
 def cmd_task_abort(args: argparse.Namespace) -> None:
@@ -2307,6 +2451,11 @@ def cmd_mcp(args: argparse.Namespace) -> None:
     db_path = Path(args.db).expanduser() if getattr(args, "db", None) else None
     reg_path = Path(args.registry).expanduser() if getattr(args, "registry", None) else None
     nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
-    rc = _mcp_server.serve_stdio(db_path=db_path, registry_path=reg_path, nodes_path=nodes_path)
+    rc = _mcp_server.serve_stdio(
+        db_path=db_path,
+        registry_path=reg_path,
+        nodes_path=nodes_path,
+        readonly=bool(getattr(args, "readonly", False)),
+    )
     if rc:
         raise SystemExit(rc)

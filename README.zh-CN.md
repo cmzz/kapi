@@ -2,17 +2,17 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.3
+# Kapi v2.4
 
-**不要替代你的编程 Agent，站在所有 Agent 之上的零信任高速工程质量控制面。**
+**不要替代你的编程 Agent，站在所有 Agent 之上的零信任高速闭环工程控制面。**
 
-Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层由 Kapi 提供：**一键零信任快车道门禁（`kapi gate`）**、**Stage/Final 两级分层验收（`tier = "stage" | "final"` + `--auto-deps` CoW 依赖缓存）**、**按章节批处理热会话任务（`--batch-by-section`）**、盲评规格、干净检出独立验收、异源只读复审、串行合并队列、双向 IDE 自动发现（`kapi doctor --wire` + `kapi mcp`）、联邦人工决策中心与 0-Token 确定性检查棘轮。
+Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层由 Kapi 提供：**一键零信任快车道门禁（`kapi gate`）**、**全量累计终审与 Host-Native 终验修复闭环（`kapi task finalize`）**、**Monorepo 子包依赖缓存与确定性 `[[prepare]]` 代码生成**、**不劫持主流程的 Layer-5 参谋队列（`kapi goal advise` + `kapi mcp --readonly` + Orca Bot 接入）**、盲评规格、干净检出独立验收、串行合并队列与 0-Token 确定性检查棘轮。
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.3.0"><img src="https://img.shields.io/badge/version-2.3.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.4.0"><img src="https://img.shields.io/badge/version-2.4.0-2563eb" alt="Version"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
-  <a href="#v20-架构大变革核心瘦身与-meta-harness-升级"><img src="https://img.shields.io/badge/核心源码瘦身--41.1%25%20LOC-7c3aed" alt="-41.1% LOC"></a>
+  <a href="#v20-架构大变革核心瘦身与-meta-harness-升级"><img src="https://img.shields.io/badge/核心源码瘦身--42.1%25%20LOC-7c3aed" alt="-42.1% LOC"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a" alt="License"></a>
@@ -20,11 +20,11 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 
 <p>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作">协作分工与 1+1&gt;2</a> &nbsp;&nbsp;
+  <a href="#v24-闭环与-layer-5-参谋版核心升级">v2.4 闭环与参谋</a> &nbsp;&nbsp;
   <a href="#v23-极速版the-velocity-release核心升级">v2.3 极速提速</a> &nbsp;&nbsp;
   <a href="#v20-架构大变革核心瘦身与-meta-harness-升级">v2.0 架构瘦身</a> &nbsp;&nbsp;
   <a href="#60-秒零密钥体验">60 秒演示</a> &nbsp;&nbsp;
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面">双模式与决策中心</a> &nbsp;&nbsp;
-  <a href="#完整原生支持-orca-与多仓工作区">Orca 与多仓</a> &nbsp;&nbsp;
   <a href="README.md">English</a>
 </p>
 
@@ -49,8 +49,8 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
       <sub>统一 <code>kapi hub</code> / <code>kapi inbox</code> 汇聚多机与多宿主审批，支持单任务局部阻断、<code>&lt;= 500</code> Token <code>kapi goal constrain</code> 与 5 工具 <code>kapi mcp</code>。</sub>
     </td>
     <td align="left" width="25%" valign="top">
-      <b>永久瘦身 41% + 0-Token 棘轮</b><br>
-      <sub>源码从 <code>101.7k</code> 精简至 <code>59.9k</code> LOC（<code>R-KAPI-4</code> 永久锁死），内置 7 大三仓验证模式、<code>kapi checks</code> 与 <code>kapi bench</code>。</sub>
+      <b>永久瘦身 42% + 0-Token 棘轮</b><br>
+      <sub>源码从 <code>101.7k</code> 精简至 <code>58.9k</code> LOC（<code>R-KAPI-4</code> 永久锁死），内置 7 大三仓验证模式、<code>kapi checks</code> 与 <code>kapi bench</code>。</sub>
     </td>
   </tr>
 </table>
@@ -122,6 +122,17 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 | --- | :---: | --- |
 | **中大型功能、多文件/多仓重构、多路并行开发、强质量红线或无人值守过夜交付** | **显著 `1 + 1 > 2`** | 既完整吃到 Claude/AGY/Codex 原生编码速度与 UI，又叠加了它们天生缺失的「零信任独立验收、隔离并行无冲突合入、跨厂商抓真 Bug、抗重启续跑、统一决策中心与 0-Token 永久防回归」。 |
 | **5 分钟一次性小脚本、单文件改文案、纯主观探索性草图** | **直接裸用原客户端更快** | 没有合入冲突风险或可自动化验收契约时，隔离 Worktree + 干净检出 Oracle 反而是额外摩擦。 |
+
+---
+
+## v2.4 闭环与 Layer-5 参谋版核心升级
+
+基于 14 个真实生产 SQLite 目标库的实证复盘，**Kapi v2.4.0** 彻底闭合 `host_native` 终验修复链路、补齐 Monorepo / Codegen 验收短板，并上线面向 `orca bot` 的不劫持 Layer-5 参谋平面：
+
+- **全量累计终审 Diff 基线**：最终阶段的跨厂商只读复审与无工具自审现按目标初始 `contract.base_sha` 对齐全部已晋升提交，彻底修复多提交目标终审时 `base_commit == candidate_commit` 零 diff 漏审盲区。
+- **完整 `host_native` 终验与修复闭环（`kapi task finalize`）**：`kapi task next` 在必选任务完成后立即标出 `ready_for_final`（优先于可选任务）；`kapi task finalize --goal-id <id>`（或 `kapi task submit --auto-finalize`）在 `final_only` 守卫下只跑终验与异源复审、绝不误派编码任务；终审驳回耗尽后原子转入 `needs_human(final_review_remediation_required)`，并在 `active` / `needs_human` / `paused` 状态下无缝允许追加修复任务直至 `verified`。
+- **Monorepo `[deps]` 子包工作区 + 确定性 `[[prepare]]` 代码生成**：`.kapi/verify.toml` 新增 `workspaces = ["server", "web"]`（`--auto-deps` 自动探测）与无 Shell `[[prepare]]` 预处理步骤（如 `prisma generate`），运行结束在 `finally:` 自动清理新生成未跟踪产物避免误报防篡改，失败精确归类为 `infra_blocked:infra_prereq_missing`。
+- **不劫持主流程的 Layer-5 参谋平面（`kapi goal advise` · `--brief` · `kapi mcp --readonly` · `kapi goal orca bot-setup`）**：旁路参谋或 Orca Bot 通过 `kapi mcp --readonly` 只读观测（严格禁用 `kapi_task_submit`），写入分级 `info`/`warning`/`critical` 建议（中高优先级强制绑定 `evidence_ref`）；仅在主会话任务边界（`kapi task next` / `kapi goal status --brief`）单行浮现，绝不篡改契约、审批或预算。
 
 ---
 

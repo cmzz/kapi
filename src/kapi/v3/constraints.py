@@ -235,3 +235,139 @@ def render_constraints_tail(
         "truncated": True,
         "digest": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
     }
+
+
+# ============================================================
+# Non-Hijacking Graded Advisory Ledger (v2.4.0 — Layer-5 Drift)
+# ============================================================
+
+_VALID_ADVISORY_SEVERITIES = ("info", "warning", "critical")
+_VALID_ADVISORY_DISPOSITIONS = ("open", "acknowledged", "dismissed")
+
+_GOAL_ADVISORIES_DDL = """
+CREATE TABLE IF NOT EXISTS goal_advisories (
+    advisory_id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'advisor',
+    message TEXT NOT NULL,
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    disposition TEXT NOT NULL DEFAULT 'open',
+    disposition_note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_advisories_goal_disp
+    ON goal_advisories(goal_id, disposition, created_at ASC);
+"""
+
+
+def ensure_advisories_table(conn: sqlite3.Connection) -> None:
+    """Create lazy goal_advisories table without touching DDL_31 SHA-256."""
+    for stmt in _GOAL_ADVISORIES_DDL.split(";"):
+        s = stmt.strip()
+        if s:
+            conn.execute(s)
+
+
+def _has_advisories_table(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_advisories'").fetchone()
+        is not None
+    )
+
+
+def add_advisory(
+    conn: sqlite3.Connection,
+    *,
+    goal_id: str,
+    severity: str,
+    message: str,
+    evidence_ref: str = "",
+    source: str = "advisor",
+) -> dict[str, Any]:
+    """Record a non-blocking, evidence-backed Layer-5 observation (never mutates contracts/approvals)."""
+    sev = str(severity or "info").strip().lower()
+    if sev not in _VALID_ADVISORY_SEVERITIES:
+        raise ValueError(f"invalid_advisory_severity:{sev!r}")
+    clean_msg = " ".join((message or "").split()).strip()
+    if not clean_msg or len(clean_msg) > 1000:
+        raise ValueError("advisory message must be 1..1000 chars")
+    clean_ref = " ".join((evidence_ref or "").split()).strip()[:300]
+    if sev in ("warning", "critical") and not clean_ref:
+        raise ValueError(f"advisory_evidence_ref_required_for_{sev}")
+    clean_src = " ".join((source or "advisor").split()).strip()[:80] or "advisor"
+    ensure_advisories_table(conn)
+    now = time.time()
+    aid = f"adv-{uuid.uuid4().hex[:10]}"
+    conn.execute(
+        """
+        INSERT INTO goal_advisories (
+            advisory_id, goal_id, severity, source, message, evidence_ref,
+            disposition, disposition_note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', '', ?, ?)
+        """,
+        (aid, goal_id, sev, clean_src, clean_msg, clean_ref, now, now),
+    )
+    return {
+        "advisory_id": aid,
+        "goal_id": goal_id,
+        "severity": sev,
+        "source": clean_src,
+        "message": clean_msg,
+        "evidence_ref": clean_ref,
+        "disposition": "open",
+        "disposition_note": "",
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def list_advisories(
+    conn: sqlite3.Connection,
+    goal_id: str,
+    *,
+    open_only: bool = False,
+) -> list[dict[str, Any]]:
+    if not _has_advisories_table(conn):
+        return []
+    q = (
+        "SELECT * FROM goal_advisories WHERE goal_id = ? AND disposition = 'open' ORDER BY created_at ASC, rowid ASC"
+        if open_only
+        else "SELECT * FROM goal_advisories WHERE goal_id = ? ORDER BY created_at ASC, rowid ASC"
+    )
+    cols = [
+        "advisory_id", "goal_id", "severity", "source", "message",
+        "evidence_ref", "disposition", "disposition_note", "created_at", "updated_at",
+    ]
+    return [dict(r) if isinstance(r, sqlite3.Row) else dict(zip(cols, r)) for r in conn.execute(q, (goal_id,)).fetchall()]
+
+
+def ack_advisory(
+    conn: sqlite3.Connection,
+    *,
+    goal_id: str,
+    advisory_id: str,
+    disposition: str = "acknowledged",
+    note: str = "",
+) -> dict[str, Any]:
+    disp = str(disposition or "acknowledged").strip().lower()
+    if disp not in ("acknowledged", "dismissed"):
+        raise ValueError(f"invalid_advisory_disposition:{disp!r}")
+    ensure_advisories_table(conn)
+    now = time.time()
+    cur = conn.execute(
+        "UPDATE goal_advisories SET disposition = ?, disposition_note = ?, updated_at = ? "
+        "WHERE advisory_id = ? AND goal_id = ? AND disposition = 'open'",
+        (disp, (note or "").strip()[:400], now, advisory_id, goal_id),
+    )
+    if cur.rowcount == 0:
+        row = conn.execute(
+            "SELECT disposition FROM goal_advisories WHERE advisory_id = ? AND goal_id = ?",
+            (advisory_id, goal_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"advisory not found: {advisory_id}")
+        raise ValueError(f"advisory_already_{row[0]}:{advisory_id}")
+    row = conn.execute("SELECT * FROM goal_advisories WHERE advisory_id = ?", (advisory_id,)).fetchone()
+    return dict(row) if isinstance(row, sqlite3.Row) else {"advisory_id": advisory_id, "disposition": disp}

@@ -60,10 +60,7 @@ AGG_DIRNAME = "aggregates"
 #
 # 新增一个 emit kind 时（无论落在哪个模块），MUST 在此登记其字段契约，否则结构测试 fail。
 EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
-    "phase.exit": frozenset({
-        "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
-        "phase", "status", "duration_ms", "outcome_reason", "pointer",
-    }),
+    "phase.exit": frozenset({"proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id", "phase", "status", "duration_ms", "outcome_reason", "pointer"}),
     "review.round": frozenset({
         "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
         "phase", "round", "status", "duration_ms", "verdict", "blocking_count",
@@ -129,10 +126,7 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
     # 写入成功"，不得被误当作一次已完整观测的 budget-exhausted。
     # round-7 review 修复 F1：cumulative_ms/budget_ms 为可选补充字段（可能为
     # None——即便主记录写入失败也尽量携带累计值/预算值，便于事后排查）。
-    "phase.budget_gate_telemetry_failed": frozenset({
-        "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
-        "phase", "error", "cumulative_ms", "budget_ms",
-    }),
+    "phase.budget_gate_telemetry_failed": frozenset({"proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id", "phase", "error", "cumulative_ms", "budget_ms"}),
     # Project Check Ratchet（change: project-check-ratchet）：项目级确定性检查生命周期事件
     "check.proposed": frozenset({"proj_key", "check_id", "layer", "engine", "category"}),
     "check.proven": frozenset({"proj_key", "check_id", "layer", "engine", "proof_mode", "passed", "median_ms"}),
@@ -377,10 +371,7 @@ def _spec_attributable_rate(counts: dict[str, int]) -> float | None:
     return round(numerator / denominator, 4)
 
 
-def aggregate(
-    events: Iterable[dict],
-    by: str,
-) -> dict:
+def aggregate(events: Iterable[dict], by: str) -> dict:
     """按维度聚合事件。返回 {key: stats} 字典。
 
     by ∈ {phase, change, week}。
@@ -593,10 +584,7 @@ _CAGE_DEFS: list[dict] = [
 CAGE_MIN_RUNS_THRESHOLD = 5
 
 
-def cage_stats(
-    events: Iterable[dict],
-    since_dt: "datetime | None" = None,
-) -> dict:
+def cage_stats(events: Iterable[dict], since_dt: "datetime | None" = None) -> dict:
     """统计各硬轨跨 run 触发次数。
 
     返回结构::
@@ -795,11 +783,7 @@ def cli_agg(args: argparse.Namespace) -> None:
             _ensure_dirs()
             target = aggregates_dir() / f"by-{by}.json"
             try:
-                target.write_text(
-                    json.dumps({"generated_at": _now_iso(), "since": args.since, "data": agg}, ensure_ascii=False, indent=2)
-                    + "\n",
-                    encoding="utf-8",
-                )
+                target.write_text(json.dumps({"generated_at": _now_iso(), "since": args.since, "data": agg}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 out["by"][by + "_path"] = str(target)
             except OSError as e:
                 _io.warn(f"aggregates 写入失败 {target}: {e}")
@@ -994,13 +978,7 @@ def emit_review_round(
         "spec_attribution_counts": spec_attribution_counts,
         "adversarial_pass_ran": adversarial_pass_ran,
         "adversarial_blocking_count": adversarial_blocking_count,
-        "pointer": _build_pointer(
-            state_json=state_json,
-            run_events=run_events,
-            per_change_events=base_p / "events.jsonl",
-            review_json=review_json,
-            focus_md=focus_md,
-        ),
+        "pointer": _build_pointer(state_json=state_json, run_events=run_events, per_change_events=base_p / "events.jsonl", review_json=review_json, focus_md=focus_md),
     }
     emit_event(record)
 

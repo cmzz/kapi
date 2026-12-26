@@ -94,6 +94,7 @@ def _resolve_gate_verify_config(
                 checks=cfg.checks,
                 preflight_requires_bin=cfg.preflight_requires_bin,
                 preflight_checks=cfg.preflight_checks,
+                prepare_checks=cfg.prepare_checks,
                 protected_paths=cfg.protected_paths,
                 detected_stack=cfg.detected_stack,
                 deps=detected_deps,

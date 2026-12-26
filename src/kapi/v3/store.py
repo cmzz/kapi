@@ -1121,8 +1121,15 @@ class KapiStore:
                 )
             if self._pending_approval(conn, goal_id):
                 raise ConflictError("pending_human_approval_blocks_remediation")
-            allowed_blocked = (None, "", "planner_unavailable", "final_review_remediation_required", "final_rejected")
-            if grow["phase"] == "needs_human":
+            allowed_blocked = (
+                None,
+                "",
+                "manual_pause",
+                "planner_unavailable",
+                "final_review_remediation_required",
+                "final_rejected",
+            )
+            if grow["phase"] in ("needs_human", "paused"):
                 if grow["blocked_code"] not in allowed_blocked:
                     raise ConflictError(
                         f"cannot add remediation while blocked on {grow['blocked_code']!r}"
@@ -1687,6 +1694,78 @@ class KapiStore:
 
         with self._ro() as conn:
             return _constraints.list_constraints(conn, goal_id, active_only=active_only)
+
+    def is_final_pending(self, goal_id: str) -> bool:
+        """Read-only check matching `policy.schedule_final` eligibility (excludes obsolete/optional)."""
+        with self._ro() as conn:
+            g = conn.execute("SELECT * FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            if g is None or g["phase"] != "active" or g["wait_kind"] or not g["contract_json"] or not g["start_key"]:
+                return False
+            if self._pending_approval(conn, goal_id):
+                return False
+            if conn.execute(
+                "SELECT 1 FROM attempts WHERE goal_id = ? AND status IN ('reserved','running','committed','verifying')",
+                (goal_id,),
+            ).fetchone():
+                return False
+            return bool(policy.final_pending(conn, goal_id))
+
+    def add_advisory(
+        self,
+        goal_id: str,
+        *,
+        severity: str,
+        message: str,
+        evidence_ref: str = "",
+        source: str = "advisor",
+    ) -> dict[str, Any]:
+        """Record a non-blocking Layer-5 observation (never alters contracts, tasks, or approvals)."""
+        from . import constraints as _constraints
+
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            rec = _constraints.add_advisory(
+                conn, goal_id=goal_id, severity=severity, message=message, evidence_ref=evidence_ref, source=source
+            )
+            self._append_event(
+                conn,
+                goal_id,
+                "goal.advisory_added",
+                {"advisory_id": rec["advisory_id"], "severity": rec["severity"], "source": rec["source"]},
+            )
+            return rec
+
+    def list_advisories(self, goal_id: str, *, open_only: bool = False) -> list[dict[str, Any]]:
+        """Read-only advisory listing (never acquires write lock or runs DDL)."""
+        from . import constraints as _constraints
+
+        with self._ro() as conn:
+            return _constraints.list_advisories(conn, goal_id, open_only=open_only)
+
+    def ack_advisory(
+        self,
+        goal_id: str,
+        advisory_id: str,
+        *,
+        disposition: str = "acknowledged",
+        note: str = "",
+    ) -> dict[str, Any]:
+        from . import constraints as _constraints
+
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            rec = _constraints.ack_advisory(
+                conn, goal_id=goal_id, advisory_id=advisory_id, disposition=disposition, note=note
+            )
+            self._append_event(
+                conn,
+                goal_id,
+                "goal.advisory_acked",
+                {"advisory_id": advisory_id, "disposition": rec["disposition"]},
+            )
+            return rec
 
     def park_goal_quota_wait(
         self,
@@ -3078,12 +3157,15 @@ class KapiStore:
                         if (passed and metric_value is None)
                         else ("metric_regressed" if passed else "oracle_rejected")
                     )
+                    next_retry = int(trow["retry_count"]) + 1
+                    task_status = "pending" if next_retry < int(trow["max_retries"]) else "failed"
                     new_streak = int(grow["no_progress_streak"]) + int(not is_final)
                     new_rounds = int(grow["rounds_completed"]) + int(not is_final)
                     new_phase = grow["phase"]
                     rev_bump = 0
                     blocked_code = grow["blocked_code"]
                     blocked_msg = grow["blocked_message"]
+                    create_escalation_approval = False
                     if new_streak >= int(grow["max_no_progress_rounds"]):
                         new_phase = "needs_human"
                         rev_bump = 1
@@ -3091,11 +3173,34 @@ class KapiStore:
                         blocked_msg = (
                             f"Reached {new_streak} consecutive rounds without Oracle-verified progress."
                         )
+                        create_escalation_approval = True
                     elif new_rounds >= int(grow["max_rounds"]):
                         new_phase = "needs_human"
                         rev_bump = 1
                         blocked_code = "max_rounds"
                         blocked_msg = f"Reached max_rounds={grow['max_rounds']}."
+                        create_escalation_approval = True
+                    elif (
+                        is_final
+                        and task_status == "failed"
+                        and new_phase == "active"
+                        and not grow["planner_profile"]
+                        and conn.execute(
+                            "SELECT 1 FROM attempts WHERE goal_id = ? AND external_kind = 'host_native' LIMIT 1",
+                            (goal_id,),
+                        ).fetchone()
+                        is not None
+                    ):
+                        # Host-native final rejection must immediately enter actionable remediation
+                        # state (without inserting a generic blocking approval that forbids add-remediation).
+                        new_phase = "needs_human"
+                        rev_bump = 1
+                        blocked_code = "final_review_remediation_required"
+                        blocked_msg = (
+                            f"Final verification rejected ({reason}); attach remediation via "
+                            f"`kapi task add-remediation --goal-id {goal_id} --from-attempt {attempt_id} "
+                            f"--subject '<fix>' --description '<plan>'`"
+                        )
 
                     conn.execute(
                         """
@@ -3107,7 +3212,7 @@ class KapiStore:
                         """,
                         (new_streak, new_rounds, new_phase, rev_bump, blocked_code, blocked_msg, now, goal_id),
                     )
-                    if new_phase == "needs_human":
+                    if create_escalation_approval:
                         conn.execute(
                             """
                             INSERT INTO human_approvals (
@@ -3131,8 +3236,6 @@ class KapiStore:
                         """,
                         (json.dumps(receipt, ensure_ascii=True), reason, now, attempt_id),
                     )
-                    next_retry = int(trow["retry_count"]) + 1
-                    task_status = "pending" if next_retry < int(trow["max_retries"]) else "failed"
                     conn.execute(
                         """
                         UPDATE tasks
