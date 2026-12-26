@@ -937,8 +937,7 @@ def test_live_kapi_http_transport_full_lifecycle(tmp_path: Path, monkeypatch: py
 # ---------------------------------------------------------------------------
 
 
-def test_p0_1_orca_paired_async_lifecycle_and_finally_close(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("shutil.which", lambda b: "/usr/local/bin/orca" if b == "orca" else None)
+def test_p0_1_orca_paired_async_lifecycle_and_finally_close() -> None:
     node = NodeConfig(
         name="mini-orca-p0",
         transport="orca_paired",
@@ -987,7 +986,7 @@ def test_p0_1_orca_paired_async_lifecycle_and_finally_close(monkeypatch: pytest.
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
         raise AssertionError(f"Unexpected command: {cmd}")
 
-    tx = OrcaPairedTransport(node, runner=ok_runner)
+    tx = OrcaPairedTransport(node, runner=ok_runner, orca_bin="orca")
     res = tx.probe({"repo_root": "/tmp/demo"})
     assert res["ready"] is True
     assert [c[:3] for c in calls] == [
@@ -1023,7 +1022,7 @@ def test_p0_1_orca_paired_async_lifecycle_and_finally_close(monkeypatch: pytest.
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
         raise AssertionError(f"Unexpected command: {cmd}")
 
-    tx_fail = OrcaPairedTransport(node, runner=fail_wait_runner)
+    tx_fail = OrcaPairedTransport(node, runner=fail_wait_runner, orca_bin="orca")
     with pytest.raises(RemoteNodeError):
         tx_fail.probe({"repo_root": "/tmp/demo"})
     assert any(c[:3] == ["orca", "terminal", "close"] and "term-leak-check" in c for c in fail_calls)
