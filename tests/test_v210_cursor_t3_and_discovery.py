@@ -34,9 +34,23 @@ def _git(repo: Path, *args: str) -> None:
 
 
 def test_step0_verifier_and_worker_zero_pollution_isolation(tmp_path: Path) -> None:
-    # 1. Codex Verifier disables kapi MCP & kapi@kapi plugin even with KAPI_CODEX_KEEP_MCP=1
-    v_flags = _engines.codex_disable_mcp_args(env={"KAPI_CODEX_KEEP_MCP": "1"}, allow_env_allowlist=False)
-    assert "features.apps=false" in v_flags
+    # 1. Codex Verifier disables kapi@kapi plugin even with KAPI_CODEX_KEEP_MCP=1,
+    #    and only emits mcp_servers.kapi.enabled=false when [mcp_servers.kapi] exists in config.toml
+    empty_home = tmp_path / "empty_codex_home"
+    empty_home.mkdir()
+    v_flags_empty = _engines.codex_disable_mcp_args(
+        env={"CODEX_HOME": str(empty_home), "KAPI_CODEX_KEEP_MCP": "1"}, allow_env_allowlist=False
+    )
+    assert "features.apps=false" in v_flags_empty
+    assert 'plugins."kapi@kapi".enabled=false' in v_flags_empty
+    assert "mcp_servers.kapi.enabled=false" not in v_flags_empty
+
+    cfg_home = tmp_path / "cfg_codex_home"
+    cfg_home.mkdir()
+    (cfg_home / "config.toml").write_text('[mcp_servers.kapi]\ncommand = "kapi"\nargs = ["mcp"]\n', encoding="utf-8")
+    v_flags = _engines.codex_disable_mcp_args(
+        env={"CODEX_HOME": str(cfg_home), "KAPI_CODEX_KEEP_MCP": "1"}, allow_env_allowlist=False
+    )
     assert "mcp_servers.kapi.enabled=false" in v_flags
     assert 'plugins."kapi@kapi".enabled=false' in v_flags
 

@@ -108,8 +108,10 @@ def codex_disable_mcp_args(
     allowed_mcp = {item.strip() for item in allow_raw.split(",") if item.strip()} if allow_raw else set()
     args: list[str] = ["-c", "features.apps=false"]
     if not allow_env_allowlist:
-        # Step-0 Verifier isolation: never load Kapi's own MCP server or plugin inside a read-only Verifier.
-        args.extend(["-c", "mcp_servers.kapi.enabled=false", "-c", 'plugins."kapi@kapi".enabled=false'])
+        # Step-0 Verifier isolation: disable the kapi@kapi plugin (and its bundled .mcp.json).
+        # Never synthesize mcp_servers.kapi.enabled=false unless [mcp_servers.kapi] exists in config.toml
+        # (codex-cli 0.179+ rejects a transport-less mcp_servers.<name> stub table on startup).
+        args.extend(["-c", 'plugins."kapi@kapi".enabled=false'])
     codex_home = (src.get("CODEX_HOME") or "").strip()
     cfg_path = (Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")) / "config.toml"
     if not cfg_path.is_file():
@@ -124,7 +126,6 @@ def codex_disable_mcp_args(
             if (
                 isinstance(name, str)
                 and name
-                and (allow_env_allowlist or name != "kapi")
                 and name not in allowed_mcp
                 and "." not in name
                 and not any(ch.isspace() or ch in "=\"'" for ch in name)
