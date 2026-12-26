@@ -161,7 +161,7 @@ def _run_local_attempt_worker(
         if _daemon._dispatch_accepts_kw(dispatch_fn, "scratch_dir"):
             dispatch_kwargs["scratch_dir"] = scratch_dir
         if warm_sid and _daemon._dispatch_accepts_kw(dispatch_fn, "resume_session_id"):
-            if (gen_profile.adapter == "cli" and _router._protocol(gen_profile) in ("claude", "codex", "agy", "mcode")) or getattr(dispatch_fn, "func", dispatch_fn) is not _router.dispatch_profile:
+            if (gen_profile.adapter == "cli" and _router._protocol(gen_profile) in ("claude", "codex", "agy", "cursor", "t3", "mcode")) or getattr(dispatch_fn, "func", dispatch_fn) is not _router.dispatch_profile:
                 dispatch_kwargs["resume_session_id"] = warm_sid
                 exec_strategy = warm_strategy
         if _daemon._dispatch_accepts_kw(dispatch_fn, "retry_strategy"):

@@ -60,25 +60,63 @@ if [ "$SKIP_PLUGINS" -eq 0 ]; then
     SRC_DIR="$TMP_CLONE"
   fi
 
+  SYNCED=()
+  WARNED=()
+
   if command -v claude >/dev/null 2>&1; then
-    echo "==> Claude Code detected — registering plugin..."
-    run claude plugin marketplace add "$SRC_DIR" || true
-    run claude plugin install kapi@kapi --scope user || true
+    echo "==> Claude Code detected — registering plugin (with embedded kapi mcp)..."
+    if run claude plugin marketplace add "$SRC_DIR" && run claude plugin install kapi@kapi --scope user; then
+      SYNCED+=("claude")
+    else
+      WARNED+=("claude")
+    fi
   fi
 
   if command -v codex >/dev/null 2>&1; then
-    echo "==> Codex CLI detected — registering plugin..."
-    run codex plugin marketplace add "$SRC_DIR" || true
-    run codex plugin add kapi@kapi || true
+    echo "==> Codex CLI detected — registering plugin (with embedded kapi mcp)..."
+    if run codex plugin marketplace add "$SRC_DIR" && run codex plugin add kapi@kapi; then
+      SYNCED+=("codex")
+    else
+      WARNED+=("codex")
+    fi
   fi
 
   if command -v agy >/dev/null 2>&1; then
-    echo "==> Antigravity (agy) detected — building & installing goal plugin..."
+    echo "==> Antigravity (agy) detected — building & installing plugin (skills + mcp + rules)..."
     AGY_DIR="${HOME}/.kapi/plugins/agy-kapi-goal"
     run mkdir -p "${HOME}/.kapi/plugins"
-    run python3 "$SRC_DIR/scripts/build_goal_plugin.py" --out "$AGY_DIR" --force
-    run agy plugin install "$AGY_DIR" || true
+    if run python3 "$SRC_DIR/scripts/build_goal_plugin.py" --out "$AGY_DIR" --force && run agy plugin install "$AGY_DIR"; then
+      SYNCED+=("agy")
+    else
+      WARNED+=("agy")
+    fi
   fi
+
+  if command -v cursor-agent >/dev/null 2>&1 || command -v agent >/dev/null 2>&1 || [ -d "${HOME}/.cursor" ]; then
+    echo "==> Cursor detected — wiring ~/.cursor/{skills,mcp.json,rules}..."
+    if run kapi doctor --wire --hosts cursor --apply; then
+      SYNCED+=("cursor")
+    else
+      WARNED+=("cursor")
+    fi
+  fi
+
+  if command -v kimi >/dev/null 2>&1; then
+    echo "==> Kimi Code detected — plugin manifest ready at $SRC_DIR/plugins/kapi/.kimi-plugin/plugin.json"
+    SYNCED+=("kimi:manifest")
+  fi
+
+  if command -v t3 >/dev/null 2>&1 || [ -d "${HOME}/.t3" ]; then
+    echo "==> T3Code detected — run 'kapi doctor --wire --hosts t3 --apply' inside a repo to add AGENTS.md routing."
+    SYNCED+=("t3:ready")
+  fi
+
+  if command -v orca >/dev/null 2>&1; then
+    echo "==> Orca detected — inherits Kapi discovery via hosted clients (AGY/Claude/Codex/Cursor)."
+    SYNCED+=("orca:inherited")
+  fi
+
+  echo "==> Host sync summary: synced=[${SYNCED[*]:-none}] warned=[${WARNED[*]:-none}]"
 fi
 
 echo "==> Verifying installation..."

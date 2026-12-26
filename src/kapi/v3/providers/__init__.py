@@ -8,6 +8,7 @@ from .clients import (
     AntigravityWorker,
     ClaudeWorker,
     CodexWorker,
+    CursorWorker,
     MiniMaxCodeWorker,
     OrcaWorkerAdapter,
     T3WorkerAdapter,
@@ -54,6 +55,8 @@ _PROVIDER_MAP = {
     "claude": ClaudeWorker,
     "claude-code": ClaudeWorker,
     "cc": ClaudeWorker,
+    "cursor": CursorWorker,
+    "cursor-agent": CursorWorker,
     "orca": OrcaWorkerAdapter,
     "t3": T3WorkerAdapter,
     "t3code": T3WorkerAdapter,
@@ -61,7 +64,7 @@ _PROVIDER_MAP = {
     "minimax-code": MiniMaxCodeWorker,
 }
 
-FIRST_CLASS_PROVIDERS = ("antigravity", "codex", "claude", "orca", "t3", "mcode")
+FIRST_CLASS_PROVIDERS = ("antigravity", "codex", "claude", "cursor", "orca", "t3", "mcode")
 
 
 def get_native_worker(name: str) -> NativeWorker:
@@ -86,6 +89,7 @@ __all__ = [
     "ClaudeWorker",
     "CodexAppServerClient",
     "CodexWorker",
+    "CursorWorker",
     "FIRST_CLASS_PROVIDERS",
     "JsonRpcTransportError",
     "MAX_AUTO_QUOTA_WAIT_SEC",

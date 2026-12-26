@@ -107,6 +107,9 @@ def codex_disable_mcp_args(
     allow_raw = (src.get("KAPI_CODEX_ALLOW_MCP") or "").strip() if allow_env_allowlist else ""
     allowed_mcp = {item.strip() for item in allow_raw.split(",") if item.strip()} if allow_raw else set()
     args: list[str] = ["-c", "features.apps=false"]
+    if not allow_env_allowlist:
+        # Step-0 Verifier isolation: never load Kapi's own MCP server or plugin inside a read-only Verifier.
+        args.extend(["-c", "mcp_servers.kapi.enabled=false", "-c", 'plugins."kapi@kapi".enabled=false'])
     codex_home = (src.get("CODEX_HOME") or "").strip()
     cfg_path = (Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")) / "config.toml"
     if not cfg_path.is_file():
@@ -121,6 +124,7 @@ def codex_disable_mcp_args(
             if (
                 isinstance(name, str)
                 and name
+                and (allow_env_allowlist or name != "kapi")
                 and name not in allowed_mcp
                 and "." not in name
                 and not any(ch.isspace() or ch in "=\"'" for ch in name)
@@ -164,6 +168,7 @@ def _scrubbed_review_env(
         else ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR")
     )
     env = {k: os.environ[k] for k in (*safe_keys, *engine_keys) if k in os.environ}
+    env["KAPI_INTERNAL_SUBPROCESS"] = "verifier"
     if empirical_scratch is not None:
         es = str(empirical_scratch.resolve())
         env["KAPI_VERIFIER_SCRATCH_DIR"] = es
@@ -291,8 +296,15 @@ class ClaudeEngine(ReviewEngine):
         if self.model:
             cmd += ["--model", self.model]
         if inputs.readonly:
-            # Always keep Bash disabled for Claude readonly reviews (no OS-level sandbox wrapper around Claude Bash).
-            cmd += ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,Bash"]
+            # Always keep Bash disabled & isolate external MCPs/skills for Claude readonly reviews.
+            cmd += [
+                "--permission-mode",
+                "plan",
+                "--disallowedTools",
+                "Edit,Write,NotebookEdit,Bash",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+            ]
         for extra_dir in inputs.extra_dirs:
             cmd += ["--add-dir", str(extra_dir)]
         cmd += list(self.extra_args)

@@ -297,8 +297,12 @@ def test_plugin_version_and_minimal_native_package(tmp_path):
     } == {
         ".antigravity-plugin/plugin.json",
         "assets/logo.png",
+        "mcp_config.json",
+        "rules/kapi.md",
         "skills/kapi-goal/SKILL.md",
         "skills/kapi-goal/references/kapi-goal.md",
+        "skills/kapi-spec/SKILL.md",
+        "skills/kapi-spec/references/kapi-spec.md",
     }
     native = json.loads((bundle / ".antigravity-plugin/plugin.json").read_text())
     assert native["version"] == __version__

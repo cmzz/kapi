@@ -1,6 +1,6 @@
 ---
 name: kapi-goal
-description: Start, inspect or resume a durable OpenSpec goal with Kapi. Use when cross-session work, explicit spending limits or independent acceptance is required.
+description: Start, inspect, or resume a durable Kapi OpenSpec goal with clean-checkout Oracle acceptance, cross-vendor verification, and serial Merge Queue. Use when implementing a frozen OpenSpec change, running overnight/unattended multi-task work, coordinating cross-repo workspaces, checking `kapi inbox` decisions, or resuming a `.kapi/` goal (OpenSpec 实施 / 过夜无人值守 / 多任务并行 / 独立防作弊验收 / 跨仓 workspace / 查待批或续跑 goal). Do NOT use for quick single-file bugfixes, simple Q&A, or ad-hoc single-turn edits.
 ---
 
 # Kapi Goal
@@ -25,6 +25,14 @@ description: Start, inspect or resume a durable OpenSpec goal with Kapi. Use whe
 ### Kimi host adapter mapping
 
 - Use `--host kimi`. Present the preview and collect missing authorization using Kimi's interaction mechanism.
+
+### Cursor host adapter mapping
+
+- Use `--host cursor`. Present the preview in Cursor chat and confirm authorization before running `--yes`. Use read-only `kapi mcp` tools (`kapi_goal_status`, `kapi_inbox_list`) to track progress and never auto-approve human decisions.
+
+### T3Code host adapter mapping
+
+- Use `--host t3`. Present the preview in the T3Code thread and confirm authorization before launching. Keep `T3CODE_HOME` intact and rely on `kapi task checkout`/`submit` or `kapi daemon run` for isolated worktrees and Merge Queue promotion.
 
 ### Orca host adapter mapping
 

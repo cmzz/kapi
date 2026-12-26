@@ -54,6 +54,8 @@ def run_thread(
     timeout_sec: float,
     max_budget_usd: float | None,
     runner: Callable = subprocess.run,
+    resume_session_id: str | None = None,
+    retry_strategy: str | None = None,
 ) -> ExecutionResult:
     if not session_path or session_path.resolve().is_relative_to(cwd.resolve()):
         return ExecutionResult(
@@ -88,6 +90,8 @@ def run_thread(
             timeout_sec=timeout_sec,
             max_budget_usd=max_budget_usd,
             runner=runner,
+            resume_session_id=resume_session_id,
+            retry_strategy=retry_strategy,
         )
 
 
@@ -101,6 +105,8 @@ def _run_locked(
     timeout_sec: float,
     max_budget_usd: float | None,
     runner: Callable = subprocess.run,
+    resume_session_id: str | None = None,
+    retry_strategy: str | None = None,
 ) -> ExecutionResult:
     """Register only the isolated workspace, pin the T3 project id, then start/poll.
 
@@ -109,6 +115,7 @@ def _run_locked(
     """
     deadline = time.monotonic() + timeout_sec
     thread_id = ""
+    run_id = ""
 
     def result(error="", *, uncertain=False, dispatched=True, output=""):
         return ExecutionResult(
@@ -122,6 +129,7 @@ def _run_locked(
             dispatched=dispatched,
             uncertain=uncertain,
             session_id=thread_id,
+            turn_id=run_id,
             usage_source="reserved",
         )
 
@@ -192,30 +200,41 @@ def _run_locked(
                 return result("thread_service_unavailable", dispatched=False)
             _save(session_path, record, initial=True)
             active = True
-            launched = json.loads(
-                invoke(
-                    "thread",
-                    "start",
-                    record["project"],
-                    "-",
-                    "--provider",
-                    profile.provider,
-                    "--model",
-                    profile.model,
-                    "--title",
-                    "kapi-" + attempt_id,
-                    "--json",
-                    text=prompt,
-                )
+            warm_t3 = bool(
+                resume_session_id
+                and retry_strategy == "warm_resume"
+                and re.fullmatch(r"(?:mcp:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", str(resume_session_id))
             )
+            if warm_t3:
+                launched = json.loads(
+                    invoke("thread", "send", "--thread", str(resume_session_id), "-", "--json", text=prompt)
+                )
+            else:
+                launched = json.loads(
+                    invoke(
+                        "thread",
+                        "start",
+                        record["project"],
+                        "-",
+                        "--provider",
+                        profile.provider,
+                        "--model",
+                        profile.model,
+                        "--title",
+                        "kapi-" + attempt_id,
+                        "--json",
+                        text=prompt,
+                    )
+                )
             if (
                 not isinstance(launched, dict)
                 or launched.get("projectId") != record["project"]
             ):
                 return result("thread_project_mismatch", uncertain=True)
-            record.update(thread=launched.get("threadId"), run=launched.get("runId"))
+            record.update(thread=launched.get("threadId") or (str(resume_session_id) if warm_t3 else None), run=launched.get("runId"))
             _save(session_path, record)
         thread_id = record.get("thread")
+        run_id = str(record.get("run") or "")
         # T3's native CLI returns an mcp:<uuid> thread id. Keep it opaque,
         # preserving the prefix on every query, and reject option-like ids.
         if (

@@ -1,14 +1,16 @@
-"""Six first-class NativeWorker client adapters for Kapi v2.0.0 Meta-Harness.
+"""Seven first-class NativeWorker client adapters for Kapi v2.1.0 Meta-Harness.
 
 1. AntigravityWorker (`agy`): --effort, --json-schema, stream-json, --resume, --settings, `agy acp`
 2. CodexWorker (`codex`): --output-schema, exec resume/fork (always re-passing reasoning_effort!),
    --subagents/--no-subagents, `codex app-server`
 3. ClaudeWorker (`claude`): stream-json --verbose, --json-schema, --effort, --resume, --fork-session,
    --forward-subagent-text, Kapi-signed --agents, --mcp-config
-4. OrcaWorkerAdapter (`orca`): --effort, agent models/agent-context discovery, --retry-of vs
+4. CursorWorker (`cursor-agent` / `agent`): --print, --output-format stream-json, --resume,
+   --workspace, --sandbox enabled, --mode plan (read-only)
+5. OrcaWorkerAdapter (`orca`): --effort, agent models/agent-context discovery, --retry-of vs
    --retry-request, --timeout-ms, remote --environment, worktree set --comment & reference add
-5. T3WorkerAdapter (`t3`): --option reasoningEffort=..., thread send/configure, settle/unsettle
-6. MiniMaxCodeWorker (`mcode`): mcode exec --output-format=stream-json --session --effort
+6. T3WorkerAdapter (`t3`): --option reasoningEffort=..., thread send/configure, settle/unsettle
+7. MiniMaxCodeWorker (`mcode`): mcode exec --output-format=stream-json --session --effort
    --permission --max-steps --timeout + `@minimax-ai/code-acp`
 """
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -511,3 +514,50 @@ class MiniMaxCodeWorker(_BaseCliNativeWorker):
 
     def acp_argv(self) -> list[str]:
         return ["npx", "-y", "@minimax-ai/code-acp"]
+
+
+class CursorWorker(_BaseCliNativeWorker):
+    """First-class Cursor Agent CLI adapter (`cursor-agent` / `agent`) with stream-json, --resume, --workspace, --sandbox, --mode plan."""
+
+    name = "cursor"
+    binary = "cursor-agent"
+    capabilities = ProviderCapabilities(
+        structured_stream=True,
+        json_schema=False,
+        effort_control=False,
+        session_resume=True,
+        session_fork=False,
+        interruptible=True,
+        subagent_control=False,
+    )
+
+    def probe(self, *, ttl_sec: float = 300.0) -> ProviderSnapshot:
+        snap = super().probe(ttl_sec=ttl_sec)
+        if not snap.available and shutil.which("agent"):
+            return probe_cli_snapshot(self.name, "agent", self.capabilities, ttl_sec=ttl_sec)
+        return snap
+
+    def _base_flags(self, req: NativeRunRequest, *, readonly: bool = False) -> list[str]:
+        cmd = [self.binary, "--print", "--output-format", "stream-json", "--sandbox", "enabled", "--workspace", str(req.cwd)]
+        if readonly:
+            cmd += ["--mode", "plan"]
+        else:
+            cmd.append("--force")
+        if req.model and req.model != "auto":
+            cmd += ["--model", req.model]
+        return cmd
+
+    def build_start_argv(self, req: NativeRunRequest) -> list[str]:
+        return [*self._base_flags(req, readonly=False), req.prompt]
+
+    def build_resume_argv(self, req: NativeRunRequest) -> list[str]:
+        if not req.session_id:
+            raise ValueError("cursor resume requires session_id")
+        return [*self._base_flags(req, readonly=False), "--resume", req.session_id, req.prompt]
+
+    def build_fork_argv(self, req: NativeRunRequest) -> list[str]:
+        return self.build_start_argv(req)
+
+    def build_readonly_argv(self, req: NativeRunRequest) -> list[str]:
+        """Read-only plan-mode review invocation (never passes --force or --approve-mcps)."""
+        return [*self._base_flags(req, readonly=True), req.prompt]

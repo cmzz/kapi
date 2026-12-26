@@ -2,16 +2,16 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.0
+# Kapi v2.1
 
 **不要替代你的编程 Agent，站在所有 Agent 之上的零信任工程质量控制面。**
 
-Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Orca、T3Code、MiniMax Code**），外层由 Kapi 牢牢把住盲评规格、隔离工作树、干净检出独立验收、异源只读复审、串行合并队列、联邦人工决策中心与 0-Token 确定性检查棘轮。
+Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层由 Kapi 牢牢把住盲评规格、隔离工作树、干净检出独立验收、异源只读复审、串行合并队列、双向 IDE 自动发现（`kapi doctor --wire` + 插件内嵌 `kapi mcp`）、联邦人工决策中心与 0-Token 确定性检查棘轮。
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.0.2"><img src="https://img.shields.io/badge/version-2.0.2-2563eb" alt="Version"></a>
-  <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-6%20大接入-0ea5e9" alt="6 大原生客户端"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/version-2.1.0-2563eb" alt="Version"></a>
+  <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
   <a href="#v20-架构大变革核心瘦身与-meta-harness-升级"><img src="https://img.shields.io/badge/核心源码瘦身--41.1%25%20LOC-7c3aed" alt="-41.1% LOC"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -38,7 +38,7 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
   <tr>
     <td align="left" width="25%" valign="top">
       <b>Meta-Harness，绝不重复造 Agent</b><br>
-      <sub>彻底清除内置编码循环，原生接入 Claude Code、Antigravity（AGY）、Codex、Orca、T3Code 与 MiniMax Code（<code>mcode</code>）。</sub>
+      <sub>彻底清除内置编码循环，原生接入 Claude Code、Antigravity（AGY）、Codex、Cursor、Orca、T3Code 与 MiniMax Code（<code>mcode</code>）。</sub>
     </td>
     <td align="left" width="25%" valign="top">
       <b>原生并发 UI × 零信任裁判</b><br>
@@ -61,7 +61,7 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 
 ## Kapi 如何与 Claude Code、Antigravity、Codex 等 Agent 协作
 
-**Claude Code、Antigravity（AGY）、Codex、Orca、T3Code、MiniMax Code** 这些客户端每周都在疯狂进化内层编码能力——代码搜索、LSP、精准编辑、Shell 调试、上下文压缩与原生子 Agent 交互。在编排器里重复造这些内层轮子注定越做越重、越做越慢。
+**Claude Code、Antigravity（AGY）、Codex、Cursor、Orca、T3Code、MiniMax Code** 这些客户端每周都在疯狂进化内层编码能力——代码搜索、LSP、精准编辑、Shell 调试、上下文压缩与原生子 Agent 交互。在编排器里重复造这些内层轮子注定越做越重、越做越慢。
 
 **Kapi v2.0 做了一次彻底的架构切割**：永久删除历史单终端编码循环，向上退一层，成为站在所有编程客户端之上的**外层工程质量与持久交付控制面（Meta-Harness）**。
 
@@ -80,7 +80,7 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 ┌───────────────────────────────▼──────────────────────────┴─────────────────┐
 │ 内层 · 各原生编程客户端（编码速度、创造力与原生交互体验）                   │
 │                                                                            │
-│  Claude Code · Antigravity (AGY) · Codex · Orca · T3Code · MiniMax Code    │
+│  Claude Code · Antigravity (AGY) · Codex · Cursor · Orca · T3Code · mcode  │
 │  代码搜索/LSP · 文件编辑重构 · Shell 调试 · 上下文压缩 · 原生并发 Swarm UI │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -192,7 +192,7 @@ curl -fsSL https://raw.githubusercontent.com/cmzz/kapi/main/scripts/install.sh |
 
 ```bash
 uv tool install git+https://github.com/cmzz/kapi.git
-kapi --version       # kapi 2.0.2
+kapi --version       # kapi 2.1.0
 kapi doctor
 kapi router probe
 kapi bench run
@@ -347,7 +347,7 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 | 宿主插件与持久目标手册 | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca 多 Harness 运行时规格 | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
-| 发布说明与路线图 | [GitHub Releases (v2.0.2)](https://github.com/cmzz/kapi/releases/tag/v2.0.2) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v2.1.0)](https://github.com/cmzz/kapi/releases/tag/v2.1.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 

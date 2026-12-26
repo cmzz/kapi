@@ -1,4 +1,4 @@
-# Installing Kapi (`v2.0.2`)
+# Installing Kapi (`v2.1.0`)
 
 Kapi ships a single CLI (`kapi`) plus optional native host plugins. All hosts share the exact same CLI and SQLite goal store.
 
@@ -6,7 +6,7 @@ Kapi ships a single CLI (`kapi`) plus optional native host plugins. All hosts sh
 
 ### Option A: Let your AI Agent install Kapi
 
-Paste this prompt into Claude Code, Codex, Antigravity, Kimi Code, or Orca:
+Paste this prompt into Claude Code, Codex, Antigravity, Cursor, T3Code, Kimi Code, or Orca:
 
 ```text
 Install Kapi from https://github.com/cmzz/kapi (run scripts/install.sh or follow INSTALL.md), register the plugin for my current host, then run `kapi doctor` and `kapi goal env` to confirm readiness.
@@ -26,8 +26,9 @@ Requires **Python 3.11+**, **Git**, and **[uv](https://docs.astral.sh/uv/)**:
 
 ```bash
 uv tool install git+https://github.com/cmzz/kapi.git
-kapi --version   # kapi 2.0.2
+kapi --version   # kapi 2.1.0
 kapi doctor      # check git, openspec, and available agent CLIs
+kapi doctor --wire --hosts cursor,t3   # preview bidirectional IDE discovery wiring (add --apply / --undo)
 kapi goal env    # probe current host & runtime
 ```
 

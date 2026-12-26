@@ -125,8 +125,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "kapi_task_submit",
         "description": (
-            "Submit a checked-out host-native attempt for independent Oracle verification "
-            "and serial Merge Queue promotion."
+            "Propose/submit a checked-out host-native attempt (requires valid lease_token) "
+            "for independent Oracle verification and serial Merge Queue promotion. "
+            "Never signs human approvals."
         ),
         "inputSchema": {
             "type": "object",
@@ -496,6 +497,8 @@ def _collect_inbox(
         payload["items"] = [it for it in payload["items"] if not _is_delivered_item(it)]
 
     payload.setdefault("human_approval_policy", HUMAN_APPROVAL_POLICY)
+    hub_base = (os.environ.get("KAPI_HUB_URL") or "http://127.0.0.1:8770").rstrip("/")
+    payload.setdefault("hub_url", f"{hub_base}/#inbox")
     return payload
 
 
@@ -589,10 +592,11 @@ def _tool_decision_inspect(
         suggested_add_usd = details.get("suggested_add_usd")
 
     facts_digest = item.get("facts_digest")
+    default_hub = (os.environ.get("KAPI_HUB_URL") or "http://127.0.0.1:8770").rstrip("/")
     hub_base = (
         str(item.get("hub_url")).strip()
         if isinstance(item.get("hub_url"), str) and str(item.get("hub_url")).strip()
-        else f"http://127.0.0.1:8765/#item/{matched_id}"
+        else f"{default_hub}/#item/{matched_id}"
     )
 
     def _build_cli_cmd(decision_val: str, *, include_budget: bool = False) -> str:

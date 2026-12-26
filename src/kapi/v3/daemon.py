@@ -4116,7 +4116,7 @@ def run_tick(
             dispatch_kwargs.update(attempt_id=aid,session_path=external.session_path(store,aid))
         executed_retry_strategy = "cold_control" if warm_retry_strategy == "cold_control" else "cold_forced"
         if warm_native_session_id and _dispatch_accepts_kw(dispatch_fn, "resume_session_id"):
-            _proto_supports_warm = gen_profile.adapter == "cli" and _router._protocol(gen_profile) in ("claude", "codex", "agy", "mcode")
+            _proto_supports_warm = gen_profile.adapter == "cli" and _router._protocol(gen_profile) in ("claude", "codex", "agy", "cursor", "t3", "mcode")
             if _proto_supports_warm or getattr(dispatch_fn, "func", dispatch_fn) is not _router.dispatch_profile:
                 dispatch_kwargs["resume_session_id"] = warm_native_session_id
                 executed_retry_strategy = warm_retry_strategy

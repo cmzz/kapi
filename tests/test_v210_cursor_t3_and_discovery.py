@@ -1,0 +1,262 @@
+"""Empirical tests for Kapi v2.1.0:
+1. Step-0 Subprocess Zero-Pollution Isolation (Codex/Claude Verifier + KAPI_INTERNAL_SUBPROCESS hook gate)
+2. 7 First-Class Native Clients including CursorWorker & full T3Code warm-retry parity
+3. 4-Channel Bidirectional Discovery (Skills, Gated SessionStart, Single-Instance MCP, Reversible doctor --wire)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kapi import doctor as _doctor
+from kapi import engines as _engines
+from kapi import wiring as _wiring
+from kapi.v3 import cli_events as _cli_events
+from kapi.v3 import mcp_server as _mcp
+from kapi.v3 import providers as _providers
+from kapi.v3 import router as _router
+from kapi.v3 import t3_worker as _t3_worker
+from kapi.v3.store import KapiStore
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+INDEX_HOOK = REPO_ROOT / "plugins" / "kapi" / "hooks" / "index-session.sh"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def test_step0_verifier_and_worker_zero_pollution_isolation(tmp_path: Path) -> None:
+    # 1. Codex Verifier disables kapi MCP & kapi@kapi plugin even with KAPI_CODEX_KEEP_MCP=1
+    v_flags = _engines.codex_disable_mcp_args(env={"KAPI_CODEX_KEEP_MCP": "1"}, allow_env_allowlist=False)
+    assert "features.apps=false" in v_flags
+    assert "mcp_servers.kapi.enabled=false" in v_flags
+    assert 'plugins."kapi@kapi".enabled=false' in v_flags
+
+    # 2. Scrubbed envs always inject KAPI_INTERNAL_SUBPROCESS sentinel
+    assert _engines._scrubbed_review_env("codex").get("KAPI_INTERNAL_SUBPROCESS") == "verifier"
+    assert _engines._scrubbed_review_env("claude").get("KAPI_INTERNAL_SUBPROCESS") == "verifier"
+    p_codex = _router.resolve_profile("codex")
+    assert _router._scrubbed_worker_env(p_codex).get("KAPI_INTERNAL_SUBPROCESS") == "worker"
+
+    # 3. Claude readonly review passes --strict-mcp-config and --disable-slash-commands
+    seen_cmd: list[str] = []
+
+    def _fake_run(cmd, **kw):
+        seen_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b'{"verdict":"approve","summary":"ok","findings":[]}', b"")
+
+    eng = _engines.ClaudeEngine("claude")
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}", encoding="utf-8")
+    inputs = _engines.ReviewRunInputs(
+        repo_root=tmp_path,
+        focus_text="review",
+        schema_path=schema,
+        review_out=tmp_path / "out.json",
+        events_out=tmp_path / "ev.log",
+        timeout_sec=30,
+        portable_timeout=Path("timeout"),
+        readonly=True,
+    )
+    orig_run = _engines.subprocess.run
+    _engines.subprocess.run = _fake_run  # type: ignore[assignment]
+    try:
+        rc = eng.run(inputs)
+    finally:
+        _engines.subprocess.run = orig_run
+    assert rc == 0
+    assert "--strict-mcp-config" in seen_cmd
+    assert "--disable-slash-commands" in seen_cmd
+    assert "--permission-mode" in seen_cmd and "plan" in seen_cmd
+
+
+def test_gated_session_start_hook_zero_noise_and_active_goal_card(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    plain_repo = tmp_path / "plain_repo"
+    plain_repo.mkdir()
+    _git(plain_repo, "init", "-b", "main")
+
+    payload = json.dumps({"cwd": str(plain_repo), "session_id": "sess-1", "transcript_path": ""})
+    base_env = {**os.environ, "HOME": str(fake_home), "KAPI_HOME": str(fake_home / ".kapi")}
+    base_env.pop("KAPI_INTERNAL_SUBPROCESS", None)
+
+    # 1. Plain repo without active Kapi goal -> strictly 0 bytes stdout
+    p_plain = subprocess.run(["bash", str(INDEX_HOOK)], input=payload, text=True, capture_output=True, env=base_env, check=True)
+    assert p_plain.stdout == ""
+
+    # 2. Active repo with Goal + pending approval -> <= 3 lines, < 300ms, includes CLI + Hub URL
+    kapi_repo = tmp_path / "kapi_repo"
+    kapi_repo.mkdir()
+    _git(kapi_repo, "init", "-b", "main")
+    (kapi_repo / ".kapi").mkdir()
+    db_path = kapi_repo / ".kapi" / "kapi-v3.db"
+    st = KapiStore(db_path)
+    g = st.create_goal(title="Demo", objective="Obj", repo_root=kapi_repo, base_branch="main", oracle_cmd="true", total_budget_usd=5.0, daily_budget_usd=5.0)
+    st.request_human_approval(goal_id=g["goal_id"], kind="budget", title="Need approval", details={"needed_usd": 1.0})
+    with st._tx() as conn:
+        conn.execute("UPDATE goals SET phase='needs_human' WHERE goal_id=?", (g["goal_id"],))
+
+    active_payload = json.dumps({"cwd": str(kapi_repo), "session_id": "sess-2", "transcript_path": ""})
+    t0 = time.monotonic()
+    p_active = subprocess.run(["bash", str(INDEX_HOOK)], input=active_payload, text=True, capture_output=True, env=base_env, check=True)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    lines = [ln for ln in p_active.stdout.splitlines() if ln.strip()]
+    assert 1 <= len(lines) <= 3, p_active.stdout
+    assert "[Kapi Active]" in lines[0] and g["goal_id"] in lines[0]
+    assert "kapi inbox decide" in p_active.stdout and "127.0.0.1:8770/#inbox" in p_active.stdout
+    assert elapsed_ms < 1500.0  # generous CI ceiling; local is ~40ms
+
+    # 3. Inside KAPI_INTERNAL_SUBPROCESS=verifier -> strictly 0 bytes stdout even on active repo!
+    iso_env = {**base_env, "KAPI_INTERNAL_SUBPROCESS": "verifier"}
+    p_iso = subprocess.run(["bash", str(INDEX_HOOK)], input=active_payload, text=True, capture_output=True, env=iso_env, check=True)
+    assert p_iso.stdout == ""
+
+
+def test_cursor_seventh_first_class_client_and_cli_events(tmp_path: Path) -> None:
+    assert "cursor" in _providers.FIRST_CLASS_PROVIDERS
+    assert len(_providers.FIRST_CLASS_PROVIDERS) == 7
+    cw = _providers.get_native_worker("cursor")
+    assert isinstance(cw, _providers.CursorWorker)
+    assert isinstance(_providers.get_native_worker("cursor-agent"), _providers.CursorWorker)
+
+    req = _providers.NativeRunRequest(prompt="fix bug", cwd=tmp_path, model="sonnet-4", session_id="chat-77")
+    s_argv = cw.build_start_argv(req)
+    assert s_argv[:4] == ["cursor-agent", "--print", "--output-format", "stream-json"]
+    assert "--force" in s_argv and "--sandbox" in s_argv and "enabled" in s_argv
+    assert "--workspace" in s_argv and str(tmp_path) in s_argv
+    assert "--model" in s_argv and "sonnet-4" in s_argv
+
+    r_argv = cw.build_resume_argv(req)
+    assert "--resume" in r_argv and "chat-77" in r_argv
+
+    ro_argv = cw.build_readonly_argv(req)
+    assert "--mode" in ro_argv and "plan" in ro_argv
+    assert "--force" not in ro_argv and "--approve-mcps" not in ro_argv
+
+    # Router profile + dispatch_profile warm resume + chatId decoding
+    prof = _router.resolve_profile("cursor-agent")
+    assert prof.name == "cursor" and _router._protocol(prof) == "cursor"
+    seen: list[list[str]] = []
+
+    def _fake_runner(cmd, **kw):
+        seen.append(list(cmd))
+        out = json.dumps({"type": "result", "chatId": "chat-99", "result": "patched", "turn_id": "tn-cursor-1"}) + "\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    res = _router.dispatch_profile(
+        prof, prompt="patch", cwd=tmp_path, runner=_fake_runner,
+        resume_session_id="chat-88", retry_strategy="warm_resume",
+    )
+    assert res.ok is True and res.session_id == "chat-99" and res.turn_id == "tn-cursor-1"
+    assert "--workspace" in seen[0] and "--resume" in seen[0] and "chat-88" in seen[0]
+    assert "--model" in seen[0] and "claude-sonnet-4-6" in seen[0]
+    assert _router.infer_underlying_vendor(prof) == "anthropic"
+
+    dec = _cli_events.decode("cursor", json.dumps({"type": "result", "chat_id": "cid-42", "result": "ok"}) + "\n")
+    assert dec.session == "cid-42"
+
+
+def test_t3code_first_class_warm_retry_and_turn_id(tmp_path: Path) -> None:
+    prof = _router.ModelProfile(
+        name="t3code", vendor="t3", adapter="cli", tier="premium",
+        model="gpt-5.4", cli_bin="t3", protocol="t3", provider="openai-default",
+        transport="stdin", passthrough_env=("T3CODE_HOME",),
+        input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
+    )
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    sess = tmp_path / "state" / "att2.json"
+    calls: list[list[str]] = []
+
+    def _fake_t3(cmd, **kw):
+        calls.append(list(cmd))
+        if cmd[1:3] == ["project", "add"]:
+            return subprocess.CompletedProcess(cmd, 0, f"Added project proj-1 (kapi) at {wt.resolve()}.\n", "")
+        if cmd[1:3] == ["thread", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        if cmd[1:3] == ["thread", "send"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"projectId": "proj-1", "threadId": "mcp:th-1", "runId": "run-22"}), "")
+        if cmd[1:3] == ["thread", "show"]:
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                json.dumps({
+                    "thread": {
+                        "threadId": "mcp:th-1", "projectId": "proj-1", "model": "gpt-5.4",
+                        "providerInstanceId": "openai-default", "worktreePath": str(wt.resolve()),
+                        "latestRunId": "run-22", "activeRunId": None, "status": "completed",
+                    },
+                    "messages": [{"role": "assistant", "runId": "run-22", "text": "fixed"}],
+                }),
+                "",
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    res = _t3_worker.run_thread(
+        prof, cwd=wt, attempt_id="att-2", session_path=sess, prompt="retry fix",
+        timeout_sec=10, max_budget_usd=1.0, runner=_fake_t3,
+        resume_session_id="mcp:th-1", retry_strategy="warm_resume",
+    )
+    assert res.ok is True and res.session_id == "mcp:th-1" and res.turn_id == "run-22"
+    assert any(c[1:5] == ["thread", "send", "--thread", "mcp:th-1"] for c in calls)
+
+
+def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -> None:
+    # 1. Canonical plugin .mcp.json & Codex manifest reference
+    mcp_json = json.loads((REPO_ROOT / "plugins" / "kapi" / ".mcp.json").read_text(encoding="utf-8"))
+    assert mcp_json == {"mcpServers": {"kapi": {"command": "kapi", "args": ["mcp"]}}}
+    codex_manifest = json.loads((REPO_ROOT / "plugins" / "kapi" / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert codex_manifest["mcpServers"] == "./.mcp.json"
+
+    # 2. MCP server tools list & dual CLI/Hub URL contract
+    assert len(_mcp.TOOLS) == 5
+    sub_tool = next(t for t in _mcp.TOOLS if t["name"] == "kapi_task_submit")
+    assert "lease_token" in sub_tool["description"] and "Never signs human approvals" in sub_tool["description"]
+
+    # 3. Reversible kapi doctor --wire across Cursor, T3Code, Claude, Codex, AGY, Orca, Kimi
+    fake_home = tmp_path / "home"
+    (fake_home / ".cursor").mkdir(parents=True)
+    existing_mcp = {"mcpServers": {"obsidian": {"command": "npx", "args": ["-y", "mcpvault"]}}}
+    (fake_home / ".cursor" / "mcp.json").write_text(json.dumps(existing_mcp, indent=2) + "\n", encoding="utf-8")
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".claude" / "CLAUDE.md").write_text("# My Global Rules\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("# Project Agents\n", encoding="utf-8")
+
+    # Dry-run mutates NOTHING
+    dry = _wiring.wire_hosts(home=fake_home, repo_root=repo, hosts=["cursor", "t3", "claude", "agy", "orca"], apply=False)
+    assert dry["ok"] is True and dry["mode"] == "dry_run"
+    assert not (fake_home / ".cursor" / "rules" / "kapi.mdc").exists()
+    assert json.loads((fake_home / ".cursor" / "mcp.json").read_text()) == existing_mcp
+
+    # Apply is idempotent & preserves existing Cursor MCP servers
+    app1 = _wiring.wire_hosts(home=fake_home, repo_root=repo, hosts=["cursor", "t3", "claude"], apply=True)
+    assert app1["ok"] is True and app1["mode"] == "apply"
+    cur_mcp = json.loads((fake_home / ".cursor" / "mcp.json").read_text())
+    assert "obsidian" in cur_mcp["mcpServers"] and cur_mcp["mcpServers"]["kapi"] == {"command": "kapi", "args": ["mcp"]}
+    assert (fake_home / ".cursor" / "rules" / "kapi.mdc").is_file()
+    assert (fake_home / ".cursor" / "skills" / "kapi-goal").is_symlink()
+    assert _wiring.MARKER_START in (repo / "AGENTS.md").read_text()
+    assert _wiring.MARKER_START in (fake_home / ".claude" / "CLAUDE.md").read_text()
+
+    # Repeat apply -> zero changes (idempotent!)
+    app2 = _wiring.wire_hosts(home=fake_home, repo_root=repo, hosts=["cursor", "t3", "claude"], apply=True)
+    assert all(not a.get("changed") for h in app2["hosts"].values() for a in h["actions"])
+
+    # Undo restores exact clean state with zero leftover diff
+    und = _wiring.wire_hosts(home=fake_home, repo_root=repo, hosts=["cursor", "t3", "claude"], apply=True, undo=True)
+    assert und["ok"] is True and und["mode"] == "undo"
+    assert json.loads((fake_home / ".cursor" / "mcp.json").read_text()) == existing_mcp
+    assert not (fake_home / ".cursor" / "rules" / "kapi.mdc").exists()
+    assert not (fake_home / ".cursor" / "skills" / "kapi-goal").exists()
+    assert (repo / "AGENTS.md").read_text() == "# Project Agents\n"
+    assert (fake_home / ".claude" / "CLAUDE.md").read_text() == "# My Global Rules\n"

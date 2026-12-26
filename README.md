@@ -2,16 +2,16 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.0
+# Kapi v2.1
 
 **Stop replacing your coding agent. Stand above all of them.**
 
-Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: blind-rubric specs, isolated worktrees, clean-checkout oracles, cross-vendor verification, serial merge queues, a federated human decision hub, and a 0-token check ratchet.
+Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: blind-rubric specs, isolated worktrees, clean-checkout oracles, cross-vendor verification, serial merge queues, bidirectional IDE discovery (`kapi doctor --wire` + embedded `kapi mcp`), a federated human decision hub, and a 0-token check ratchet.
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.0.2"><img src="https://img.shields.io/badge/version-2.0.2-2563eb" alt="Version"></a>
-  <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-6%20First--Class-0ea5e9" alt="6 Native Clients"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/version-2.1.0-2563eb" alt="Version"></a>
+  <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--41.1%25%20LOC-7c3aed" alt="-41.1% LOC"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
@@ -38,7 +38,7 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
   <tr>
     <td align="left" width="25%" valign="top">
       <b>Meta-Harness, not an agent</b><br>
-      <sub>Zero inner coding loop. Rides the native protocols of Claude Code, Antigravity (AGY), Codex, Orca, T3Code &amp; MiniMax Code (<code>mcode</code>).</sub>
+      <sub>Zero inner coding loop. Rides the native protocols of Claude Code, Antigravity (AGY), Codex, Cursor, Orca, T3Code &amp; MiniMax Code (<code>mcode</code>).</sub>
     </td>
     <td align="left" width="25%" valign="top">
       <b>Native UI × Zero-Trust Oracle</b><br>
@@ -61,7 +61,7 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
 
 ## How Kapi collaborates with Claude Code, Antigravity & Codex
 
-Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Orca**, **T3Code**, and **MiniMax Code** are evolving every week at the inner coding loop — code search, editing, shell debugging, context compaction, and live subagent UIs. Rebuilding those capabilities inside an orchestrator is a losing race.
+Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor**, **Orca**, **T3Code**, and **MiniMax Code** are evolving every week at the inner coding loop — code search, editing, shell debugging, context compaction, and live subagent UIs. Rebuilding those capabilities inside an orchestrator is a losing race.
 
 **Kapi v2.0 makes a clean architectural cut**: it deletes its legacy single-terminal coding loop permanently and stands **one layer above** every coding client as the **outer engineering quality & delivery control plane**.
 
@@ -80,7 +80,7 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Orca**,
 ┌───────────────────────────────▼──────────────────────────┴─────────────────┐
 │ INNER LAYER · Native Coding Clients (Speed, Creativity & Interactive UI)   │
 │                                                                            │
-│  Claude Code · Antigravity (AGY) · Codex · Orca · T3Code · MiniMax Code    │
+│  Claude Code · Antigravity (AGY) · Codex · Cursor · Orca · T3Code · mcode  │
 │  Code search/LSP · Patch/Edit · Shell debug · Context compaction · Swarm   │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -192,7 +192,7 @@ curl -fsSL https://raw.githubusercontent.com/cmzz/kapi/main/scripts/install.sh |
 
 ```bash
 uv tool install git+https://github.com/cmzz/kapi.git
-kapi --version       # kapi 2.0.2
+kapi --version       # kapi 2.1.0
 kapi doctor
 kapi router probe
 kapi bench run
@@ -347,7 +347,7 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 | Host plugins & durable goal playbook | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca multi-harness runtime spec | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | Collaboration probes (`solo/relay/swarm`) | [docs/collaboration.md](docs/collaboration.md) |
-| Releases and roadmap | [GitHub Releases (v2.0.2)](https://github.com/cmzz/kapi/releases/tag/v2.0.2) · [docs/roadmap.md](docs/roadmap.md) |
+| Releases and roadmap | [GitHub Releases (v2.1.0)](https://github.com/cmzz/kapi/releases/tag/v2.1.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## Development
 

@@ -49,8 +49,10 @@ def build(out: Path, *, force: bool = False) -> None:
     root = Path(__file__).resolve().parents[1] / "plugins" / "kapi"
     manifest = json.loads((root / ".claude-plugin/plugin.json").read_text())
     logo = Path(__file__).resolve().parents[1] / "docs" / "assets" / "kapi-logo.png"
-    source = (root / "skills/kapi-goal/SKILL.md").read_text()
+    goal_skill = (root / "skills/kapi-goal/SKILL.md").read_text()
     goal_cmd_bytes = (root / "commands/kapi-goal.md").read_bytes()
+    spec_skill = (root / "skills/kapi-spec/SKILL.md").read_text()
+    spec_cmd_bytes = (root / "commands/kapi-spec.md").read_bytes()
     logo_bytes = logo.read_bytes()
 
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -64,17 +66,41 @@ def build(out: Path, *, force: bool = False) -> None:
     try:
         (stage / ".antigravity-plugin").mkdir()
         (stage / "assets").mkdir()
+        (stage / "rules").mkdir()
         (stage / "assets/logo.png").write_bytes(logo_bytes)
+        (stage / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"kapi": {"command": "kapi", "args": ["mcp"]}}}, indent=2) + "\n"
+        )
+        (stage / "rules/kapi.md").write_text(
+            "---\n"
+            "trigger: always_on\n"
+            "---\n\n"
+            "# Kapi Meta-Harness Routing (Tier-0/1/2)\n\n"
+            "- **Tier 0**: When `.kapi/` has an active goal or pending inbox item, inspect read-only via `kapi_goal_status` / `kapi_inbox_list` (never auto-approve human decisions).\n"
+            "- **Tier 1**: For frozen `openspec/changes/*`, overnight multi-task work (`>=3` tasks), or cross-repo verification, suggest `kapi goal from-spec --preview` once and wait for confirmation.\n"
+            "- **Tier 2**: On `/kapi-goal`, `/kapi-spec`, or active goal continuation, follow the canonical Kapi workflow.\n"
+            "- **Exclusions**: NEVER invoke or suggest Kapi for quick single-file bugfixes, simple Q&A, or ad-hoc edits; ignore inside `KAPI_INTERNAL_SUBPROCESS`.\n"
+        )
         (stage / ".antigravity-plugin/plugin.json").write_text(json.dumps({
-            "name": manifest["name"], "version": manifest["version"],
-            "description": "OpenSpec goals with independent verification.",
+            "name": manifest["name"],
+            "version": manifest["version"],
+            "description": "Zero-trust Meta-Harness for OpenSpec specs, durable goals, clean-checkout Oracles, and 7 native coding clients.",
             "logo": "./assets/logo.png",
-            "skills": ["./skills/kapi-goal"],
+            "skills": ["./skills/kapi-goal", "./skills/kapi-spec"],
+            "suggestedPrompts": [
+                "Inspect active Kapi goals and pending human inbox decisions",
+                "Run kapi goal from-spec --preview for the frozen OpenSpec change",
+                "Draft and independently review an OpenSpec change with kapi-spec",
+            ],
         }, indent=2) + "\n")
-        target = stage / "skills/kapi-goal"
-        (target / "references").mkdir(parents=True)
-        (target / "SKILL.md").write_text(source.replace("../../commands/", "references/"))
-        (target / "references/kapi-goal.md").write_bytes(goal_cmd_bytes)
+        for sname, ssrc, cmd_bytes in (
+            ("kapi-goal", goal_skill, goal_cmd_bytes),
+            ("kapi-spec", spec_skill, spec_cmd_bytes),
+        ):
+            target = stage / "skills" / sname
+            (target / "references").mkdir(parents=True)
+            (target / "SKILL.md").write_text(ssrc.replace("../../commands/", "references/"))
+            (target / "references" / f"{sname}.md").write_bytes(cmd_bytes)
         if out.exists():
             _atomic_swap_dirs(stage, out)
             shutil.rmtree(stage, ignore_errors=True)

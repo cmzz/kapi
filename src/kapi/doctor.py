@@ -343,6 +343,26 @@ def run(args: argparse.Namespace) -> None:
     except _paths.PathsError:
         repo_root = None
 
+    if getattr(args, "wire", False):
+        from . import wiring as _wiring
+
+        hosts_raw = getattr(args, "hosts", None) or ""
+        hosts_list = [h.strip() for h in hosts_raw.split(",") if h.strip()] or None
+        try:
+            res = _wiring.wire_hosts(
+                home=home,
+                repo_root=repo_root,
+                hosts=hosts_list,
+                apply=bool(getattr(args, "apply", False) or getattr(args, "undo", False)),
+                undo=bool(getattr(args, "undo", False)),
+                which=shutil.which,
+            )
+        except ValueError as exc:
+            _io.emit_error("invalid_wiring_hosts", str(exc), exit_code=2)
+            return
+        _io.emit(res)
+        return
+
     checks = gather_checks(home=home, repo_root=repo_root, which=shutil.which)
     report = build_report(checks)
     _io.emit(report)

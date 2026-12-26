@@ -1470,7 +1470,7 @@ def resolve_event_session_scope(
         if depth > 0 and _is_ignorable_nested_child(nd):
             return
         c_dups = nd.get("_json_dup_keys") if isinstance(nd.get("_json_dup_keys"), dict) else {}
-        for kn in ("session_id", "sessionID", "thread_id"):
+        for kn in ("session_id", "sessionID", "thread_id", "chat_id", "chatId"):
             if kn in nd:
                 found_any = True
                 v = nd.get(kn)
@@ -2299,7 +2299,7 @@ def decode(protocol: str, text: str) -> Reply:
             _assign_reply_failure(reply, event, include_result_fields=True)
         if kind in ("thread.started", "session.started", "system", "result"):
             reply.session = str(
-                event.get("thread_id") or event.get("session_id") or reply.session
+                event.get("thread_id") or event.get("session_id") or event.get("chat_id") or event.get("chatId") or reply.session
             )
         if kind in (
             "system",

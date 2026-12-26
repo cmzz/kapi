@@ -181,7 +181,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # ===== doctor =====
-    p_doctor = sub.add_parser("doctor", help="Check environment prerequisites (git, openspec, agent CLIs)")
+    p_doctor = sub.add_parser("doctor", help="Check environment prerequisites or wire bidirectional IDE discovery")
+    p_doctor.add_argument("--wire", action="store_true", help="Plan, apply, or undo bidirectional IDE discovery wiring (dry-run by default)")
+    p_doctor.add_argument("--hosts", default="", help="Comma-separated hosts for --wire (agy,claude,codex,cursor,t3,orca,kimi)")
+    p_doctor.add_argument("--apply", action="store_true", help="Apply planned --wire changes idempotently")
+    p_doctor.add_argument("--undo", action="store_true", help="Cleanly undo Kapi-managed --wire entries")
     p_doctor.set_defaults(handler=_make_handler("doctor", "run"), _cmd_path="doctor")
 
     # ===== spec =====

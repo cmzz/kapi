@@ -337,6 +337,13 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
         model="", cli_bin="t3", protocol="t3", transport="stdin", passthrough_env=("T3CODE_HOME",),
         input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
     ),
+    "cursor": ModelProfile(
+        name="cursor", vendor="cursor", adapter="cli", tier="premium",
+        model="claude-sonnet-4-6", cli_bin="cursor-agent", protocol="cursor",
+        cli_args=("--print", "--output-format", "stream-json", "--force", "--sandbox", "enabled"),
+        input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
+        passthrough_env=("CURSOR_API_KEY",),
+    ),
     # --- Vendor-Agnostic Coding CLIs ---
     "claude": ModelProfile(
         name="claude",
@@ -466,7 +473,8 @@ def load_goal_profiles(repo_root: str | Path) -> dict[str, ModelProfile]:
 def resolve_profile(name: str, profiles: dict[str, ModelProfile] | None = None) -> ModelProfile:
     catalog = profiles if profiles is not None else load_profiles()
     name = {"cc": "claude", "claude-code": "claude", "antigravity": "agy", "mimo-code": "mimo",
-            "kimicode": "kimi-code", "qwencode": "qwen-code", "t3": "t3code"}.get(name.lower(), name)
+            "kimicode": "kimi-code", "qwencode": "qwen-code", "t3": "t3code",
+            "cursor-agent": "cursor"}.get(name.lower(), name)
     if name not in catalog:
         raise RouterError(f"unknown model/tool profile: {name!r}")
     return catalog[name]
@@ -482,7 +490,7 @@ def _is_valid_http_url(url: str) -> bool:
             and not any((parsed.username, parsed.password, parsed.query, parsed.fragment)))
 
 
-_AGGREGATOR_VENDORS = {"opencode", "aider", "qoder", "t3"}
+_AGGREGATOR_VENDORS = {"opencode", "aider", "qoder", "t3", "cursor"}
 
 _KNOWN_CANONICAL_VENDORS = {
     "deepseek",
@@ -501,7 +509,7 @@ _MODEL_VENDOR_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("deepseek",), "deepseek"),
     (("alibaba", "dashscope", "qwen", "tongyi"), "alibaba"),
     (("openai", "gpt-", "o1", "o3", "o4", "codex"), "openai"),
-    (("anthropic", "claude"), "anthropic"),
+    (("anthropic", "claude", "sonnet", "opus", "haiku"), "anthropic"),
     (("xiaomi", "mimo"), "xiaomi"),
     (("zhipu", "glm", "bigmodel", "zai", "z.ai"), "zhipu"),
     (("google", "gemini"), "google"),
@@ -724,6 +732,7 @@ _HELP_REQUIRED = {
     "qwen": ("--prompt", "--model", "--output-format", "--approval-mode"),
     "kimi": ("--prompt", "--model", "--output-format"),
     "mcode": ("--output-format",),
+    "cursor": ("--print", "--output-format", "--workspace"),
     "t3": ("--provider", "--model", "--json"),
     "aider": ("--model", "--message"),
     "dsh": ("--profile",),
@@ -909,7 +918,8 @@ def dispatch_profile(
         if _protocol(profile) == "t3":
             from .t3_worker import run_thread
             return run_thread(profile, cwd=cwd, attempt_id=attempt_id, session_path=session_path, prompt=cli_prompt,
-                              timeout_sec=timeout_sec, max_budget_usd=max_budget_usd, runner=runner)
+                              timeout_sec=timeout_sec, max_budget_usd=max_budget_usd, runner=runner,
+                              resume_session_id=resume_session_id, retry_strategy=retry_strategy)
         return _dispatch_cli(
             profile,
             progress_callback=progress_callback,
@@ -984,6 +994,7 @@ def _scrubbed_worker_env(
         "XDG_CACHE_HOME",
     )
     env = {k: os.environ[k] for k in safe_keys if k in os.environ}
+    env["KAPI_INTERNAL_SUBPROCESS"] = "worker"
     if (os.environ.get("KAPI_ALLOW_DOCKER") or "").strip().lower() in ("1", "true", "yes") and "DOCKER_HOST" in os.environ:
         env["DOCKER_HOST"] = os.environ["DOCKER_HOST"]
     if profile.api_key_env and not profile.api_key_env.startswith(_INTERNAL_ENV_PREFIXES) and profile.api_key_env in os.environ:
@@ -1167,8 +1178,11 @@ def _dispatch_cli(
     cmd = [profile.cli_bin, *profile.cli_args]
     protocol = _protocol(profile)
     if protocol in _HELP_REQUIRED and protocol != "dsh" and not _model_args(profile.cli_args):
-        offset = 2 if protocol in ("codex", "opencode", "mcode") else 1
-        cmd[offset:offset] = ["--model", profile.model]
+        if not (protocol == "cursor" and (not profile.model or profile.model == "auto")):
+            offset = 2 if protocol in ("codex", "opencode", "mcode") else 1
+            cmd[offset:offset] = ["--model", profile.model]
+    if protocol == "cursor" and "--workspace" not in cmd:
+        cmd[1:1] = ["--workspace", str(cwd.resolve())]
     codex_warm = bool(
         protocol == "codex"
         and resume_session_id
@@ -1215,6 +1229,8 @@ def _dispatch_cli(
         elif protocol == "mcode" and "--session" not in cmd:
             idx = 2 if (len(cmd) >= 2 and cmd[1] == "exec") else 1
             cmd[idx:idx] = ["--session", resume_session_id]
+        elif protocol == "cursor" and "--resume" not in cmd:
+            cmd[1:1] = ["--resume", resume_session_id]
     if protocol in ("claude", "agy") and scratch_dir is not None and "--add-dir" not in cmd:
         if "--" in cmd:
             opt_end_ad = cmd.index("--")

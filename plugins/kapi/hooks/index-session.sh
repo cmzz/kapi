@@ -12,6 +12,11 @@
 
 set -u
 
+# Step-0 Zero-Pollution Gate: never inject context or recurse inside Kapi-spawned Workers/Verifiers.
+if [ -n "${KAPI_INTERNAL_SUBPROCESS:-}" ]; then
+    exit 0
+fi
+
 RUNTIME_HOST_ARG=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -30,6 +35,7 @@ KAPI_HOOK_RUNTIME_HOST_ARG="$RUNTIME_HOST_ARG" python3 -c '
 import json
 import os
 import pathlib
+import sqlite3
 import sys
 
 try:
@@ -70,6 +76,45 @@ try:
     for proj_key in keys:
         with (cache_dir / f"{proj_key}.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(line)
+
+    # Channel 2 (Tier-0 Gated Awareness): ONLY emit <=3 lines when this repo has an active Goal
+    # or pending human decision. Emit strictly 0 bytes for repos without active Kapi work.
+    cur = pathlib.Path(resolved_cwd)
+    repo_root = None
+    for cand in (cur, *cur.parents[:5]):
+        if (cand / ".kapi").exists() or (cand / ".git").exists():
+            repo_root = cand
+            if (cand / ".kapi").exists():
+                break
+    if repo_root is not None:
+        mangled = str(repo_root.resolve()).replace("/", "-") or "-"
+        kapi_home = pathlib.Path(os.environ.get("KAPI_HOME") or (pathlib.Path.home() / ".kapi"))
+        db_candidates = [
+            repo_root / ".kapi" / "kapi-v3.db",
+            kapi_home / "v3" / mangled / "kapi-v3.db",
+        ]
+        db_path = next((p for p in db_candidates if p.is_file()), None)
+        if db_path is not None:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)
+            try:
+                goals = conn.execute(
+                    "SELECT goal_id, phase FROM goals WHERE phase IN (\x27active\x27,\x27awaiting_coordinator\x27,\x27needs_human\x27,\x27paused_budget\x27) ORDER BY updated_at DESC LIMIT 3"
+                ).fetchall()
+                pending = conn.execute(
+                    "SELECT COUNT(*) FROM human_approvals WHERE status = \x27pending\x27"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            if goals or pending:
+                top = ", ".join(f"{g[0]}({g[1]})" for g in goals[:2]) or "none"
+                hub_url = os.environ.get("KAPI_HUB_URL") or "http://127.0.0.1:8770/#inbox"
+                lines = [
+                    f"[Kapi Active] {len(goals)} active goal(s), {pending} pending decision(s) in {repo_root.name}: {top}",
+                    "Inspect: kapi goal digest <goal_id> | kapi inbox list (MCP: kapi_goal_status / kapi_inbox_list)",
+                ]
+                if pending:
+                    lines.append(f"Human approval required (never auto-approve): kapi inbox decide <item_id> ... | Hub: {hub_url}")
+                sys.stdout.write("\n".join(lines) + "\n")
 except Exception:
     pass
 ' <<<"$INPUT" 2>/dev/null || true
