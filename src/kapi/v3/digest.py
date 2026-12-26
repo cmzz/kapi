@@ -131,6 +131,83 @@ def build_digest_data(store: KapiStore, goal_id: str) -> dict[str, Any]:
         return _snapshot(_Snapshot(conn), goal_id)
 
 
+def build_incremental_digest(
+    store: KapiStore,
+    goal_id: str,
+    *,
+    since: str | None = None,
+) -> dict[str, Any]:
+    """Build incremental KV-friendly digest with ``prefix_hash``, ``cursor``, ``delta``, and ``refs``."""
+    import hashlib as _hashlib
+
+    full = build_digest_data(store, goal_id)
+    goal = full["goal"]
+    prefix_material = {
+        "goal_id": goal["goal_id"],
+        "title": goal.get("title"),
+        "objective": goal.get("objective"),
+        "base_branch": goal.get("base_branch"),
+        "oracle_cmd": goal.get("oracle_cmd"),
+        "protected_paths": goal.get("protected_paths"),
+    }
+    prefix_hash = _hashlib.sha256(
+        json.dumps(prefix_material, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    ).hexdigest()[:16]
+
+    events = store.list_events(goal_id)
+    max_ev_id = max((int(e.get("seq") or e.get("id") or e.get("event_id") or 0) for e in events), default=0)
+    cursor = f"{max_ev_id}:{int(goal.get('revision') or 1)}"
+
+    try:
+        active_constraints = store.list_constraints(goal_id, active_only=True)
+    except Exception:
+        active_constraints = []
+
+    refs = {
+        "goal_id": goal_id,
+        "latest_checkpoint": (full["checkpoints"][-1]["commit_sha"] if full["checkpoints"] else goal.get("base_sha")),
+        "pending_approval_ids": [a["approval_id"] for a in full["pending_approvals"]],
+        "active_constraint_ids": [c["constraint_id"] for c in active_constraints],
+    }
+
+    if not since:
+        return {
+            **full,
+            "prefix_hash": prefix_hash,
+            "cursor": cursor,
+            "refs": refs,
+            "incremental": False,
+        }
+
+    since_ev_id = 0
+    since_rev = 0
+    parts = str(since).split(":", 1)
+    try:
+        since_ev_id = int(parts[0])
+        since_rev = int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        since_ev_id = 0
+
+    delta_events = [e for e in events if int(e.get("seq") or e.get("id") or e.get("event_id") or 0) > since_ev_id]
+    unchanged = (max_ev_id <= since_ev_id) and (int(goal.get("revision") or 1) == since_rev)
+    return {
+        "ok": True,
+        "incremental": True,
+        "unchanged": unchanged,
+        "prefix_hash": prefix_hash,
+        "cursor": cursor,
+        "since": since,
+        "summary": full["summary"],
+        "task_counts": full["task_counts"],
+        "refs": refs,
+        "delta": {
+            "events": delta_events,
+            "pending_approvals": full["pending_approvals"],
+            "active_constraints": active_constraints,
+        },
+    }
+
+
 class _Snapshot(KapiStore):
     def __init__(self, conn):
         self.conn = conn

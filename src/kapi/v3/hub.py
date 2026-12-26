@@ -1993,6 +1993,40 @@ def make_hub_server(
                 return
 
             parts = [unquote(p) for p in path.strip("/").split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v1", "workbench"]:
+                wb_goal_id = parts[3]
+                try:
+                    allowed_dbs = _allowed_local_db_paths()
+                    resolved_db = _resolve_local_db_for_goal(
+                        wb_goal_id,
+                        db_path=(qs.get("db_path") or [None])[0],
+                        item_id=None,
+                        node_id="local",
+                        registry_path=registry_path,
+                        allowed_dbs=allowed_dbs,
+                    )
+                    st = KapiStore(resolved_db)
+                    g = st.get_goal(wb_goal_id)
+                    tasks = st.list_tasks(wb_goal_id)
+                    aprs = st.list_approvals(wb_goal_id, status="pending")
+                    csts = st.list_constraints(wb_goal_id, active_only=False)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "goal_id": wb_goal_id,
+                            "goal_revision": int(g["revision"]),
+                            "phase": g["phase"],
+                            "tasks": tasks,
+                            "pending_approvals": aprs,
+                            "constraints": csts,
+                        },
+                    )
+                except (NotFoundError, ValueError, ConflictError) as exc:
+                    code = 404 if isinstance(exc, NotFoundError) else (409 if isinstance(exc, ConflictError) else 400)
+                    self._send_json(code, {"ok": False, "error": type(exc).__name__, "message": _oracle._redact(str(exc))[:300]})
+                return
+
             if len(parts) == 4 and parts[:3] == ["api", "v1", "inbox"]:
                 item_id = parts[3]
                 try:
@@ -2016,6 +2050,89 @@ def make_hub_server(
             if not self._check_auth():
                 return
             parsed = urlparse(self.path)
+            parts = [unquote(p) for p in parsed.path.strip("/").split("/") if p]
+
+            # Shared DAG Workbench CAS endpoints (Mini App paradigm: never modifies verified tasks/oracle/contracts)
+            if len(parts) == 6 and parts[:3] == ["api", "v1", "workbench"] and parts[4:] == ["task", "edit"]:
+                wb_goal_id = parts[3]
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    resolved_db = _resolve_local_db_for_goal(
+                        wb_goal_id,
+                        db_path=body.get("db_path"),
+                        item_id=None,
+                        node_id="local",
+                        registry_path=registry_path,
+                        allowed_dbs=_allowed_local_db_paths(),
+                    )
+                    st = KapiStore(resolved_db)
+                    tid = str(body.get("task_id") or "").strip()
+                    exp_rev = int(body["expected_revision"])
+                    if body.get("action") == "requeue":
+                        res = st.requeue_task(
+                            wb_goal_id,
+                            tid,
+                            expected_revision=exp_rev,
+                            reason=str(body.get("reason") or "workbench_requeue"),
+                            host="hub_workbench",
+                        )
+                    else:
+                        res = st.amend_task(
+                            wb_goal_id,
+                            tid,
+                            expected_revision=exp_rev,
+                            description=body.get("description"),
+                            append_note=body.get("append_note"),
+                            retry_failed=bool(body.get("retry_failed", False)),
+                            host="hub_workbench",
+                        )
+                    self._send_json(200, {"ok": True, **res})
+                except (KeyError, ValueError, TypeError) as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_request", "message": _oracle._redact(str(exc))[:300]})
+                except ConflictError as exc:
+                    self._send_json(409, {"ok": False, "error": "conflict", "message": _oracle._redact(str(exc))[:300]})
+                except NotFoundError as exc:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": _oracle._redact(str(exc))[:300]})
+                return
+
+            if len(parts) == 5 and parts[:3] == ["api", "v1", "workbench"] and parts[4] == "constraints":
+                wb_goal_id = parts[3]
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    resolved_db = _resolve_local_db_for_goal(
+                        wb_goal_id,
+                        db_path=body.get("db_path"),
+                        item_id=None,
+                        node_id="local",
+                        registry_path=registry_path,
+                        allowed_dbs=_allowed_local_db_paths(),
+                    )
+                    st = KapiStore(resolved_db)
+                    act = str(body.get("action") or "add").strip().lower()
+                    if act == "close":
+                        res = st.close_constraint(
+                            wb_goal_id,
+                            str(body["constraint_id"]),
+                            reason=str(body.get("reason") or "closed_in_workbench"),
+                        )
+                    else:
+                        res = st.add_constraint(
+                            wb_goal_id,
+                            body=str(body["body"]),
+                            invalidation_condition=str(body.get("invalidation_condition") or ""),
+                            supersedes_id=str(body.get("supersedes_id") or ""),
+                        )
+                    self._send_json(200, {"ok": True, "constraint": res})
+                except (KeyError, ValueError, TypeError) as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_request", "message": _oracle._redact(str(exc))[:300]})
+                except NotFoundError as exc:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": _oracle._redact(str(exc))[:300]})
+                return
+
             if parsed.path != "/api/v1/inbox/decide":
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return

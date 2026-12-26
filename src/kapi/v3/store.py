@@ -1370,16 +1370,174 @@ class KapiStore:
             return [self._row_to_task(r) for r in rows]
 
     def list_ready_tasks(self, goal_id: str) -> list[dict[str, Any]]:
-        """Return pending tasks whose dependencies are all ``verified`` (no global layer barrier)."""
+        """Return pending tasks whose dependencies are all ``verified`` and not locally task-blocked."""
         tasks = self.list_tasks(goal_id)
+        locally_blocked: set[str] = set()
+        for apr in self.list_approvals(goal_id, status="pending"):
+            det = apr.get("details") or {}
+            if isinstance(det, dict) and det.get("scope") == "task" and det.get("task_id"):
+                locally_blocked.add(str(det["task_id"]))
         status_by_id = {t["task_id"]: t["status"] for t in tasks}
         ready: list[dict[str, Any]] = []
         for t in tasks:
             if t["status"] != "pending":
                 continue
+            if t["task_id"] in locally_blocked:
+                continue
             if all(status_by_id.get(dep) == "verified" for dep in t["depends_on"]):
                 ready.append(t)
-        return sorted(ready,key=lambda task: (task["kind"] != "final",task["optional"]))
+        return sorted(ready, key=lambda task: (task["kind"] != "final", task["optional"]))
+
+    def block_task_locally(
+        self,
+        goal_id: str,
+        task_id: str,
+        *,
+        kind: str = "task_decision",
+        title: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Block ONLY one task (and its DAG dependents) via a task-scoped pending approval.
+
+        Unlike goal-level ``needs_human``, the Goal stays ``active`` so independent
+        sibling tasks keep running and concurrency slots are released immediately.
+        """
+        now = _utc_now()
+        with self._tx() as conn:
+            grow = conn.execute("SELECT goal_id FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            if grow is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            trow = conn.execute(
+                "SELECT task_id, subject, status FROM tasks WHERE task_id = ? AND goal_id = ?",
+                (task_id, goal_id),
+            ).fetchone()
+            if trow is None:
+                raise NotFoundError(f"task not found: {task_id}")
+            if trow["status"] == "verified":
+                raise ConflictError("cannot locally block an already verified task")
+            aid = f"apr-{uuid.uuid4().hex[:8]}"
+            det = {**(details or {}), "scope": "task", "task_id": task_id}
+            apr_title = title.strip() or f"Task {task_id} ({trow['subject']}) requires input"
+            conn.execute(
+                """INSERT INTO human_approvals
+                   (approval_id, goal_id, kind, title, details_json, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
+                (aid, goal_id, kind, apr_title, json.dumps(det, ensure_ascii=True, sort_keys=True), now),
+            )
+            self._append_event(
+                conn,
+                goal_id,
+                "task.locally_blocked",
+                {"task_id": task_id, "approval_id": aid, "kind": kind, "title": apr_title},
+            )
+            return {"ok": True, "approval_id": aid, "goal_id": goal_id, "task_id": task_id, "scope": "task"}
+
+    def requeue_task(
+        self,
+        goal_id: str,
+        task_id: str,
+        *,
+        expected_revision: int,
+        reason: str = "requeued",
+        host: str = "hub",
+    ) -> dict[str, Any]:
+        """CAS-protected re-queue of a failed or locally-blocked task (never touches verified/final tasks)."""
+        now = _utc_now()
+        with self._tx() as conn:
+            grow = conn.execute("SELECT * FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            if grow is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            if int(grow["revision"]) != int(expected_revision):
+                raise ConflictError("stale goal revision")
+            trow = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ? AND goal_id = ?",
+                (task_id, goal_id),
+            ).fetchone()
+            if trow is None:
+                raise NotFoundError(f"task not found: {task_id}")
+            if trow["kind"] == "final" or trow["status"] == "verified":
+                raise ConflictError(f"cannot requeue task in status {trow['status']!r} / kind {trow['kind']!r}")
+            # Resolve any task-scoped pending approvals for this task
+            rows = conn.execute(
+                "SELECT approval_id, details_json FROM human_approvals WHERE goal_id = ? AND status = 'pending'",
+                (goal_id,),
+            ).fetchall()
+            resolved_aprs: list[str] = []
+            for r in rows:
+                try:
+                    det = json.loads(r["details_json"] or "{}")
+                except Exception:
+                    det = {}
+                if isinstance(det, dict) and det.get("scope") == "task" and det.get("task_id") == task_id:
+                    conn.execute(
+                        "UPDATE human_approvals SET status = 'approved', decision_note = ?, decided_at = ? "
+                        "WHERE approval_id = ?",
+                        (f"requeued:{reason}", now, r["approval_id"]),
+                    )
+                    resolved_aprs.append(r["approval_id"])
+            conn.execute(
+                "UPDATE tasks SET status = 'pending', revision = revision + 1, updated_at = ? "
+                "WHERE task_id = ? AND goal_id = ?",
+                (now, task_id, goal_id),
+            )
+            new_rev = int(grow["revision"]) + 1
+            conn.execute(
+                "UPDATE goals SET revision = ?, updated_at = ? WHERE goal_id = ?",
+                (new_rev, now, goal_id),
+            )
+            self._append_event(
+                conn,
+                goal_id,
+                "task.requeued",
+                {"task_id": task_id, "reason": reason, "host": host, "resolved_approvals": resolved_aprs},
+            )
+            return {
+                "ok": True,
+                "goal_id": goal_id,
+                "task_id": task_id,
+                "goal_revision": new_rev,
+                "status": "pending",
+                "resolved_approvals": resolved_aprs,
+            }
+
+    def add_constraint(
+        self,
+        goal_id: str,
+        *,
+        body: str,
+        invalidation_condition: str = "",
+        supersedes_id: str = "",
+    ) -> dict[str, Any]:
+        from . import constraints as _constraints
+
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
+                raise NotFoundError(f"goal not found: {goal_id}")
+            rec = _constraints.add_constraint(
+                conn,
+                goal_id=goal_id,
+                body=body,
+                invalidation_condition=invalidation_condition,
+                supersedes_id=supersedes_id,
+            )
+            self._append_event(conn, goal_id, "goal.constraint_added", {"constraint_id": rec["constraint_id"]})
+            return rec
+
+    def close_constraint(self, goal_id: str, constraint_id: str, *, reason: str = "resolved") -> dict[str, Any]:
+        from . import constraints as _constraints
+
+        with self._tx() as conn:
+            rec = _constraints.close_constraint(conn, goal_id=goal_id, constraint_id=constraint_id, reason=reason)
+            self._append_event(
+                conn, goal_id, "goal.constraint_closed", {"constraint_id": constraint_id, "reason": reason}
+            )
+            return rec
+
+    def list_constraints(self, goal_id: str, *, active_only: bool = False) -> list[dict[str, Any]]:
+        from . import constraints as _constraints
+
+        with self._tx() as conn:
+            return _constraints.list_constraints(conn, goal_id, active_only=active_only)
 
     # ------------------------------------------------------------------
     # Budget Ledger (Reserve-Before-Dispatch -> Settle-Actual)

@@ -1972,6 +1972,7 @@ def _build_worker_prompt(
     prior_attempts: list[dict[str, Any]] | None = None,
     adapter: str = "cli",
     scratch_dir: Path | None = None,
+    constraints_tail: str = "",
 ) -> str:
     """Build a unified, host-agnostic outer-loop worker assignment prompt.
 
@@ -1987,17 +1988,9 @@ def _build_worker_prompt(
     lines = [
         "## Delivery Boundaries (Zero-Trust Hard Rules)",
         "- Keep all production/delivery edits strictly inside this isolated git worktree and allowed write scopes.",
+        "- Inspect the codebase, verify locally, and leave clean file edits in the worktree "
+        "(commit if your sandbox permits, or leave modified files for Kapi to seal as a candidate commit).",
     ]
-    if adapter == "openai_compat":
-        lines.append(
-            "- Use the available tools (`list_files`, `grep_files`, `read_file`, `write_file`, `edit_file`, `run_command`) "
-            "to inspect code, test locally, and leave your changes committed or cleanly written in the worktree."
-        )
-    else:
-        lines.append(
-            "- Inspect the codebase, verify locally, and leave clean file edits in the worktree "
-            "(commit if your sandbox permits, or leave modified files for Kapi to seal as a candidate commit)."
-        )
     lines.extend(
         [
             "- NEVER modify protected Verifier/Oracle, Holdout test, or Kapi kernel files.",
@@ -2106,6 +2099,9 @@ def _build_worker_prompt(
         lines.append("## Previously Falsified Routes (Do Not Repeat)")
         for ev in falsified_routes[:8]:
             lines.append(f"- [{ev.get('commit_sha') or '-'}] {ev['summary']}")
+    if constraints_tail and constraints_tail.strip():
+        lines.append("")
+        lines.append(constraints_tail.strip())
     return "\n".join(lines) + "\n"
 
 
@@ -3932,6 +3928,15 @@ def run_tick(
             contracts.expose_snapshot(goal["contract"],exec_cwd)
             snapshot_exposed = True
         scratch_dir = Path(tempfile.mkdtemp(prefix=f"kapi-scratch-{aid}-")).resolve()
+        _constraints_tail = ""
+        try:
+            from . import constraints as _constraints
+
+            with store._tx() as _cconn:
+                _constraints_tail = _constraints.render_constraints_tail(_cconn, goal_id)["text"]
+        except Exception:
+            _constraints_tail = ""
+
         prompt = _build_worker_prompt(
             goal,
             task,
@@ -3939,6 +3944,7 @@ def run_tick(
             prior_attempts=prior_attempts,
             adapter=gen_profile.adapter,
             scratch_dir=scratch_dir,
+            constraints_tail=_constraints_tail,
         )
 
         if _has_wrapped_cycle(dispatch_fn):

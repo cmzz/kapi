@@ -187,8 +187,11 @@ WARM_RETRY_REQUIRED_FIELDS = (
 
 
 def ensure_provider_sessions_table(conn: sqlite3.Connection) -> None:
-    """Lazily create provider_sessions without altering DDL_31 schema hash."""
-    conn.executescript(_PROVIDER_SESSIONS_DDL)
+    """Lazily create provider_sessions using conn.execute() so active transactions stay intact."""
+    for stmt in _PROVIDER_SESSIONS_DDL.split(";"):
+        s = stmt.strip()
+        if s:
+            conn.execute(s)
 
 
 def record_provider_session(

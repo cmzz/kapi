@@ -1,0 +1,190 @@
+"""Working-State Constraints Ledger (<= 500 token hard cap, tail-injected for KV cache).
+
+Lazy SQLite table ``goal_constraints`` keeps DDL_31 SHA-256 untouched.
+Constraints represent active human/coordinator decisions or discoveries that
+override prior assumptions without rewriting frozen OpenSpec contracts.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import time
+import uuid
+from typing import Any
+
+MAX_CONSTRAINTS_LEDGER_TOKENS = 500
+
+_GOAL_CONSTRAINTS_DDL = """
+CREATE TABLE IF NOT EXISTS goal_constraints (
+    constraint_id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    supersedes_id TEXT NOT NULL DEFAULT '',
+    invalidation_condition TEXT NOT NULL DEFAULT '',
+    close_reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_constraints_goal_status
+    ON goal_constraints(goal_id, status, created_at ASC);
+"""
+
+
+def ensure_constraints_table(conn: sqlite3.Connection) -> None:
+    """Create goal_constraints using conn.execute() so active SQLite transactions stay intact."""
+    for stmt in _GOAL_CONSTRAINTS_DDL.split(";"):
+        s = stmt.strip()
+        if s:
+            conn.execute(s)
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative UTF-8 byte/4 token estimator (matching kapi.telemetry)."""
+    b = len((text or "").encode("utf-8", errors="replace"))
+    return (b + 3) // 4 if b > 0 else 0
+
+
+def add_constraint(
+    conn: sqlite3.Connection,
+    *,
+    goal_id: str,
+    body: str,
+    invalidation_condition: str = "",
+    supersedes_id: str = "",
+) -> dict[str, Any]:
+    ensure_constraints_table(conn)
+    clean_body = " ".join((body or "").split()).strip()
+    if not clean_body:
+        raise ValueError("constraint body must be non-empty")
+    if estimate_tokens(clean_body) > MAX_CONSTRAINTS_LEDGER_TOKENS:
+        raise ValueError(f"single constraint exceeds {MAX_CONSTRAINTS_LEDGER_TOKENS} token cap")
+    now = time.time()
+    cid = f"cst-{uuid.uuid4().hex[:10]}"
+    if supersedes_id:
+        row = conn.execute(
+            "SELECT constraint_id FROM goal_constraints WHERE constraint_id = ? AND goal_id = ?",
+            (supersedes_id, goal_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"superseded constraint not found: {supersedes_id}")
+        conn.execute(
+            "UPDATE goal_constraints SET status = 'superseded', close_reason = ?, updated_at = ? "
+            "WHERE constraint_id = ? AND goal_id = ?",
+            (f"superseded_by:{cid}", now, supersedes_id, goal_id),
+        )
+    conn.execute(
+        """
+        INSERT INTO goal_constraints (
+            constraint_id, goal_id, body, status, supersedes_id,
+            invalidation_condition, close_reason, created_at, updated_at
+        ) VALUES (?, ?, ?, 'active', ?, ?, '', ?, ?)
+        """,
+        (cid, goal_id, clean_body, supersedes_id or "", invalidation_condition.strip(), now, now),
+    )
+    return {
+        "constraint_id": cid,
+        "goal_id": goal_id,
+        "body": clean_body,
+        "status": "active",
+        "supersedes_id": supersedes_id or "",
+        "invalidation_condition": invalidation_condition.strip(),
+        "close_reason": "",
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def close_constraint(
+    conn: sqlite3.Connection,
+    *,
+    goal_id: str,
+    constraint_id: str,
+    reason: str = "resolved",
+) -> dict[str, Any]:
+    ensure_constraints_table(conn)
+    now = time.time()
+    cur = conn.execute(
+        "UPDATE goal_constraints SET status = 'closed', close_reason = ?, updated_at = ? "
+        "WHERE constraint_id = ? AND goal_id = ?",
+        (reason.strip() or "resolved", now, constraint_id, goal_id),
+    )
+    if cur.rowcount == 0:
+        raise KeyError(f"constraint not found: {constraint_id}")
+    row = conn.execute(
+        "SELECT * FROM goal_constraints WHERE constraint_id = ? AND goal_id = ?",
+        (constraint_id, goal_id),
+    ).fetchone()
+    return dict(row) if isinstance(row, sqlite3.Row) else {"constraint_id": constraint_id, "status": "closed"}
+
+
+def list_constraints(
+    conn: sqlite3.Connection,
+    goal_id: str,
+    *,
+    active_only: bool = False,
+) -> list[dict[str, Any]]:
+    ensure_constraints_table(conn)
+    if active_only:
+        rows = conn.execute(
+            "SELECT * FROM goal_constraints WHERE goal_id = ? AND status = 'active' "
+            "ORDER BY created_at ASC, rowid ASC",
+            (goal_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM goal_constraints WHERE goal_id = ? ORDER BY created_at ASC, rowid ASC",
+            (goal_id,),
+        ).fetchall()
+    cols = [
+        "constraint_id", "goal_id", "body", "status", "supersedes_id",
+        "invalidation_condition", "close_reason", "created_at", "updated_at",
+    ]
+    return [dict(r) if isinstance(r, sqlite3.Row) else dict(zip(cols, r)) for r in rows]
+
+
+def render_constraints_tail(
+    conn: sqlite3.Connection,
+    goal_id: str,
+    *,
+    max_tokens: int = MAX_CONSTRAINTS_LEDGER_TOKENS,
+) -> dict[str, Any]:
+    """Render active constraints as a compact tail block strictly capped at <= max_tokens.
+
+    When total active constraints exceed ``max_tokens``, keeps the newest active constraints
+    within budget and reports ``truncated=True`` so KV prefix cache & context stay lean.
+    """
+    active = list_constraints(conn, goal_id, active_only=True)
+    if not active:
+        return {"text": "", "tokens": 0, "included_ids": [], "truncated": False, "digest": ""}
+
+    header = "## Working-State Constraints (Active Ledger)"
+    budget = max(32, int(max_tokens))
+    used = estimate_tokens(header + "\n")
+    chosen_rev: list[tuple[str, str]] = []
+    truncated = False
+
+    # Prefer newest active constraints if over budget, then restore chronological order
+    for item in reversed(active):
+        inv = f" [invalidate if: {item['invalidation_condition']}]" if item.get("invalidation_condition") else ""
+        line = f"- [{item['constraint_id']}] {item['body']}{inv}"
+        toks = estimate_tokens(line + "\n")
+        if used + toks > budget:
+            truncated = True
+            continue
+        used += toks
+        chosen_rev.append((item["constraint_id"], line))
+
+    chosen = list(reversed(chosen_rev))
+    lines = [header, *(ln for _, ln in chosen)]
+    if truncated:
+        lines.append("- [truncated: older constraints omitted to enforce <=500 token cap]")
+    text = "\n".join(lines)
+    return {
+        "text": text,
+        "tokens": estimate_tokens(text),
+        "included_ids": [cid for cid, _ in chosen],
+        "truncated": truncated,
+        "digest": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+    }

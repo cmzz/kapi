@@ -279,7 +279,26 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gd = sub_goal.add_parser("digest", help="Output structured Executive Digest (JSON or Markdown)")
     p_gd.add_argument("--goal-id", required=True)
     p_gd.add_argument("--format", choices=["json", "markdown"], default="json")
+    p_gd.add_argument("--since", default=None, help="Incremental cursor (`<event_id>:<revision>`) returning delta + prefix_hash + refs")
     p_gd.set_defaults(handler=cmd_goal_digest, _cmd_path="goal digest")
+
+    p_gcst = sub_goal.add_parser("constrain", help="Manage <=500-token Working-State Constraints Ledger for a goal")
+    sub_gcst = p_gcst.add_subparsers(dest="constrain_cmd", required=True)
+    p_gc_add = sub_gcst.add_parser("add", help="Add an active working-state constraint (tail-injected for KV cache)")
+    p_gc_add.add_argument("--goal-id", required=True)
+    p_gc_add.add_argument("--body", required=True)
+    p_gc_add.add_argument("--invalidate-if", dest="invalidation_condition", default="")
+    p_gc_add.add_argument("--supersedes", dest="supersedes_id", default="")
+    p_gc_add.set_defaults(handler=cmd_goal_constrain_add, _cmd_path="goal constrain add")
+    p_gc_cls = sub_gcst.add_parser("close", help="Close an active working-state constraint")
+    p_gc_cls.add_argument("--goal-id", required=True)
+    p_gc_cls.add_argument("--constraint-id", required=True)
+    p_gc_cls.add_argument("--reason", default="resolved")
+    p_gc_cls.set_defaults(handler=cmd_goal_constrain_close, _cmd_path="goal constrain close")
+    p_gc_lst = sub_gcst.add_parser("list", help="List working-state constraints and rendered tail budget")
+    p_gc_lst.add_argument("--goal-id", required=True)
+    p_gc_lst.add_argument("--all", dest="include_all", action="store_true")
+    p_gc_lst.set_defaults(handler=cmd_goal_constrain_list, _cmd_path="goal constrain list")
 
     p_gweb = sub_goal.add_parser("dashboard", help="Launch local Mission Control web dashboard")
     p_gweb.add_argument("--host", default="127.0.0.1")
@@ -436,6 +455,12 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_rtrp = sub_rtr.add_parser("probe", help="Passively probe first-class NativeWorker CLI/ACP capabilities (zero MCP cold boot)")
     p_rtrp.add_argument("--provider", default=None, help="Optional single provider (antigravity|codex|claude|orca|t3|mcode)")
     p_rtrp.set_defaults(handler=cmd_router_probe, _cmd_path="router probe")
+
+    # ===== bench =====
+    p_bn = sub.add_parser("bench", help="Run Kapi v2.0 dual-speed Meta-Harness diagnostic benchmark slice")
+    sub_bn = p_bn.add_subparsers(dest="bench_cmd", required=True)
+    p_bnr = sub_bn.add_parser("run", help="Execute deterministic local sandbox diagnostic slice")
+    p_bnr.set_defaults(handler=cmd_bench_run, _cmd_path="bench run")
 
     # ===== workspace =====
     p_ws = sub.add_parser("workspace", help="Multi-repo virtual project workspace coordinator (Arch A)")
@@ -1249,10 +1274,57 @@ def cmd_goal_digest(args: argparse.Namespace) -> None:
         store.viewed(args.goal_id, "digest")
         if args.format == "markdown":
             print(_digest.render_digest_markdown(store, args.goal_id))
+        elif getattr(args, "since", None):
+            _io.emit(_digest.build_incremental_digest(store, args.goal_id, since=args.since))
         else:
-            _io.emit({"ok": True, **_digest.build_digest_data(store, args.goal_id)})
+            _io.emit({"ok": True, **_digest.build_incremental_digest(store, args.goal_id)})
     except NotFoundError as exc:
         _io.emit_error("not_found", str(exc), exit_code=1)
+
+
+def cmd_goal_constrain_add(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        rec = store.add_constraint(
+            args.goal_id,
+            body=args.body,
+            invalidation_condition=getattr(args, "invalidation_condition", "") or "",
+            supersedes_id=getattr(args, "supersedes_id", "") or "",
+        )
+        _io.emit({"ok": True, "constraint": rec})
+    except (NotFoundError, KeyError, ValueError) as exc:
+        _io.emit_error("constrain_add_failed", str(exc), exit_code=1)
+
+
+def cmd_goal_constrain_close(args: argparse.Namespace) -> None:
+    try:
+        store = _store_from_args(args)
+        rec = store.close_constraint(args.goal_id, args.constraint_id, reason=args.reason)
+        _io.emit({"ok": True, "constraint": rec})
+    except (NotFoundError, KeyError) as exc:
+        _io.emit_error("constrain_close_failed", str(exc), exit_code=1)
+
+
+def cmd_goal_constrain_list(args: argparse.Namespace) -> None:
+    from . import constraints as _constraints
+
+    try:
+        store = _store_from_args(args)
+        items = store.list_constraints(args.goal_id, active_only=not getattr(args, "include_all", False))
+        with store._tx() as conn:
+            rendered = _constraints.render_constraints_tail(conn, args.goal_id)
+        _io.emit({"ok": True, "goal_id": args.goal_id, "constraints": items, "tail": rendered})
+    except NotFoundError as exc:
+        _io.emit_error("not_found", str(exc), exit_code=1)
+
+
+def cmd_bench_run(args: argparse.Namespace) -> None:
+    from . import bench as _bench
+
+    res = _bench.run_benchmark_slice()
+    _io.emit(res)
+    if not res.get("passed"):
+        sys.exit(1)
 
 
 def cmd_goal_dashboard(args: argparse.Namespace) -> None:

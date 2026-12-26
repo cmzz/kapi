@@ -99,6 +99,7 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": ["json", "markdown"],
                     "default": "json",
                 },
+                "since": {"type": "string"},
             },
             "required": ["goal_id"],
             "additionalProperties": False,
@@ -709,10 +710,11 @@ def _tool_goal_status(
     *,
     db_path: Path | None,
 ) -> dict[str, Any]:
-    _check_extra_keys(arguments, {"goal_id", "db_path", "format"})
+    _check_extra_keys(arguments, {"goal_id", "db_path", "format", "since"})
     goal_id = _require_str(arguments, "goal_id")
     arg_db = _optional_str(arguments, "db_path")
     fmt = _optional_str(arguments, "format") or "json"
+    since = _optional_str(arguments, "since")
     if fmt not in ("json", "markdown"):
         raise _InvalidParamsError("argument 'format' must be 'json' or 'markdown'")
 
@@ -753,7 +755,7 @@ def _tool_goal_status(
                 md = md.rstrip() + "\n" + "\n".join(wave_lines) + "\n"
             return _tool_text_result(md, is_error=False)
 
-        digest_data = _build_digest_for_goal(store, goal_id)
+        digest_data = _digest.build_incremental_digest(store, goal_id, since=since)
     except NotFoundError as exc:
         return _tool_json_result(
             {"ok": False, "error": "goal_not_found", "goal_id": goal_id, "detail": str(exc)},

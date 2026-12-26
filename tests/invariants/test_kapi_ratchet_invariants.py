@@ -98,3 +98,45 @@ def test_ratchet_telemetry_contract_registered():
     assert emitted, "ratchet.py 应至少 emit 一类 check.* 事件"
     missing = emitted - set(_telemetry.EMIT_FIELD_CONTRACT.keys())
     assert not missing, f"ratchet.py 存在未登记的 telemetry kind：{sorted(missing)}"
+
+
+def test_v2_meta_harness_slimming_and_zero_trust_invariants():
+    """R-KAPI-4: Permanent v2.0.0 Meta-Harness architecture & slimming redlines.
+
+    1. Zero retired self-evolution / series / legacy single-terminal / HTTP coder loop modules.
+    2. Total Python LOC across src/kapi/ stays <= 60,000.
+    3. Zero NativeWorker provider modules import merge_queue_v3 or OracleReceipt.
+    """
+    retired_paths = (
+        "v3/remember.py",
+        "v3/learning.py",
+        "v3/experience.py",
+        "v3/evaluation.py",
+        "v3/outcomes.py",
+        "v3/evolution.py",
+        "v3/skill_trial.py",
+        "v3/series.py",
+        "v3/series_store.py",
+        "v3/worker_commands.py",
+        "v3/capabilities",
+        "pipeline.py",
+        "coder.py",
+        "auto_decide.py",
+        "plan.py",
+    )
+    still_present = [rel for rel in retired_paths if (SRC_ROOT / rel).exists()]
+    assert not still_present, f"Retired v1.x modules re-appeared: {still_present}"
+
+    total_loc = sum(
+        len(p.read_text(encoding="utf-8").splitlines())
+        for p in SRC_ROOT.rglob("*.py")
+    )
+    assert total_loc <= 60_000, f"src/kapi/ LOC ({total_loc}) exceeded v2.0.0 60,000 LOC redline"
+
+    providers_dir = SRC_ROOT / "v3" / "providers"
+    assert providers_dir.is_dir(), "src/kapi/v3/providers/ missing"
+    for py_file in sorted(providers_dir.glob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        assert "merge_queue_v3" not in src, f"NativeWorker {py_file.name} must never touch merge_queue_v3"
+        assert "OracleReceipt(" not in src, f"NativeWorker {py_file.name} must never construct OracleReceipt"
+
