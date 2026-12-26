@@ -253,10 +253,14 @@ def _run_locked(
                 or launched.get("projectId") != record["project"]
             ):
                 return result("thread_project_mismatch", uncertain=True)
-            record.update(thread=launched.get("threadId") or (str(resume_session_id) if warm_t3 else None), run=launched.get("runId"))
+            resp_tid = launched.get("threadId")
+            if warm_t3 and resp_tid is not None and resp_tid != str(resume_session_id):
+                return result("thread_identity_changed", uncertain=True)
+            record.update(thread=str(resume_session_id) if warm_t3 else resp_tid, run=launched.get("runId"), retry_strategy=eff_strategy)
             _save(session_path, record)
         thread_id = record.get("thread")
         run_id = str(record.get("run") or "")
+        eff_strategy = str(record.get("retry_strategy") or eff_strategy)
         # T3's native CLI returns an mcp:<uuid> thread id. Keep it opaque,
         # preserving the prefix on every query, and reject option-like ids.
         if (

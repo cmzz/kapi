@@ -239,17 +239,17 @@ def _sync_cursor_skills(
             or any(_is_non_regular_existing(dst / r) for r in req_keys)
         )
         if undo:
+            if bad_tree:
+                _err(key, "conflict_replaced_skill_target"); continue
             rec = state.get("cursor_skills", {}).get(key)
             if not isinstance(rec, dict):
-                if dst.is_dir() and not bad_tree and (dst / ".kapi-managed").is_file():
+                if dst.is_dir() and (dst / ".kapi-managed").is_file():
                     if not canon_map:
                         _err(key, "conflict_unverified_legacy_skill_record"); continue
                     mod = [r for r, h in canon_map.items() if (dst / r).is_file() and _sha256((dst / r).read_bytes()) != h]
                     if mod:
                         _err(key, f"conflict_modified_skill_file:{','.join(mod)}"); continue
                 actions.append({"path": key, "action": act_name, "changed": False, "applied": False}); continue
-            if bad_tree:
-                _err(key, "conflict_replaced_skill_target"); continue
             if not dst.exists():
                 if apply: state["cursor_skills"].pop(key, None)
                 actions.append({"path": key, "action": act_name, "changed": False, "applied": False}); continue

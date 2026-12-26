@@ -390,6 +390,8 @@ def recover_thread(store, goal, att, profiles=None) -> bool:
                 timed_out=True,
             )
         elif not result.ok:
+            if not result.uncertain and current.get("worktree_path"):
+                daemon._record_warm_session(store, goal, store.get_task(current["task_id"]), aid, profile, str(current.get("base_commit") or ""), str(Path(current["worktree_path"]).resolve()), "", result.actual_retry_strategy or "cold_forced", result, "failed")
             store.fail_attempt(
                 attempt_id=aid,
                 reason=result.error,

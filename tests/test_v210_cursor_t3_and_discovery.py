@@ -289,6 +289,21 @@ def test_t3code_first_class_warm_retry_and_turn_id(tmp_path: Path) -> None:
     assert res2.ok is True and res2.session_id == "mcp:th-new" and res2.actual_retry_strategy == "cold_forced"
     assert not any(c[1:3] == ["thread", "send"] for c in calls2)
 
+    # Same-project response returning a DIFFERENT threadId on warm send MUST be rejected as uncertain!
+    sess_hijack = tmp_path / "state" / "att4.json"
+    def _fake_t3_hijack(cmd, **kw):
+        if cmd[1:3] == ["project", "add"]:
+            return subprocess.CompletedProcess(cmd, 0, f"Added project proj-1 (kapi) at {wt.resolve()}.\n", "")
+        if cmd[1:3] == ["thread", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        if cmd[1:3] == ["thread", "show"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"thread": {"threadId": "mcp:th-1", "projectId": "proj-1", "model": "gpt-5.4", "providerInstanceId": "openai-default", "worktreePath": str(wt.resolve())}}), "")
+        if cmd[1:3] == ["thread", "send"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"projectId": "proj-1", "threadId": "mcp:th-HIJACKED", "runId": "run-99"}), "")
+        raise AssertionError(f"unexpected cmd: {cmd}")
+    res3 = _t3_worker.run_thread(prof, cwd=wt, attempt_id="att-4", session_path=sess_hijack, prompt="retry", timeout_sec=10, max_budget_usd=1.0, runner=_fake_t3_hijack, resume_session_id="mcp:th-1", retry_strategy="warm_resume")
+    assert res3.ok is False and res3.uncertain is True and res3.error == "thread_identity_changed"
+
 
 def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -> None:
     # 1. Canonical plugin .mcp.json & Codex manifest reference
@@ -516,7 +531,16 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     assert _wiring.wire_hosts(home=cust_home, hosts=["cursor"], apply=True)["ok"] is True
     (cust_home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {"kapi": {"command": "/my/custom/kapi"}}}), encoding="utf-8")
     assert _wiring.wire_hosts(home=cust_home, hosts=["cursor"], apply=True)["ok"] is False
-    assert json.loads((cust_home / ".cursor" / "mcp.json").read_text())["mcpServers"]["kapi"]["command"] == "/my/custom/kapi"
+    # Missing skill ownership + FIFO at SKILL.md MUST fail mixed-host undo preflight with zero writes to CLAUDE.md!
+    mf_home = tmp_path / "missing_fifo_home"
+    (mf_home / ".claude").mkdir(parents=True)
+    (mf_home / ".claude" / "CLAUDE.md").write_text("# Keep\n", encoding="utf-8")
+    assert _wiring.wire_hosts(home=mf_home, hosts=["claude"], apply=True)["ok"] is True
+    before_cl = (mf_home / ".claude" / "CLAUDE.md").read_text()
+    (mf_home / ".cursor" / "skills" / "kapi-goal").mkdir(parents=True)
+    os.mkfifo(mf_home / ".cursor" / "skills" / "kapi-goal" / "SKILL.md")
+    assert _wiring.wire_hosts(home=mf_home, hosts=["claude", "cursor"], apply=True, undo=True)["ok"] is False
+    assert (mf_home / ".claude" / "CLAUDE.md").read_text() == before_cl
 
     # Apply -> delete target -> reapply -> undo MUST NOT resurrect deleted pre-existing file!
     del_home = tmp_path / "del_home"
