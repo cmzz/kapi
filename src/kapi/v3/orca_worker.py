@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,6 +82,7 @@ class ResolvedOrcaSpec:
     model: str
     vendor_identity: str
     fingerprint: str
+    effort: str = ""
 
 
 def _det_request_id(prefix: str, *parts: str) -> str:
@@ -596,6 +598,7 @@ def dispatch_task(
             worktree_path=wt_path,
             agent_id=spec.agent_id,
             model=spec.model or None,
+            effort=spec.effort or os.environ.get("KAPI_WORKER_EFFORT", "").strip() or None,
             retry_request=start_req_id,
         )
         dispatch_id = _extract_id(started, ("dispatch", "id"), ("dispatchId",), ("id",))

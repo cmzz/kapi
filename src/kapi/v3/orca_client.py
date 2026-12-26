@@ -53,6 +53,8 @@ PROFILE_TO_ORCA_AGENT: dict[str, str] = {
     "codex": "codex",
     "mimo": "mimo-code",
     "mimo-code": "mimo-code",
+    "mcode": "mcode",
+    "minimax-code": "mcode",
     "agy": "antigravity",
     "antigravity": "antigravity",
     "opencode": "opencode",
@@ -65,7 +67,7 @@ PROFILE_TO_ORCA_AGENT: dict[str, str] = {
 
 # Agents that accept `--model` (and `--effort` with `--model`) in Orca `worker-start`.
 AGENTS_SUPPORTING_MODEL = frozenset(
-    {"claude", "codex", "copilot", "cursor", "antigravity", "opencode", "dsh", "omp"}
+    {"claude", "codex", "copilot", "cursor", "antigravity", "opencode", "dsh", "omp", "mcode"}
 )
 
 COORDINATOR_DISCONNECT_CODES = frozenset(
@@ -286,6 +288,51 @@ class OrcaClient:
         inner = self._result_dict(res.data)
         agents = inner.get("agents")
         return agents if isinstance(agents, list) else []
+
+    def agent_models(self, agent_id: str, *, environment: str = "local") -> list[dict[str, Any]]:
+        res = self._invoke(
+            ["agent", "models", "--agent", agent_id, "--environment", environment, "--json"],
+            allow_nonzero=True,
+        )
+        if not res.ok:
+            return []
+        inner = self._result_dict(res.data)
+        models = inner.get("models")
+        return models if isinstance(models, list) else []
+
+    def agent_context(self, worktree_path: Path, *, environment: str = "local") -> dict[str, Any]:
+        resolved = str(Path(worktree_path).resolve())
+        res = self._invoke(
+            ["agent-context", "--environment", environment, "--worktree", f"path:{resolved}", "--json"],
+            allow_nonzero=True,
+        )
+        return self._result_dict(res.data) if res.ok else {}
+
+    def worktree_set_comment(
+        self, worktree_path: Path, comment: str, *, environment: str = "local"
+    ) -> dict[str, Any]:
+        resolved = str(Path(worktree_path).resolve())
+        res = self._invoke(
+            [
+                "worktree", "set", "--environment", environment,
+                "--worktree", f"path:{resolved}", "--comment", comment, "--json",
+            ],
+            allow_nonzero=True,
+        )
+        return self._result_dict(res.data) if res.ok else {"ok": False, "error": res.error_message}
+
+    def reference_add(
+        self, worktree_path: Path, path_or_url: str, *, environment: str = "local"
+    ) -> dict[str, Any]:
+        resolved = str(Path(worktree_path).resolve())
+        res = self._invoke(
+            [
+                "reference", "add", "--environment", environment,
+                "--worktree", f"path:{resolved}", path_or_url, "--json",
+            ],
+            allow_nonzero=True,
+        )
+        return self._result_dict(res.data) if res.ok else {"ok": False, "error": res.error_message}
 
     def worktree_show(self, worktree_path: Path) -> dict[str, Any] | None:
         resolved = str(Path(worktree_path).resolve())
@@ -516,21 +563,25 @@ class OrcaClient:
         effort: str | None = None,
         keep_open: bool = False,
         retry_request: str | None = None,
+        retry_of: str | None = None,
+        timeout_ms: int | None = None,
+        environment: str = "local",
         handle: str | None = None,
     ) -> dict[str, Any]:
         """Start one supervised Orca worker inside an existing Kapi-owned worktree.
 
-        Per Orca v1.4.320 CLI contract: creation flags (--setup, --name, --repo,
+        Per Orca v1.4.320+ CLI contract: creation flags (--setup, --name, --repo,
         --base-branch, --display-name, --comment) are rejected for existing worktrees
         and existing worktrees never rerun setup. ``--full --json`` ensures starts
         whose turn was not observed exit non-zero instead of silently returning 0.
         """
         resolved_wt = str(Path(worktree_path).resolve())
+        env_name = (environment or "local").strip() or "local"
         args = [
             "orchestration",
             "worker-start",
             "--environment",
-            "local",
+            env_name,
             "--run",
             run_id,
             "--task",
@@ -545,9 +596,13 @@ class OrcaClient:
             args += ["--model", model]
             if effort:
                 args += ["--effort", effort]
+        if timeout_ms is not None and timeout_ms > 0:
+            args += ["--timeout-ms", str(int(timeout_ms))]
         if keep_open:
             args.append("--keep-open")
-        if retry_request:
+        if retry_of:
+            args += ["--retry-of", retry_of]
+        elif retry_request:
             args += ["--retry-request", retry_request]
         args += ["--json", "--full"]
         return self._result_dict(self._invoke(args, timeout_sec=max(60.0, self.timeout_sec)).data)

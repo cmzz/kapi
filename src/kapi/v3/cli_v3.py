@@ -433,6 +433,9 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     sub_rtr = p_rtr.add_subparsers(dest="router_cmd", required=True)
     p_rtrl = sub_rtr.add_parser("list", help="List built-in and custom agent/model profiles with readiness status")
     p_rtrl.set_defaults(handler=cmd_router_list, _cmd_path="router list")
+    p_rtrp = sub_rtr.add_parser("probe", help="Passively probe first-class NativeWorker CLI/ACP capabilities (zero MCP cold boot)")
+    p_rtrp.add_argument("--provider", default=None, help="Optional single provider (antigravity|codex|claude|orca|t3|mcode)")
+    p_rtrp.set_defaults(handler=cmd_router_probe, _cmd_path="router probe")
 
     # ===== workspace =====
     p_ws = sub.add_parser("workspace", help="Multi-repo virtual project workspace coordinator (Arch A)")
@@ -1442,6 +1445,19 @@ def cmd_router_list(args: argparse.Namespace) -> None:
         status = _router.check_profile_readiness(p)
         items.append({**host.binding(p), **status, "vendor": p.vendor, "tier": p.tier, "model": p.model})
     _io.emit({"ok": True, "profiles": items})
+
+
+def cmd_router_probe(args: argparse.Namespace) -> None:
+    from . import providers as _providers
+
+    try:
+        if getattr(args, "provider", None):
+            w = _providers.get_native_worker(args.provider)
+            _io.emit({"ok": True, "provider": w.name, "snapshot": w.probe().to_dict()})
+        else:
+            _io.emit({"ok": True, "providers": _providers.probe_all_providers()})
+    except KeyError as exc:
+        _io.emit_error("unknown_provider", str(exc), exit_code=1)
 
 
 def cmd_workspace_init(args: argparse.Namespace) -> None:

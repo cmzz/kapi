@@ -4281,6 +4281,98 @@ def run_tick(
                 if adapter_code in auth_codes
                 else (fail_reason if fail_reason in auth_codes else "")
             )
+            # Pattern 6 (v2.0): Best-effort attempt-level hidden Git checkpoint on failure for recovery/forensics ONLY
+            if wt_path is not None and wt_path.exists():
+                try:
+                    from . import providers as _providers
+
+                    _providers.create_attempt_checkpoint(
+                        wt_path,
+                        goal_id=goal_id,
+                        attempt_id=aid,
+                        message=f"kapi failed attempt checkpoint {aid}",
+                    )
+                except Exception:
+                    pass
+
+            # Pattern 2 (v2.0): Persist native session lineage when returned for 9-field Warm Retry evaluation
+            if getattr(exec_res, "session_id", ""):
+                try:
+                    from . import providers as _providers
+
+                    with store._rw() as _sconn:
+                        _providers.record_provider_session(
+                            _sconn,
+                            goal_id=goal_id,
+                            task_id=task["task_id"],
+                            attempt_id=aid,
+                            provider=gen_profile.name,
+                            provider_instance=router.profile_fingerprint(gen_profile)[:16],
+                            native_session_id=str(exec_res.session_id),
+                            native_turn_id=str(aid),
+                            parent_attempt_id=str(aid),
+                            goal_revision=int(goal.get("revision") or 1),
+                            base_commit=str(base_sha),
+                            worktree_identity=str(wt_path or repo_root),
+                            permission_fingerprint=str(gen_profile.tool_mode),
+                            model_identity=router.canonical_profile_identity(gen_profile),
+                            retry_strategy="cold_forced",
+                            status="failed",
+                        )
+                except Exception:
+                    pass
+
+            # Pattern 4 (v2.0): Structured provider_quota with valid future resetAt (<= 8d) parks goal without burning retry
+            try:
+                from . import providers as _providers
+
+                _ul = _providers.classify_usage_limit(
+                    f"{fail_reason}\n{exec_res.output or ''}"
+                )
+            except Exception:
+                _ul = None
+            if _ul is not None and _ul.auto_resumable and _ul.reset_at is not None:
+                store.fail_attempt(
+                    attempt_id=aid,
+                    reason=f"quota_wait:{_ul.reason}",
+                    actual_usd=settle_actual,
+                    budget_violation=False,
+                    usage_source=exec_usage_src,
+                    consume_retry=False,
+                )
+                with store._rw() as _qconn:
+                    _qconn.execute(
+                        "UPDATE goals SET wake_at = ?, blocked_code = 'quota_wait', "
+                        "blocked_message = ?, updated_at = ? WHERE goal_id = ?",
+                        (
+                            float(_ul.reset_at),
+                            f"Account quota exhausted ({_ul.reason}); auto-resuming at resetAt.",
+                            time.time(),
+                            goal_id,
+                        ),
+                    )
+                    store._append_event(
+                        _qconn,
+                        goal_id,
+                        "goal.quota_parked",
+                        {
+                            "attempt_id": aid,
+                            "provider": gen_profile.name,
+                            "wait_kind": _ul.wait_kind,
+                            "reset_at": float(_ul.reset_at),
+                            "reason": _ul.reason,
+                        },
+                    )
+                return {
+                    "ok": True,
+                    "goal_id": goal_id,
+                    "attempt_id": aid,
+                    "action": "quota_parked",
+                    "wait_kind": "quota",
+                    "wake_at": float(_ul.reset_at),
+                    "reason": _ul.reason,
+                }
+
             if classified_auth in auth_codes:
                 known_usd_val = getattr(exec_res, "known_usd", None)
                 known_usd_pos = (

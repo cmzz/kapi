@@ -3434,7 +3434,7 @@ def decode(protocol: str, text: str) -> Reply:
         not records
         and text
         and protocol
-        not in ("codex", "opencode", "claude", "qwen", "kimi", "qoder", "agy")
+        not in ("codex", "opencode", "claude", "qwen", "kimi", "qoder", "agy", "mcode")
     ):
         reply.output = text
     if saw_conflicting_event_type and (

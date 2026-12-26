@@ -338,6 +338,13 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
         input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
         passthrough_env=("KIMI_CODE_API_KEY",),
     ),
+    "mcode": ModelProfile(
+        name="mcode", vendor="minimax", adapter="cli", tier="mid",
+        model="MiniMax-M4", cli_bin="mcode", protocol="mcode",
+        cli_args=("exec", "--output-format=stream-json"),
+        input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
+        passthrough_env=("MINIMAX_API_KEY",),
+    ),
     "zcode": ModelProfile(
         name="zcode", vendor="zhipu", adapter="handoff", tier="mid", model="glm-5.4",
         input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
@@ -763,6 +770,7 @@ _HELP_REQUIRED = {
     "qoder": ("--print", "--model", "--output-format", "--permission-mode"),
     "qwen": ("--prompt", "--model", "--output-format", "--approval-mode"),
     "kimi": ("--prompt", "--model", "--output-format"),
+    "mcode": ("--output-format",),
     "t3": ("--provider", "--model", "--json"),
     "aider": ("--model", "--message"),
     "dsh": ("--profile",),
@@ -773,7 +781,7 @@ _HELP_REQUIRED = {
 def _probe(stamp: tuple[str, int, int], protocol: str, t3_home: str | None = None) -> str:
     if not stamp[0] or protocol not in _HELP_REQUIRED:
         return ""
-    sub = {"codex": ["exec"], "opencode": ["run"], "t3": ["thread", "start"]}.get(protocol, [])
+    sub = {"codex": ["exec"], "mcode": ["exec"], "opencode": ["run"], "t3": ["thread", "start"]}.get(protocol, [])
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "TMPDIR") if key in os.environ}
     # The npm launcher selects its installed runtime by T3CODE_HOME, even for --help.
     if protocol == "t3" and t3_home:
