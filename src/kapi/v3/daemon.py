@@ -4399,7 +4399,7 @@ def run_tick(
         # Pattern 2 & 6 (v2.0): Persist native session lineage & pre-judgment hidden Git checkpoint for ALL attempts
         _record_warm_session(
             store, goal, task, aid, gen_profile, str(base_sha), task_worktree_identity,
-            warm_parent_attempt_id, executed_retry_strategy, exec_res, "completed" if exec_res.ok else "failed",
+            warm_parent_attempt_id, getattr(exec_res, "actual_retry_strategy", "") or executed_retry_strategy, exec_res, "completed" if exec_res.ok else "failed",
         )
         if wt_path is not None and wt_path.exists() and (has_tree_change or not exec_res.ok):
             try:

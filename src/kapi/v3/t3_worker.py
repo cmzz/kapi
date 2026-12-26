@@ -116,6 +116,7 @@ def _run_locked(
     deadline = time.monotonic() + timeout_sec
     thread_id = ""
     run_id = ""
+    eff_strategy = ""
 
     def result(error="", *, uncertain=False, dispatched=True, output=""):
         return ExecutionResult(
@@ -131,6 +132,7 @@ def _run_locked(
             session_id=thread_id,
             turn_id=run_id,
             usage_source="reserved",
+            actual_retry_strategy=eff_strategy,
         )
 
     def invoke(*args: str, text: str | None = None):
@@ -224,10 +226,12 @@ def _run_locked(
                 except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError):
                     warm_t3 = False
             if warm_t3:
+                eff_strategy = "warm_resume"
                 launched = json.loads(
                     invoke("thread", "send", "--thread", str(resume_session_id), "-", "--json", text=prompt)
                 )
             else:
+                eff_strategy = "cold_forced" if retry_strategy == "warm_resume" else (retry_strategy or "")
                 launched = json.loads(
                     invoke(
                         "thread",

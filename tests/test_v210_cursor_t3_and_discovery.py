@@ -286,7 +286,7 @@ def test_t3code_first_class_warm_retry_and_turn_id(tmp_path: Path) -> None:
         timeout_sec=10, max_budget_usd=1.0, runner=_fake_t3_mismatch,
         resume_session_id="mcp:other", retry_strategy="warm_resume",
     )
-    assert res2.ok is True and res2.session_id == "mcp:th-new"
+    assert res2.ok is True and res2.session_id == "mcp:th-new" and res2.actual_retry_strategy == "cold_forced"
     assert not any(c[1:3] == ["thread", "send"] for c in calls2)
 
 
@@ -466,6 +466,33 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     (dir_home / ".cursor" / "mcp.json").mkdir(parents=True)
     d_res = _wiring.wire_hosts(home=dir_home, hosts=["cursor"], apply=True)
     assert d_res["ok"] is False and not (dir_home / ".cursor" / "skills").exists()
+
+    # Regular file or symlink at ~/.cursor/skills MUST fail preflight across multi-host apply/undo with ZERO writes!
+    bad_sk_home = tmp_path / "bad_skills_parent"
+    (bad_sk_home / ".cursor").mkdir(parents=True)
+    (bad_sk_home / ".cursor" / "skills").write_text("not a dir", encoding="utf-8")
+    (bad_sk_home / ".claude").mkdir(parents=True)
+    (bad_sk_home / ".claude" / "CLAUDE.md").write_text("# Orig\n", encoding="utf-8")
+    m_res = _wiring.wire_hosts(home=bad_sk_home, hosts=["claude", "cursor"], apply=True)
+    assert m_res["ok"] is False and (bad_sk_home / ".claude" / "CLAUDE.md").read_text() == "# Orig\n"
+
+    # Symlinked ~/.cursor/skills MUST NOT write into or delete from redirected external dir!
+    sym_sk_home, ext_sk = tmp_path / "sym_sk_home", tmp_path / "ext_sk"
+    (sym_sk_home / ".cursor").mkdir(parents=True)
+    ext_sk.mkdir()
+    (sym_sk_home / ".cursor" / "skills").symlink_to(ext_sk)
+    assert _wiring.wire_hosts(home=sym_sk_home, hosts=["cursor"], apply=True)["ok"] is False
+    assert not any(ext_sk.iterdir())
+
+    # Apply -> manual delete -> undo MUST prune stale ownership record on disk so recreated file isn't deleted later!
+    pr_home, pr_repo = tmp_path / "prune_home", tmp_path / "prune_repo"
+    pr_repo.mkdir()
+    assert _wiring.wire_hosts(home=pr_home, repo_root=pr_repo, hosts=["t3"], apply=True)["ok"] is True
+    (pr_repo / "AGENTS.md").unlink()
+    assert _wiring.wire_hosts(home=pr_home, repo_root=pr_repo, hosts=["t3"], apply=True, undo=True)["ok"] is True
+    (pr_repo / "AGENTS.md").write_text("# Brand new user file\n", encoding="utf-8")
+    assert _wiring.wire_hosts(home=pr_home, repo_root=pr_repo, hosts=["t3"], apply=True, undo=True)["ok"] is True
+    assert (pr_repo / "AGENTS.md").read_text() == "# Brand new user file\n"
 
     # Duplicate host selection ['t3', 't3'] still records ownership state and undoes cleanly!
     dup_home, dup_repo = tmp_path / "dup_home", tmp_path / "dup_repo"

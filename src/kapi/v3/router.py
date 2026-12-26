@@ -169,6 +169,7 @@ class ExecutionResult:
     provider_failure_code: str = ""
     pre_inference_auth_failure: bool = False
     usage_limit_event: dict[str, Any] | None = None
+    actual_retry_strategy: str = ""
     _usage_source_explicit_empty: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

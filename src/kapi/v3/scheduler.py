@@ -522,7 +522,7 @@ def _run_local_attempt_worker(
 
             _daemon._record_warm_session(
                 store, goal_snapshot, task, aid, gen_profile, str(base_sha), wt_id,
-                warm_parent, exec_strategy, exec_res, "completed" if exec_res.ok else "failed",
+                warm_parent, getattr(exec_res, "actual_retry_strategy", "") or exec_strategy, exec_res, "completed" if exec_res.ok else "failed",
             )
             if wt_path is not None and wt_path.exists() and (has_tree_change or not exec_res.ok):
                 try:

@@ -59,50 +59,50 @@ def _save_state(home: Path, state: dict[str, Any]) -> None:
 
 
 def _load_skill_payloads(plugin_root: Path | None) -> dict[str, tuple[str, bytes]]:
-    """Load (SKILL.md, references/<name>.md) from source checkout or installed wheel resources."""
     out: dict[str, tuple[str, bytes]] = {}
     pkg_skills = Path(__file__).resolve().parent / "v3" / "static" / "skills"
     src_root = plugin_root or (Path(__file__).resolve().parents[2] / "plugins" / "kapi")
     for name in ("kapi-goal", "kapi-spec"):
-        src_skill = src_root / "skills" / name / "SKILL.md"
-        src_cmd = src_root / "commands" / f"{name}.md"
-        pkg_skill = pkg_skills / name / "SKILL.md"
-        pkg_cmd = pkg_skills / name / "references" / f"{name}.md"
-        if src_skill.is_file() and src_cmd.is_file():
-            out[name] = (src_skill.read_text(encoding="utf-8").replace("../../commands/", "references/"), src_cmd.read_bytes())
-        elif pkg_skill.is_file() and pkg_cmd.is_file():
-            out[name] = (pkg_skill.read_text(encoding="utf-8").replace("../../commands/", "references/"), pkg_cmd.read_bytes())
+        for sk, cm in ((src_root / "skills" / name / "SKILL.md", src_root / "commands" / f"{name}.md"), (pkg_skills / name / "SKILL.md", pkg_skills / name / "references" / f"{name}.md")):
+            if sk.is_file() and cm.is_file():
+                out[name] = (sk.read_text(encoding="utf-8").replace("../../commands/", "references/"), cm.read_bytes())
+                break
     return out
 
 
 def _strip_block_only(text: str) -> str:
     if MARKER_START not in text or MARKER_END not in text:
         return text
-    s = text.index(MARKER_START)
-    e = text.index(MARKER_END) + len(MARKER_END)
-    before = text[:s].rstrip("\n")
-    after = text[e:].lstrip("\n")
-    if before and after:
-        return before + "\n\n" + after
-    return (before + after + "\n") if (before or after) else ""
+    s, e = text.index(MARKER_START), text.index(MARKER_END) + len(MARKER_END)
+    before, after = text[:s].rstrip("\n"), text[e:].lstrip("\n")
+    return (before + "\n\n" + after) if (before and after) else ((before + after + "\n") if (before or after) else "")
 
 
-def _bad_file_target(path: Path) -> str:
-    if path.is_symlink() or path.is_dir():
-        return "conflict_non_regular_file_target"
-    if path.parent.exists() and not path.parent.is_dir():
-        return "conflict_non_directory_parent"
+def _bad_dir_chain(root: Path, leaf_dir: Path) -> str:
+    cur, chain = leaf_dir, []
+    while True:
+        chain.append(cur)
+        if cur == root or cur.parent == cur: break
+        cur = cur.parent
+    for p in reversed(chain):
+        if p != root and (p.is_symlink() or (p.exists() and not p.is_dir())):
+            return "conflict_invalid_parent_directory"
     return ""
 
 
-def _upsert_managed_file(path: Path, content_fn: Callable[[str], str], state: dict[str, Any], *, apply: bool) -> dict[str, Any]:
+def _bad_file_target(path: Path, *, root: Path | None = None) -> str:
+    if path.is_symlink() or path.is_dir():
+        return "conflict_non_regular_file_target"
+    return _bad_dir_chain(root, path.parent) if root is not None else ("conflict_non_directory_parent" if (path.parent.is_symlink() or (path.parent.exists() and not path.parent.is_dir())) else "")
+
+
+def _upsert_managed_file(path: Path, content_fn: Callable[[str], str], state: dict[str, Any], *, apply: bool, root: Path | None = None) -> dict[str, Any]:
     key = str(path)
-    if err := _bad_file_target(path):
+    if err := _bad_file_target(path, root=root):
         return {"path": key, "action": "upsert_managed_block", "changed": False, "error": err}
     existed = path.is_file()
     old_bytes = path.read_bytes() if existed else b""
-    old_text = old_bytes.decode("utf-8", errors="replace") if existed else ""
-    new_bytes = content_fn(old_text).encode("utf-8")
+    new_bytes = content_fn(old_bytes.decode("utf-8", errors="replace") if existed else "").encode("utf-8")
     changed = (not existed) or (new_bytes != old_bytes)
     if apply and changed:
         rec = state["files"].get(key)
@@ -115,35 +115,26 @@ def _upsert_managed_file(path: Path, content_fn: Callable[[str], str], state: di
     return {"path": key, "action": "upsert_managed_block", "changed": changed, "applied": bool(apply and changed)}
 
 
-def _undo_managed_file(path: Path, state: dict[str, Any], *, apply: bool) -> dict[str, Any]:
+def _undo_managed_file(path: Path, state: dict[str, Any], *, apply: bool, root: Path | None = None) -> dict[str, Any]:
     key = str(path)
-    if err := _bad_file_target(path):
+    if err := _bad_file_target(path, root=root):
         return {"path": key, "action": "remove_managed_block", "changed": False, "error": err}
     rec = state.get("files", {}).get(key)
     if not isinstance(rec, dict):
         return {"path": key, "action": "remove_managed_block", "changed": False, "applied": False}
     if not path.is_file():
-        if apply:
-            state["files"].pop(key, None)
+        if apply: state["files"].pop(key, None)
         return {"path": key, "action": "remove_managed_block", "changed": False, "applied": False}
     cur_bytes = path.read_bytes()
-    existed = bool(rec.get("existed"))
-    orig_bytes = base64.b64decode(rec.get("orig_b64", ""))
     if _sha256(cur_bytes) == rec.get("applied_sha256"):
         if apply:
-            if not existed:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_bytes(orig_bytes)
+            path.write_bytes(base64.b64decode(rec.get("orig_b64", ""))) if rec.get("existed") else path.unlink(missing_ok=True)
             state["files"].pop(key, None)
         return {"path": key, "action": "remove_managed_block", "changed": True, "applied": apply}
-    # User edited file after apply: remove ONLY Kapi's managed block, preserving every post-apply edit!
-    cur_text = cur_bytes.decode("utf-8", errors="replace")
-    stripped = _strip_block_only(cur_text).encode("utf-8")
+    stripped = _strip_block_only(cur_bytes.decode("utf-8", errors="replace")).encode("utf-8")
     changed = stripped != cur_bytes
     if apply:
-        if changed:
-            path.write_bytes(stripped)
+        if changed: path.write_bytes(stripped)
         state["files"].pop(key, None)
     return {"path": key, "action": "remove_managed_block", "changed": changed, "applied": bool(apply and changed), "preserved_user_edits": True}
 
@@ -152,17 +143,15 @@ def _inject_block(old: str, *, full_if_empty: str | None = None) -> str:
     if not old and full_if_empty is not None:
         return full_if_empty
     if MARKER_START in old and MARKER_END in old:
-        s = old.index(MARKER_START)
-        e = old.index(MARKER_END) + len(MARKER_END)
-        return old[:s] + ROUTING_BLOCK + old[e:]
+        return old[:old.index(MARKER_START)] + ROUTING_BLOCK + old[old.index(MARKER_END) + len(MARKER_END):]
     sep = "\n\n" if old and not old.endswith("\n\n") else ("\n" if old and not old.endswith("\n") else "")
     return old + sep + ROUTING_BLOCK + "\n"
 
 
-def _merge_cursor_mcp(mcp_path: Path, state: dict[str, Any], *, apply: bool, undo: bool) -> dict[str, Any]:
+def _merge_cursor_mcp(mcp_path: Path, state: dict[str, Any], *, apply: bool, undo: bool, root: Path | None = None) -> dict[str, Any]:
     key = str(mcp_path)
     desired = {"command": "kapi", "args": ["mcp"]}
-    if err := _bad_file_target(mcp_path):
+    if err := _bad_file_target(mcp_path, root=root):
         return {"path": key, "action": "remove_cursor_mcp" if undo else "upsert_cursor_mcp", "changed": False, "error": err}
     if undo:
         rec = state.get("cursor_mcp", {}).get(key)
@@ -239,6 +228,10 @@ def _sync_cursor_skills(
 
     def _err(key: str, code: str) -> None:
         actions.append({"path": key, "action": act_name, "changed": False, "error": code})
+
+    if err := _bad_dir_chain(home, skills_dir):
+        _err(str(skills_dir), err)
+        return actions
 
     for name in ("kapi-goal", "kapi-spec"):
         dst, key = skills_dir / name, str(skills_dir / name)
@@ -340,13 +333,14 @@ def wire_hosts(
     if unknown:
         raise ValueError(f"unknown wiring host(s): {', '.join(unknown)} (valid: {', '.join(ALL_HOSTS)})")
     mode = "undo" if undo else ("apply" if apply else "dry_run")
-    if st_err := _bad_file_target(_state_path(home)):
+    if st_err := _bad_file_target(_state_path(home), root=home):
         return {"ok": False, "mode": mode, "errors": [f"state:{_state_path(home)}:{st_err}"], "hosts": {}}
     if apply:
         pre = wire_hosts(home=home, repo_root=repo_root, hosts=selected, apply=False, undo=undo, which=which, plugin_root=plugin_root)
         if not pre["ok"]:
             return {**pre, "mode": mode}
     state = _load_state(home)
+    orig_state_snap = json.dumps(state, sort_keys=True)
     results: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
 
@@ -354,14 +348,15 @@ def wire_hosts(
         if h == "cursor":
             bin_path = which("cursor-agent") or which("agent") or which("cursor")
             acts = _sync_cursor_skills(home, state, apply=apply, undo=undo, plugin_root=plugin_root)
-            acts.append(_merge_cursor_mcp(home / ".cursor" / "mcp.json", state, apply=apply, undo=undo))
+            acts.append(_merge_cursor_mcp(home / ".cursor" / "mcp.json", state, apply=apply, undo=undo, root=home))
             rule_path = home / ".cursor" / "rules" / "kapi.mdc"
-            acts.append(_undo_managed_file(rule_path, state, apply=apply) if undo else _upsert_managed_file(rule_path, lambda old: _inject_block(old, full_if_empty=CURSOR_RULE_MDC), state, apply=apply))
+            acts.append(_undo_managed_file(rule_path, state, apply=apply, root=home) if undo else _upsert_managed_file(rule_path, lambda old: _inject_block(old, full_if_empty=CURSOR_RULE_MDC), state, apply=apply, root=home))
             results[h] = {"detected": bool(bin_path or (home / ".cursor").is_dir()), "binary": bin_path or "", "actions": acts}
         elif h == "t3":
             bin_path = which("t3") or which("t3code")
             target = (repo_root / "AGENTS.md") if repo_root is not None else (home / ".t3" / "AGENTS.md")
-            act = _undo_managed_file(target, state, apply=apply) if undo else _upsert_managed_file(target, _inject_block, state, apply=apply)
+            t_root = repo_root if repo_root is not None else home
+            act = _undo_managed_file(target, state, apply=apply, root=t_root) if undo else _upsert_managed_file(target, _inject_block, state, apply=apply, root=t_root)
             results[h] = {"detected": bool(bin_path or (home / ".t3").is_dir()), "binary": bin_path or "", "t3code_home": os.environ.get("T3CODE_HOME", ""), "discovery_mode": "first_class_outbound_and_agents_md", "actions": [act]}
         elif h == "agy":
             bin_path = which("agy")
@@ -370,12 +365,12 @@ def wire_hosts(
         elif h == "claude":
             bin_path = which("claude")
             target = home / ".claude" / "CLAUDE.md"
-            act = _undo_managed_file(target, state, apply=apply) if undo else _upsert_managed_file(target, _inject_block, state, apply=apply)
+            act = _undo_managed_file(target, state, apply=apply, root=home) if undo else _upsert_managed_file(target, _inject_block, state, apply=apply, root=home)
             results[h] = {"detected": bool(bin_path), "binary": bin_path or "", "duplicate_global_mcp": _has_global_mcp_entry(home / ".claude.json"), "actions": [act]}
         elif h == "codex":
             bin_path = which("codex")
             target = home / ".codex" / "AGENTS.md"
-            act = _undo_managed_file(target, state, apply=apply) if undo else _upsert_managed_file(target, _inject_block, state, apply=apply)
+            act = _undo_managed_file(target, state, apply=apply, root=home) if undo else _upsert_managed_file(target, _inject_block, state, apply=apply, root=home)
             results[h] = {"detected": bool(bin_path), "binary": bin_path or "", "duplicate_global_mcp": _has_global_mcp_entry(home / ".codex" / "config.toml"), "actions": [act]}
         elif h == "orca":
             bin_path = which("orca")
@@ -389,6 +384,6 @@ def wire_hosts(
             if a.get("error"):
                 errors.append(f"{h}:{a['path']}:{a['error']}")
 
-    if apply and not errors and any(a.get("applied") for h in results.values() for a in h.get("actions", [])):
+    if apply and not errors and json.dumps(state, sort_keys=True) != orig_state_snap:
         _save_state(home, state)
     return {"ok": not errors, "mode": mode, "errors": errors, "hosts": results}
