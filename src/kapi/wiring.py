@@ -38,10 +38,8 @@ alwaysApply: false
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
-
 def _state_path(home: Path) -> Path:
     return home / ".kapi" / "wiring-state.json"
-
 
 def _load_state(home: Path) -> dict[str, Any]:
     p = _state_path(home)
@@ -53,7 +51,6 @@ def _load_state(home: Path) -> dict[str, Any]:
         except (OSError, json.JSONDecodeError):
             pass
     return {"files": {}, "cursor_skills": {}, "cursor_mcp": {}}
-
 
 def _save_state(home: Path, state: dict[str, Any]) -> None:
     p = _state_path(home)
@@ -243,7 +240,7 @@ def _sync_cursor_skills(
                         continue
                 actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "applied": False})
                 continue
-            if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+            if dst.is_symlink() or (dst.exists() and not dst.is_dir()) or (dst / "references").is_symlink() or any((dst / r).is_symlink() for r in req_keys):
                 actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": "conflict_replaced_skill_target"})
                 continue
             if not dst.exists():
@@ -253,7 +250,8 @@ def _sync_cursor_skills(
                 continue
             leg = _load_skill_payloads(plugin_root)
             canon_u = {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(leg[name][0].encode("utf-8")), f"references/{name}.md": _sha256(leg[name][1])} if name in leg else {}
-            owned_map = {**canon_u, **(rec.get("files") if isinstance(rec.get("files"), dict) else {})}
+            owned_raw = rec.get("files") if isinstance(rec.get("files"), dict) else {}
+            owned_map = {k: v for k, v in {**canon_u, **owned_raw}.items() if k in req_keys}
             if not (req_keys <= set(owned_map)):
                 actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": "conflict_unverified_legacy_skill_record"})
                 continue
@@ -344,6 +342,10 @@ def wire_hosts(
     if unknown:
         raise ValueError(f"unknown wiring host(s): {', '.join(unknown)} (valid: {', '.join(ALL_HOSTS)})")
     mode = "undo" if undo else ("apply" if apply else "dry_run")
+    if apply:
+        pre = wire_hosts(home=home, repo_root=repo_root, hosts=selected, apply=False, undo=undo, which=which, plugin_root=plugin_root)
+        if not pre["ok"]:
+            return {**pre, "mode": mode}
     state = _load_state(home)
     results: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
@@ -387,6 +389,6 @@ def wire_hosts(
             if a.get("error"):
                 errors.append(f"{h}:{a['path']}:{a['error']}")
 
-    if apply:
+    if apply and not errors and any(a.get("applied") for h in results.values() for a in h.get("actions", [])):
         _save_state(home, state)
     return {"ok": not errors, "mode": mode, "errors": errors, "hosts": results}

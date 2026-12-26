@@ -436,8 +436,26 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
             u_unv = _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True, undo=True)
             assert u_unv["ok"] is False and any("conflict_unverified_legacy_skill_record" in e for e in u_unv["errors"])
             assert (sk_md.parent / ".kapi-managed").is_file() and sk_md.read_text() == "# User customized skill\n"
+            # Preflight MUST prevent sibling skill, MCP entry, or rule from being removed on conflict!
+            assert (ed_home / ".cursor" / "skills" / "kapi-spec" / "SKILL.md").is_file()
+            assert (ed_home / ".cursor" / "rules" / "kapi.mdc").is_file()
+            assert "kapi" in json.loads((ed_home / ".cursor" / "mcp.json").read_text())["mcpServers"]
     finally:
         _wiring._load_skill_payloads = orig_loader  # type: ignore[assignment]
+
+    # Absent state file + conflict MUST NOT create wiring-state.json; symlinked references/ MUST NOT delete external file!
+    sym_home = tmp_path / "sym_home"
+    ext_dir = tmp_path / "ext_backup"
+    ext_dir.mkdir()
+    assert _wiring.wire_hosts(home=sym_home, hosts=["cursor"], apply=True)["ok"] is True
+    refs_dir = sym_home / ".cursor" / "skills" / "kapi-goal" / "references"
+    (ext_dir / "kapi-goal.md").write_bytes((refs_dir / "kapi-goal.md").read_bytes())
+    import shutil as _sh
+    _sh.rmtree(refs_dir)
+    refs_dir.symlink_to(ext_dir)
+    u_sym = _wiring.wire_hosts(home=sym_home, hosts=["cursor"], apply=True, undo=True)
+    assert u_sym["ok"] is False and any("conflict_replaced_skill_target" in e for e in u_sym["errors"])
+    assert (ext_dir / "kapi-goal.md").is_file()
 
     # Apply -> delete target -> reapply -> undo MUST NOT resurrect deleted pre-existing file!
     del_home = tmp_path / "del_home"
