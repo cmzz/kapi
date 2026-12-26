@@ -77,7 +77,7 @@ def build(out: Path, *, force: bool = False) -> None:
             "---\n\n"
             "# Kapi Meta-Harness Routing (Tier-0/1/2)\n\n"
             "- **Tier 0**: When `.kapi/` has an active goal or pending inbox item, inspect read-only via `kapi_goal_status` / `kapi_inbox_list` (never auto-approve human decisions).\n"
-            "- **Tier 1**: For frozen `openspec/changes/*`, overnight multi-task work (`>=3` tasks), or cross-repo verification, suggest `kapi goal from-spec --preview` once and wait for confirmation.\n"
+            "- **Tier 1**: For frozen `openspec/changes/*`, overnight multi-task work (`>=3` tasks), or cross-repo verification, suggest `kapi goal from-spec --change <change-id>` (preview default) once and wait for confirmation.\n"
             "- **Tier 2**: On `/kapi-goal`, `/kapi-spec`, or active goal continuation, follow the canonical Kapi workflow.\n"
             "- **Exclusions**: NEVER invoke or suggest Kapi for quick single-file bugfixes, simple Q&A, or ad-hoc edits; ignore inside `KAPI_INTERNAL_SUBPROCESS`.\n"
         )
@@ -89,7 +89,7 @@ def build(out: Path, *, force: bool = False) -> None:
             "skills": ["./skills/kapi-goal", "./skills/kapi-spec"],
             "suggestedPrompts": [
                 "Inspect active Kapi goals and pending human inbox decisions",
-                "Run kapi goal from-spec --preview for the frozen OpenSpec change",
+                "Run kapi goal from-spec --change <change-id> to preview a frozen OpenSpec change",
                 "Draft and independently review an OpenSpec change with kapi-spec",
             ],
         }, indent=2) + "\n")

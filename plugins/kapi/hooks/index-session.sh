@@ -80,22 +80,28 @@ try:
     # Channel 2 (Tier-0 Gated Awareness): ONLY emit <=3 lines when this repo has an active Goal
     # or pending human decision. Emit strictly 0 bytes for repos without active Kapi work.
     cur = pathlib.Path(resolved_cwd)
+    home_resolved = pathlib.Path.home().resolve()
     repo_root = None
-    for cand in (cur, *cur.parents[:5]):
-        if (cand / ".kapi").exists() or (cand / ".git").exists():
+    for cand in (cur, *cur.parents[:8]):
+        if (cand / ".git").exists():
             repo_root = cand
-            if (cand / ".kapi").exists():
-                break
+            break
+        if cand != home_resolved and (cand / ".kapi").exists():
+            repo_root = cand
+            break
     if repo_root is not None:
-        mangled = str(repo_root.resolve()).replace("/", "-") or "-"
-        kapi_home = pathlib.Path(os.environ.get("KAPI_HOME") or (pathlib.Path.home() / ".kapi"))
+        mangled = str(repo_root.resolve()).replace("/", "-").lstrip("-") or "default"
+        kapi_home = pathlib.Path(os.environ.get("KAPI_HOME") or (home_resolved / ".kapi"))
+        legacy_home = home_resolved / ".spine"
         db_candidates = [
             repo_root / ".kapi" / "kapi-v3.db",
             kapi_home / "v3" / mangled / "kapi-v3.db",
+            kapi_home / "v3" / mangled / "spine-v3.db",
+            legacy_home / "v3" / mangled / "spine-v3.db",
         ]
         db_path = next((p for p in db_candidates if p.is_file()), None)
         if db_path is not None:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.2)
             try:
                 goals = conn.execute(
                     "SELECT goal_id, phase FROM goals WHERE phase IN (\x27active\x27,\x27awaiting_coordinator\x27,\x27needs_human\x27,\x27paused_budget\x27) ORDER BY updated_at DESC LIMIT 3"
@@ -106,14 +112,15 @@ try:
             finally:
                 conn.close()
             if goals or pending:
+                first_gid = goals[0][0] if goals else "<goal_id>"
                 top = ", ".join(f"{g[0]}({g[1]})" for g in goals[:2]) or "none"
                 hub_url = os.environ.get("KAPI_HUB_URL") or "http://127.0.0.1:8770/#inbox"
                 lines = [
                     f"[Kapi Active] {len(goals)} active goal(s), {pending} pending decision(s) in {repo_root.name}: {top}",
-                    "Inspect: kapi goal digest <goal_id> | kapi inbox list (MCP: kapi_goal_status / kapi_inbox_list)",
+                    f"Inspect: kapi goal digest --goal-id {first_gid} | kapi inbox list (MCP: kapi_goal_status / kapi_inbox_list)",
                 ]
                 if pending:
-                    lines.append(f"Human approval required (never auto-approve): kapi inbox decide <item_id> ... | Hub: {hub_url}")
+                    lines.append(f"Human approval required (never auto-approve): kapi inbox decide --item-id <id> --decision approved|rejected | Hub: {hub_url}")
                 sys.stdout.write("\n".join(lines) + "\n")
 except Exception:
     pass

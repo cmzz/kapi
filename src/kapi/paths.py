@@ -321,7 +321,7 @@ def read_run_json(run_json_path: Path) -> Paths:
     if mode_raw not in ("auto", "interactive"):
         mode_raw = "interactive"
     runtime_host_raw = data.get("runtime_host", "claude")
-    if runtime_host_raw not in ("claude", "codex", "kimi"):
+    if runtime_host_raw not in ("claude", "codex", "kimi", "agy", "cursor", "t3"):
         runtime_host_raw = "claude"
     return Paths(
         repo_root=Path(data["repo_root"]),

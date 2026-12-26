@@ -80,9 +80,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--runtime-host",
-        choices=["claude", "codex", "kimi"],
+        choices=["claude", "codex", "kimi", "agy", "cursor", "t3"],
         default="claude",
-        help="主 session 运行载体（默认 claude；Codex skill 传 codex；Kimi skill 传 kimi）",
+        help="主 session 运行载体（默认 claude；支持 codex / kimi / agy / cursor / t3）",
     )
     p_init.add_argument(
         "--shell-exports",

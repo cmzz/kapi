@@ -17,13 +17,15 @@ from pathlib import Path
 from . import contracts, router
 from .store import ConflictError, NotFoundError, KapiStore
 
-HOSTS = ("cli", "codex", "claude", "agy", "kimi", "orca", "mobile")
+HOSTS = ("cli", "codex", "claude", "agy", "cursor", "t3", "kimi", "orca", "mobile")
 HOST_CHOICES = ("auto", *HOSTS)
 
 _HOST_ENV_SIGNALS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("agy", ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID", "ANTIGRAVITY_AGENT", "AGY_CONVERSATION_ID", "AGY_SESSION_ID")),
     ("claude", ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")),
     ("codex", ("CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX")),
+    ("cursor", ("CURSOR_AGENT", "CURSOR_TRACE_ID")),
+    ("t3", ("T3CODE_HOME", "T3_THREAD_ID")),
     ("kimi", ("KIMI_CLI", "KIMI_SESSION_ID")),
 )
 

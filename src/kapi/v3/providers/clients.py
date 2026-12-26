@@ -64,10 +64,10 @@ def _parse_jsonl_session_fields(raw_output: str) -> dict[str, Any]:
             continue
         if not isinstance(ev, dict):
             continue
-        for k in ("session_id", "sessionId", "thread_id", "threadId"):
+        for k in ("session_id", "sessionId", "thread_id", "threadId", "chat_id", "chatId"):
             if not session_id and isinstance(ev.get(k), str) and ev[k].strip():
                 session_id = ev[k].strip()
-        for k in ("turn_id", "turnId", "message_id"):
+        for k in ("turn_id", "turnId", "runId", "run_id", "message_id"):
             if isinstance(ev.get(k), str) and ev[k].strip():
                 turn_id = ev[k].strip()
         ev_type = str(ev.get("type") or "").lower()
@@ -516,6 +516,15 @@ class MiniMaxCodeWorker(_BaseCliNativeWorker):
         return ["npx", "-y", "@minimax-ai/code-acp"]
 
 
+def resolve_cursor_binary(which_fn: Callable[[str], str | None] = shutil.which) -> str:
+    """Resolve installed Cursor CLI executable (`cursor-agent` preferred, falling back to `agent`)."""
+    if which_fn("cursor-agent"):
+        return "cursor-agent"
+    if which_fn("agent"):
+        return "agent"
+    return "cursor-agent"
+
+
 class CursorWorker(_BaseCliNativeWorker):
     """First-class Cursor Agent CLI adapter (`cursor-agent` / `agent`) with stream-json, --resume, --workspace, --sandbox, --mode plan."""
 
@@ -531,14 +540,13 @@ class CursorWorker(_BaseCliNativeWorker):
         subagent_control=False,
     )
 
-    def probe(self, *, ttl_sec: float = 300.0) -> ProviderSnapshot:
-        snap = super().probe(ttl_sec=ttl_sec)
-        if not snap.available and shutil.which("agent"):
-            return probe_cli_snapshot(self.name, "agent", self.capabilities, ttl_sec=ttl_sec)
-        return snap
+    def probe(self, *, ttl_sec: float = 300.0, runner: Callable[..., Any] | None = None) -> ProviderSnapshot:
+        exe = resolve_cursor_binary()
+        return probe_cli_snapshot(self.name, exe, self.capabilities, ttl_sec=ttl_sec, runner=runner)
 
     def _base_flags(self, req: NativeRunRequest, *, readonly: bool = False) -> list[str]:
-        cmd = [self.binary, "--print", "--output-format", "stream-json", "--sandbox", "enabled", "--workspace", str(req.cwd)]
+        exe = resolve_cursor_binary()
+        cmd = [exe, "--print", "--output-format", "stream-json", "--sandbox", "enabled", "--workspace", str(req.cwd)]
         if readonly:
             cmd += ["--mode", "plan"]
         else:

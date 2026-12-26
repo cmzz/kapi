@@ -107,12 +107,14 @@ def test_gated_session_start_hook_zero_noise_and_active_goal_card(tmp_path: Path
     p_plain = subprocess.run(["bash", str(INDEX_HOOK)], input=payload, text=True, capture_output=True, env=base_env, check=True)
     assert p_plain.stdout == ""
 
-    # 2. Active repo with Goal + pending approval -> <= 3 lines, < 300ms, includes CLI + Hub URL
-    kapi_repo = tmp_path / "kapi_repo"
-    kapi_repo.mkdir()
+    # 2. Active repo with default_db_path under $HOME/.kapi/v3/ (including '#' in path and ~/.kapi existing!)
+    (fake_home / ".kapi").mkdir(parents=True, exist_ok=True)
+    kapi_repo = fake_home / "work" / "repo#1"
+    kapi_repo.mkdir(parents=True)
     _git(kapi_repo, "init", "-b", "main")
-    (kapi_repo / ".kapi").mkdir()
-    db_path = kapi_repo / ".kapi" / "kapi-v3.db"
+    mangled = str(kapi_repo.resolve()).replace("/", "-").lstrip("-")
+    db_path = fake_home / ".kapi" / "v3" / mangled / "kapi-v3.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     st = KapiStore(db_path)
     g = st.create_goal(title="Demo", objective="Obj", repo_root=kapi_repo, base_branch="main", oracle_cmd="true", total_budget_usd=5.0, daily_budget_usd=5.0)
     st.request_human_approval(goal_id=g["goal_id"], kind="budget", title="Need approval", details={"needed_usd": 1.0})
@@ -126,8 +128,9 @@ def test_gated_session_start_hook_zero_noise_and_active_goal_card(tmp_path: Path
     lines = [ln for ln in p_active.stdout.splitlines() if ln.strip()]
     assert 1 <= len(lines) <= 3, p_active.stdout
     assert "[Kapi Active]" in lines[0] and g["goal_id"] in lines[0]
-    assert "kapi inbox decide" in p_active.stdout and "127.0.0.1:8770/#inbox" in p_active.stdout
-    assert elapsed_ms < 1500.0  # generous CI ceiling; local is ~40ms
+    assert f"--goal-id {g['goal_id']}" in p_active.stdout
+    assert "kapi inbox decide --item-id" in p_active.stdout and "127.0.0.1:8770/#inbox" in p_active.stdout
+    assert elapsed_ms < 1500.0
 
     # 3. Inside KAPI_INTERNAL_SUBPROCESS=verifier -> strictly 0 bytes stdout even on active repo!
     iso_env = {**base_env, "KAPI_INTERNAL_SUBPROCESS": "verifier"}
@@ -141,6 +144,20 @@ def test_cursor_seventh_first_class_client_and_cli_events(tmp_path: Path) -> Non
     cw = _providers.get_native_worker("cursor")
     assert isinstance(cw, _providers.CursorWorker)
     assert isinstance(_providers.get_native_worker("cursor-agent"), _providers.CursorWorker)
+    # Probe must not raise AttributeError (uses binary_path, supports runner param)
+    snap = cw.probe(ttl_sec=0.0, runner=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "2026.01.28", ""))
+    assert snap.provider == "cursor"
+    # observe() parses Cursor chatId AND T3 runId
+    obs_cur = _providers.clients._parse_jsonl_session_fields(json.dumps({"type": "result", "chatId": "c-7", "runId": "r-9", "result": "ok"}))
+    assert obs_cur["native_session_id"] == "c-7" and obs_cur["native_turn_id"] == "r-9"
+    # Host & CLI contracts accept cursor and t3
+    from kapi.v3 import host as _host
+    from kapi import cli as _cli
+    assert "cursor" in _host.HOST_CHOICES and "t3" in _host.HOST_CHOICES
+    ns = _cli._build_parser().parse_args(["init", "--runtime-host", "cursor"])
+    assert ns.runtime_host == "cursor"
+    ns2 = _cli._build_parser().parse_args(["init", "--runtime-host", "t3"])
+    assert ns2.runtime_host == "t3"
 
     req = _providers.NativeRunRequest(prompt="fix bug", cwd=tmp_path, model="sonnet-4", session_id="chat-77")
     s_argv = cw.build_start_argv(req)
@@ -258,7 +275,8 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     cur_mcp = json.loads((fake_home / ".cursor" / "mcp.json").read_text())
     assert "obsidian" in cur_mcp["mcpServers"] and cur_mcp["mcpServers"]["kapi"] == {"command": "kapi", "args": ["mcp"]}
     assert (fake_home / ".cursor" / "rules" / "kapi.mdc").is_file()
-    assert (fake_home / ".cursor" / "skills" / "kapi-goal").is_symlink()
+    assert (fake_home / ".cursor" / "skills" / "kapi-goal" / ".kapi-managed").is_file()
+    assert (fake_home / ".cursor" / "skills" / "kapi-goal" / "references" / "kapi-goal.md").is_file()
     assert _wiring.MARKER_START in (repo / "AGENTS.md").read_text()
     assert _wiring.MARKER_START in (fake_home / ".claude" / "CLAUDE.md").read_text()
 
@@ -266,7 +284,7 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     app2 = _wiring.wire_hosts(home=fake_home, repo_root=repo, hosts=["cursor", "t3", "claude"], apply=True)
     assert all(not a.get("changed") for h in app2["hosts"].values() for a in h["actions"])
 
-    # Undo restores exact clean state with zero leftover diff
+    # Undo restores exact byte-for-byte original files with zero leftover diff
     und = _wiring.wire_hosts(home=fake_home, repo_root=repo, hosts=["cursor", "t3", "claude"], apply=True, undo=True)
     assert und["ok"] is True and und["mode"] == "undo"
     assert json.loads((fake_home / ".cursor" / "mcp.json").read_text()) == existing_mcp
@@ -274,3 +292,23 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     assert not (fake_home / ".cursor" / "skills" / "kapi-goal").exists()
     assert (repo / "AGENTS.md").read_text() == "# Project Agents\n"
     assert (fake_home / ".claude" / "CLAUDE.md").read_text() == "# My Global Rules\n"
+
+    # Unmanaged assets (custom skill dir, custom kapi MCP entry, empty AGENTS.md) are NEVER clobbered!
+    unmanaged_home = tmp_path / "unmanaged_home"
+    (unmanaged_home / ".cursor" / "skills" / "kapi-goal").mkdir(parents=True)
+    (unmanaged_home / ".cursor" / "skills" / "kapi-goal" / "custom.txt").write_text("user", encoding="utf-8")
+    (unmanaged_home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {"kapi": {"command": "/custom/kapi"}}}), encoding="utf-8")
+    conflict = _wiring.wire_hosts(home=unmanaged_home, hosts=["cursor"], apply=True)
+    assert conflict["ok"] is False and any("conflict_unmanaged" in e for e in conflict["errors"])
+    assert (unmanaged_home / ".cursor" / "skills" / "kapi-goal" / "custom.txt").is_file()
+    _wiring.wire_hosts(home=unmanaged_home, hosts=["cursor"], apply=True, undo=True)
+    assert (unmanaged_home / ".cursor" / "skills" / "kapi-goal" / "custom.txt").is_file()
+    assert json.loads((unmanaged_home / ".cursor" / "mcp.json").read_text())["mcpServers"]["kapi"]["command"] == "/custom/kapi"
+
+    # Empty pre-existing file survives apply -> undo byte-for-byte (remains 0-byte file, not deleted!)
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    (empty_repo / "AGENTS.md").write_bytes(b"")
+    assert _wiring.wire_hosts(home=fake_home, repo_root=empty_repo, hosts=["t3"], apply=True)["ok"] is True
+    assert _wiring.wire_hosts(home=fake_home, repo_root=empty_repo, hosts=["t3"], apply=True, undo=True)["ok"] is True
+    assert (empty_repo / "AGENTS.md").is_file() and (empty_repo / "AGENTS.md").read_bytes() == b""

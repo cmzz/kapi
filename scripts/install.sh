@@ -45,10 +45,17 @@ fi
 echo "==> Installing kapi CLI via uv..."
 if [ -f "pyproject.toml" ] && grep -q 'name = "kapi"' pyproject.toml 2>/dev/null; then
   SRC_DIR="$(pwd)"
-  run uv tool install --force --from . kapi
+  run uv tool install --reinstall --from . kapi
 else
   run uv tool install --force "git+${REPO_URL}"
   SRC_DIR=""
+fi
+
+UV_BIN_DIR="$(uv tool dir --bin 2>/dev/null || echo "${HOME}/.local/bin")"
+export PATH="${UV_BIN_DIR}:${HOME}/.local/bin:${PATH}"
+KAPI_BIN="${UV_BIN_DIR}/kapi"
+if [ ! -x "$KAPI_BIN" ]; then
+  KAPI_BIN="kapi"
 fi
 
 if [ "$SKIP_PLUGINS" -eq 0 ]; then
@@ -94,7 +101,7 @@ if [ "$SKIP_PLUGINS" -eq 0 ]; then
 
   if command -v cursor-agent >/dev/null 2>&1 || command -v agent >/dev/null 2>&1 || [ -d "${HOME}/.cursor" ]; then
     echo "==> Cursor detected — wiring ~/.cursor/{skills,mcp.json,rules}..."
-    if run kapi doctor --wire --hosts cursor --apply; then
+    if run "$KAPI_BIN" doctor --wire --hosts cursor --apply; then
       SYNCED+=("cursor")
     else
       WARNED+=("cursor")
@@ -102,8 +109,13 @@ if [ "$SKIP_PLUGINS" -eq 0 ]; then
   fi
 
   if command -v kimi >/dev/null 2>&1; then
-    echo "==> Kimi Code detected — plugin manifest ready at $SRC_DIR/plugins/kapi/.kimi-plugin/plugin.json"
-    SYNCED+=("kimi:manifest")
+    KIMI_DIR="${HOME}/.kapi/plugins/kimi-kapi"
+    echo "==> Kimi Code detected — installing persistent plugin bundle to $KIMI_DIR..."
+    if run mkdir -p "${HOME}/.kapi/plugins" && run rm -rf "$KIMI_DIR" && run cp -R "$SRC_DIR/plugins/kapi" "$KIMI_DIR"; then
+      SYNCED+=("kimi")
+    else
+      WARNED+=("kimi")
+    fi
   fi
 
   if command -v t3 >/dev/null 2>&1 || [ -d "${HOME}/.t3" ]; then
@@ -121,12 +133,11 @@ fi
 
 echo "==> Verifying installation..."
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] kapi --version && kapi doctor && kapi goal env"
+  echo "[dry-run] $KAPI_BIN --version && $KAPI_BIN doctor && $KAPI_BIN goal env"
 else
-  export PATH="$HOME/.local/bin:$PATH"
-  kapi --version
-  kapi doctor || true
-  kapi goal env || true
+  "$KAPI_BIN" --version
+  "$KAPI_BIN" doctor || true
+  "$KAPI_BIN" goal env || true
 fi
 
 echo "==> Done! Run '/kapi-goal' (Claude Code), '\$kapi:kapi-goal' (Codex), or 'kapi goal --help'."

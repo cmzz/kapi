@@ -361,6 +361,8 @@ def run(args: argparse.Namespace) -> None:
             _io.emit_error("invalid_wiring_hosts", str(exc), exit_code=2)
             return
         _io.emit(res)
+        if not res.get("ok"):
+            raise SystemExit(1)
         return
 
     checks = gather_checks(home=home, repo_root=repo_root, which=shutil.which)

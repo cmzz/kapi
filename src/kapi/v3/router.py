@@ -707,7 +707,10 @@ def estimate_max_reservation_usd(
 
 
 def _executable_stamp(profile: ModelProfile) -> tuple[str, int, int]:
-    binary = shutil.which(profile.cli_bin) if profile.cli_bin else None
+    cli_bin = profile.cli_bin
+    if _protocol(profile) == "cursor" and cli_bin == "cursor-agent" and not shutil.which("cursor-agent") and shutil.which("agent"):
+        cli_bin = "agent"
+    binary = shutil.which(cli_bin) if cli_bin else None
     if binary:
         try:
             st = Path(binary).stat()
@@ -1175,8 +1178,11 @@ def _dispatch_cli(
 ) -> ExecutionResult:
     if not profile.cli_bin:
         raise RouterError(f"profile {profile.name!r} missing cli_bin")
-    cmd = [profile.cli_bin, *profile.cli_args]
     protocol = _protocol(profile)
+    cli_bin = profile.cli_bin
+    if protocol == "cursor" and cli_bin == "cursor-agent" and not shutil.which("cursor-agent") and shutil.which("agent"):
+        cli_bin = "agent"
+    cmd = [cli_bin, *profile.cli_args]
     if protocol in _HELP_REQUIRED and protocol != "dsh" and not _model_args(profile.cli_args):
         if not (protocol == "cursor" and (not profile.model or profile.model == "auto")):
             offset = 2 if protocol in ("codex", "opencode", "mcode") else 1

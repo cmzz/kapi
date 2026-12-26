@@ -203,13 +203,18 @@ def _run_local_attempt_worker(
                     else lease_timeout
                 )
 
-        if _daemon._dispatch_accepts_kw(dispatch_fn, "progress_callback"):
+        thread = _router._protocol(gen_profile) == "t3"
+        if thread:
+            from . import external as _external
+            dispatch_kwargs.update(attempt_id=aid, session_path=_external.session_path(store, aid))
+
+        if not thread and _daemon._dispatch_accepts_kw(dispatch_fn, "progress_callback"):
             dispatch_kwargs["progress_callback"] = lambda: store.dispatch_owned(aid, lease)
 
         with store._tx() as conn:
             conn.execute(
-                "UPDATE attempts SET profile_hash = ? WHERE attempt_id = ?",
-                (_router.profile_fingerprint(gen_profile), aid),
+                "UPDATE attempts SET external_kind = ?, profile_hash = ? WHERE attempt_id = ?",
+                ("t3" if thread else None, _router.profile_fingerprint(gen_profile), aid),
             )
 
         try:
