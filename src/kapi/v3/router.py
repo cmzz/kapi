@@ -163,6 +163,7 @@ class ExecutionResult:
     uncertain: bool = False
     usage_source: str = field(default=_OMITTED_EXEC_USAGE_SOURCE)
     session_id: str = ""
+    turn_id: str = ""
     identity_drift: bool = False
     known_usd: float | None = None
     provider_failure_code: str = ""
@@ -1214,7 +1215,7 @@ def _dispatch_cli(
         elif protocol == "mcode" and "--session" not in cmd:
             idx = 2 if (len(cmd) >= 2 and cmd[1] == "exec") else 1
             cmd[idx:idx] = ["--session", resume_session_id]
-    elif protocol in ("claude", "agy") and scratch_dir is not None and "--add-dir" not in cmd:
+    if protocol in ("claude", "agy") and scratch_dir is not None and "--add-dir" not in cmd:
         if "--" in cmd:
             opt_end_ad = cmd.index("--")
         elif protocol == "agy" and "--print" in cmd:
@@ -1415,6 +1416,7 @@ def _dispatch_cli(
             output=partial_out,
             usage_source="reserved",
             session_id=partial.session,
+            turn_id=partial.turn_id,
             usage_limit_event=partial.usage_limit_event,
             exit_code=124,
             provider=profile.name,
@@ -1583,6 +1585,7 @@ def _dispatch_cli(
             else ((protocol + ":usage") if exact_cost is not None else "reserved")
         ),
         session_id=decoded.session,
+        turn_id=decoded.turn_id,
         identity_drift=drift,
         exit_code=proc.returncode if ok else (proc.returncode or 1),
         provider=profile.name,

@@ -104,8 +104,6 @@ def codex_disable_mcp_args(
     src = os.environ if env is None else env
     if allow_env_allowlist and (src.get("KAPI_CODEX_KEEP_MCP") or "").strip().lower() in ("1", "true", "yes"):
         return []
-    if not allow_env_allowlist and (src.get("KAPI_CODEX_KEEP_MCP") or "").strip().lower() in ("1", "true", "yes"):
-        return []
     allow_raw = (src.get("KAPI_CODEX_ALLOW_MCP") or "").strip() if allow_env_allowlist else ""
     allowed_mcp = {item.strip() for item in allow_raw.split(",") if item.strip()} if allow_raw else set()
     args: list[str] = ["-c", "features.apps=false"]

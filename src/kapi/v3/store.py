@@ -3786,6 +3786,7 @@ class KapiStore:
         mark_dispatched: bool = False,
         verify_attempt: tuple[str, str] | None = None,
         expected_review_absent: tuple[str, str] | None = None,
+        task_id: str | None = None,
     ) -> bool:
         """Verify an auxiliary reservation is still open, non-reclaimed, at expected revision, and within both caps."""
         with self._tx() as conn:
@@ -3846,7 +3847,7 @@ class KapiStore:
                 return False
             snap = self._budget_snapshot_in_conn(conn, goal_id, utc_day=day)
             try:
-                self._check_reservation(conn, grow, snap, 0.0, dispatching=True)
+                self._check_reservation(conn, grow, snap, 0.0, dispatching=True, task_id=task_id)
             except ConflictError:
                 return False
             if mark_dispatched:
@@ -3870,6 +3871,7 @@ class KapiStore:
         max_replans: int | None = None,
         known_task_ids: set[str] | None = None,
         require_dispatch_mark: bool = False,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         """Transactionally reserve budget (and single-flight lock) for non-attempt model spend."""
         if not math.isfinite(estimated_max_usd) or estimated_max_usd < 0:
@@ -3911,7 +3913,7 @@ class KapiStore:
             if self._has_open_auxiliary_reservation_in_conn(conn, goal_id):
                 raise ConflictError(f"auxiliary reservation already in flight for {goal_id}")
             snap = self._budget_snapshot_in_conn(conn, goal_id, day)
-            self._check_reservation(conn, grow, snap, estimated_max_usd)
+            self._check_reservation(conn, grow, snap, estimated_max_usd, task_id=task_id)
             # Always insert reserve row (even when estimated_max_usd == 0.0 for local Ollama)
             # so concurrent replanners and pause guards see the active reservation atomically.
             stored_note = f"{note}:pre_dispatch" if require_dispatch_mark else note

@@ -58,10 +58,17 @@ def add_constraint(
     clean_body = " ".join((body or "").split()).strip()
     if not clean_body:
         raise ValueError("constraint body must be non-empty")
-    if estimate_tokens(clean_body) > MAX_CONSTRAINTS_LEDGER_TOKENS:
-        raise ValueError(f"single constraint exceeds {MAX_CONSTRAINTS_LEDGER_TOKENS} token cap")
+    clean_inv = " ".join((invalidation_condition or "").split()).strip()
     now = time.time()
     cid = f"cst-{uuid.uuid4().hex[:10]}"
+    inv_suffix = f" [invalidate if: {clean_inv}]" if clean_inv else ""
+    sample_block = (
+        "## Working-State Constraints (Active Ledger)\n"
+        f"- [{cid}] {clean_body}{inv_suffix}\n"
+        "- [truncated: older constraints omitted to enforce <=500 token cap]"
+    )
+    if estimate_tokens(sample_block) > MAX_CONSTRAINTS_LEDGER_TOKENS:
+        raise ValueError(f"single constraint (including metadata) exceeds {MAX_CONSTRAINTS_LEDGER_TOKENS} token cap")
     if supersedes_id:
         cur = conn.execute(
             "UPDATE goal_constraints SET status = 'superseded', close_reason = ?, updated_at = ? "
@@ -83,7 +90,7 @@ def add_constraint(
             invalidation_condition, close_reason, created_at, updated_at
         ) VALUES (?, ?, ?, 'active', ?, ?, '', ?, ?)
         """,
-        (cid, goal_id, clean_body, supersedes_id or "", invalidation_condition.strip(), now, now),
+        (cid, goal_id, clean_body, supersedes_id or "", clean_inv, now, now),
     )
     return {
         "constraint_id": cid,
@@ -91,7 +98,7 @@ def add_constraint(
         "body": clean_body,
         "status": "active",
         "supersedes_id": supersedes_id or "",
-        "invalidation_condition": invalidation_condition.strip(),
+        "invalidation_condition": clean_inv,
         "close_reason": "",
         "created_at": now,
         "updated_at": now,
@@ -109,11 +116,17 @@ def close_constraint(
     now = time.time()
     cur = conn.execute(
         "UPDATE goal_constraints SET status = 'closed', close_reason = ?, updated_at = ? "
-        "WHERE constraint_id = ? AND goal_id = ?",
+        "WHERE constraint_id = ? AND goal_id = ? AND status = 'active'",
         (reason.strip() or "resolved", now, constraint_id, goal_id),
     )
     if cur.rowcount == 0:
-        raise KeyError(f"constraint not found: {constraint_id}")
+        exists = conn.execute(
+            "SELECT status FROM goal_constraints WHERE constraint_id = ? AND goal_id = ?",
+            (constraint_id, goal_id),
+        ).fetchone()
+        if exists is None:
+            raise KeyError(f"constraint not found: {constraint_id}")
+        raise ValueError(f"constraint_already_closed_or_superseded:{constraint_id}")
     row = conn.execute(
         "SELECT * FROM goal_constraints WHERE constraint_id = ? AND goal_id = ?",
         (constraint_id, goal_id),

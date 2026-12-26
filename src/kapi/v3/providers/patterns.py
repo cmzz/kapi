@@ -429,23 +429,16 @@ def classify_usage_limit(
     is_quota = False
 
     if isinstance(payload, dict):
-        p_type = str(payload.get("type") or payload.get("code") or payload.get("error_code") or "").lower()
-        if any(tok in p_type for tok in ("usage_limit", "quota", "plan_limit")):
-            is_quota = True
-        for k in ("resetAt", "reset_at", "resetsAt", "resets_at", "quota_reset_at"):
-            if k in payload:
-                ts = _parse_reset_timestamp(payload[k])
-                if ts is not None:
-                    reset_at = ts
-                    break
-        err_obj = payload.get("error")
-        if isinstance(err_obj, dict):
-            e_type = str(err_obj.get("type") or err_obj.get("code") or "").lower()
-            if any(tok in e_type for tok in ("usage_limit", "quota", "plan_limit")):
-                is_quota = True
-            for k in ("resetAt", "reset_at", "resetsAt", "resets_at"):
-                if reset_at is None and k in err_obj:
-                    reset_at = _parse_reset_timestamp(err_obj[k])
+        for obj in (payload, payload.get("error"), payload.get("item"), payload.get("data")):
+            if not isinstance(obj, dict):
+                continue
+            for ck in ("type", "code", "error_code", "error_type"):
+                cv = str(obj.get(ck) or "").lower()
+                if any(tok in cv for tok in ("usage_limit", "quota", "plan_limit")):
+                    is_quota = True
+            for k in ("resetAt", "reset_at", "resetsAt", "resets_at", "quota_reset_at"):
+                if reset_at is None and k in obj:
+                    reset_at = _parse_reset_timestamp(obj[k])
 
     if not is_quota and _QUOTA_SIGNAL_RE.search(text):
         is_quota = True
@@ -563,13 +556,30 @@ def create_attempt_checkpoint(
     goal_id: str,
     attempt_id: str,
     message: str = "",
+    commit_sha: str | None = None,
 ) -> dict[str, Any]:
     """Snapshot worktree state to a hidden Git ref without mutating HEAD or user index.
 
     Strictly for crash recovery and forensics — NEVER accepted as an OracleReceipt.
+    When ``commit_sha`` is already a sealed clean commit, update the hidden ref directly
+    in a single fast ``git update-ref`` call instead of rebuilding a temporary index.
     """
     wt = Path(worktree_path).resolve()
     ref_name = f"{CHECKPOINT_REF_PREFIX}/{_sanitize_ref_token(goal_id)}/{_sanitize_ref_token(attempt_id)}"
+    if commit_sha and commit_sha != "no-git-commit":
+        subprocess.run(
+            ["git", "-C", str(wt), "update-ref", ref_name, commit_sha],
+            capture_output=True,
+            check=True,
+        )
+        return {
+            "ok": True,
+            "ref": ref_name,
+            "commit_sha": commit_sha,
+            "tree_sha": "",
+            "parent_sha": commit_sha,
+            "oracle_valid": False,
+        }
     head_proc = subprocess.run(
         ["git", "-C", str(wt), "rev-parse", "HEAD"],
         capture_output=True,

@@ -2010,13 +2010,14 @@ def make_hub_server(
                     tasks = st.list_tasks(wb_goal_id)
                     aprs = st.list_approvals(wb_goal_id, status="pending")
                     csts = st.list_constraints(wb_goal_id, active_only=False)
+                    crev = len(csts) + sum(1 for c in csts if c.get("status") != "active")
                     self._send_json(
                         200,
                         {
                             "ok": True,
                             "goal_id": wb_goal_id,
                             "goal_revision": int(g["revision"]),
-                            "constraints_revision": st.constraints_revision(wb_goal_id),
+                            "constraints_revision": crev,
                             "phase": g["phase"],
                             "tasks": tasks,
                             "pending_approvals": aprs,
@@ -2116,12 +2117,12 @@ def make_hub_server(
                     act = str(body.get("action") or "add").strip().lower()
                     exp_rev_raw = body.get("expected_revision")
                     exp_crev_raw = body.get("expected_constraints_revision")
-                    if exp_rev_raw is None and exp_crev_raw is None:
-                        raise ValueError("expected_revision or expected_constraints_revision integer is required for CAS constraint mutation")
-                    if isinstance(exp_rev_raw, bool) or isinstance(exp_crev_raw, bool):
-                        raise ValueError("revision must be an integer")
+                    if exp_crev_raw is None or isinstance(exp_crev_raw, bool):
+                        raise ValueError("expected_constraints_revision integer is required for CAS constraint mutation")
+                    if isinstance(exp_rev_raw, bool):
+                        raise ValueError("expected_revision must be an integer")
                     exp_rev = int(exp_rev_raw) if exp_rev_raw is not None else None
-                    exp_crev = int(exp_crev_raw) if exp_crev_raw is not None else None
+                    exp_crev = int(exp_crev_raw)
                     if act == "close":
                         cid_val = body.get("constraint_id")
                         if not isinstance(cid_val, str) or not cid_val.strip():

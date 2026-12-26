@@ -237,16 +237,16 @@ _TERMINAL_CLI_EVENT_KINDS: frozenset[str] = frozenset(
 )
 _CODEX_NONFATAL_CONFIG_WARNING_RE = re.compile(
     r"(?i)\A\s*(?:warning:\s*)?(?:"
-    r"codex\s+is\s+ignoring\s+\d+\s+unrecognized\s+configuration\s+setting\."
-    r"|`[a-z0-9_.-]+`\s+is\s+(?:deprecated(?:\s+and\s+ignored|\s+and\s+will\s+be\s+removed|\s+because|\.\s+use)|ignored\b)"
-    r"|-c/--config\s+is\s+deprecated\s+for\b"
-    r")"
+    r"codex\s+is\s+ignoring\s+\d+\s+unrecognized\s+configuration\s+settings?\.(?:\s+check\s+for\s+typos\s+or\s+deprecated\s+settings\.)?"
+    r"|`[a-z0-9_.-]+`\s+is\s+(?:deprecated(?:\s+and\s+ignored|\s+and\s+will\s+be\s+removed)?|ignored)\.?"
+    r"|-c/--config\s+is\s+deprecated\s+for\s+`?[a-z0-9_.-]+`?\.?"
+    r")\s*\Z"
 )
 _CODEX_WARNING_ALLOWED_KEYS: frozenset[str] = frozenset({"type", "message", "thread_id", "session_id", "timestamp"})
 
 
 _CODEX_WARNING_DETAIL_LINE_RE = re.compile(
-    r"(?i)\A\s*(?:user|project|system)\s*\([^)]+\):\s*`[a-z0-9_.-]+`\s+is\s+(?:ignored|deprecated\b)"
+    r"(?i)\A\s*(?:user|project|system)\s*\([^)]+\):\s*`[a-z0-9_.-]+`\s+is\s+(?:ignored|deprecated(?:\s+and\s+ignored)?)\.?\s*\Z"
 )
 
 
@@ -495,6 +495,7 @@ class Reply:
     models: set[str] = field(default_factory=set)
     billing: list[dict] = field(default_factory=list)
     session: str = ""
+    turn_id: str = ""
     # Observations only. Neither a board access nor a parent completion attests
     # to bidirectional delivery, descendant termination, or inclusive billing.
     children: set[str] = field(default_factory=set)
@@ -2219,6 +2220,12 @@ def decode(protocol: str, text: str) -> Reply:
             if kind != _INTERNAL_BILLING_NOTICE_KIND:
                 explicit_stream_sessions.add(ev_sess_val)
             ambient_sess = ev_sess_val
+        if not reply.turn_id:
+            for tk in ("turn_id", "response_id", "request_id"):
+                tv = event.get(tk)
+                if isinstance(tv, str) and tv.strip():
+                    reply.turn_id = tv.strip()
+                    break
         if kind == _INTERNAL_BILLING_NOTICE_KIND:
             _bn_found, bn_ok, bn_usd = extract_nested_explicit_usd_floor(event)
             if not bn_ok:

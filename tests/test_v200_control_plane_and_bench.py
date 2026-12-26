@@ -225,11 +225,25 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
         assert st_ok == 200 and rq["ok"] is True
         new_rev = rq["goal_revision"]
 
+        # Missing expected_constraints_revision must be rejected (400) so silent CAS bypass is impossible
+        st_no_crev, _ = _req(
+            "POST",
+            f"/api/v1/workbench/{gid}/constraints",
+            {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev},
+        )
+        assert st_no_crev == 400
+
         # Close constraint via workbench with updated CAS revision
         st_cl, cl = _req(
             "POST",
             f"/api/v1/workbench/{gid}/constraints",
-            {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev},
+            {
+                "action": "close",
+                "constraint_id": cid,
+                "reason": "done",
+                "expected_revision": new_rev,
+                "expected_constraints_revision": crev + 1,
+            },
         )
         assert st_cl == 200 and cl["constraint"]["status"] == "closed"
     finally:
@@ -651,12 +665,47 @@ def test_buro_codex_v201_deep_audit_all_7_p1_regressions(tmp_path: Path) -> None
     assert c_added["constraints_revision"] == 1
     assert st.dispatch_owned(chk2["attempt_id"], chk2["lease_token"]) is True
 
-    # 4. P2-2: Mixed codex config warning + fatal error line MUST fail closed!
+    # 4. P2-2: Mixed codex config warning + fatal error (both multiline AND same-line!) MUST fail closed!
     mixed_stream = "\n".join([
         json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error", "severity": "warning", "message": "Codex is ignoring 1 unrecognized configuration setting.\nFatal: disk full"}}),
         json.dumps({"type": "turn.completed"}),
     ])
     assert bool(_ce.decode("codex", mixed_stream).failure)
+    same_line_mixed = "\n".join([
+        json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error", "severity": "warning", "message": "Codex is ignoring 1 unrecognized configuration setting. Fatal: disk full"}}),
+        json.dumps({"type": "turn.completed"}),
+    ])
+    assert bool(_ce.decode("codex", same_line_mixed).failure)
+
+    # 5. Pass-1 Blocking #8: Claude & AGY warm resume MUST still attach --add-dir <scratch_dir>
+    seen_s: list[list[str]] = []
+    def _spy_s(cmd, **kw):
+        seen_s.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, '{"type":"result","result":"ok","session_id":"s1","turn_id":"tn1"}\n', "")
+    p_cl = _r.ModelProfile(name="claude", vendor="anthropic", tier="standard", input_usd_per_1m=3.0, output_usd_per_1m=15.0, adapter="cli", model="sonnet", cli_bin="claude", cli_args=("-p", "--output-format", "stream-json"))
+    r_cl = _r.dispatch_profile(p_cl, prompt="hi", cwd=tmp_path, runner=_spy_s, scratch_dir=tmp_path, resume_session_id="s-old", retry_strategy="warm_resume")
+    assert "--resume" in seen_s[0] and "--add-dir" in seen_s[0] and r_cl.turn_id == "tn1"
+
+    # 6. Pass-1 Blocking #7: type='error' + code='usage_limit_reached' + future resetAt classifies as auto_resumable
+    ul2 = _prov.classify_usage_limit("quota_or_rate_limit", payload={"type": "error", "code": "usage_limit_reached", "resetAt": future_reset})
+    assert ul2.auto_resumable is True and ul2.reset_at is not None
+
+    # 7. Pass-1 Blocking #4 & Medium #9: Double-close constraint rejected; oversized formatted entry rejected
+    with pytest.raises(ValueError, match="exceeds 500 token cap"):
+        st.add_constraint(gid, body="x" * 1950)
+    st.close_constraint(gid, c_added["constraint_id"], reason="done")
+    with pytest.raises(ValueError, match="constraint_already_closed_or_superseded"):
+        st.close_constraint(gid, c_added["constraint_id"], reason="again")
+
+    # 8. Pass-1 Blocking #6: Auxiliary reservation for sibling task T2 succeeds despite pending task-local approval on T1
+    aux = st.reserve_auxiliary_budget(goal_id=gid, provider="claude", model="sonnet", estimated_max_usd=0.05, note="evidence_review:t2", task_id=t2)
+    assert st.is_auxiliary_reservation_active(gid, aux["reservation_id"], task_id=t2) is True
+
+    # 9. Step-0 engines.py isolation: KAPI_CODEX_KEEP_MCP=1 MUST NOT bypass allow_env_allowlist=False (Verifier)
+    from kapi import engines as _eng
+    v_args = _eng.codex_disable_mcp_args(env={"KAPI_CODEX_KEEP_MCP": "1"}, allow_env_allowlist=False)
+    assert "-c" in v_args and "features.apps=false" in v_args
+
 
 
 

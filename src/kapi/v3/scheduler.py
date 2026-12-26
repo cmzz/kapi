@@ -154,7 +154,7 @@ def _run_local_attempt_worker(
 
         is_observe_goal = goal_snapshot.get("budget_policy") == "observe"
         warm_strategy, warm_parent, warm_sid, wt_id = _daemon._eval_warm_retry(
-            store, goal_snapshot, task, prior_attempts, gen_profile, str(base_sha), wt_path
+            store, goal_snapshot, task, prior_attempts, gen_profile, str(base_sha), wt_path, current_attempt_id=aid
         )
         exec_strategy = "cold_control" if warm_strategy == "cold_control" else "cold_forced"
         dispatch_kwargs: dict[str, Any] = {"prompt": prompt, "cwd": wt_path}
@@ -520,7 +520,14 @@ def _run_local_attempt_worker(
             if wt_path is not None and wt_path.exists() and (has_tree_change or not exec_res.ok):
                 try:
                     from . import providers as _providers
-                    _providers.create_attempt_checkpoint(wt_path, goal_id=goal_id, attempt_id=aid, message=f"kapi attempt checkpoint {aid}")
+                    _sealed_sha = cand_commit if (exec_res.ok and has_tree_change and cand_commit != "no-git-commit") else None
+                    _providers.create_attempt_checkpoint(
+                        wt_path,
+                        goal_id=goal_id,
+                        attempt_id=aid,
+                        message=f"kapi attempt checkpoint {aid}",
+                        commit_sha=_sealed_sha,
+                    )
                 except Exception:
                     pass
 
@@ -543,7 +550,7 @@ def _run_local_attempt_worker(
                         provider=gen_profile.name,
                         wait_kind=_ul.wait_kind or "quota",
                     )
-                    return {
+                    event = {
                         "ok": True,
                         "goal_id": goal_id,
                         "task_id": task_id,
@@ -553,6 +560,7 @@ def _run_local_attempt_worker(
                         "wake_at": float(_ul.reset_at),
                         "reason": _ul.reason,
                     }
+                    return event
                 store.fail_attempt(
                     attempt_id=aid,
                     reason=fail_reason,

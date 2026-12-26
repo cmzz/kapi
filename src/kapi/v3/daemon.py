@@ -716,6 +716,7 @@ def _maybe_adjudicate_test_tampering(
             note=f"test_tampering_adjudication:{aid}",
             expected_revision=int(attempt["goal_revision"]),
             require_dispatch_mark=True,
+            task_id=attempt.get("task_id"),
         )
     except BudgetExceededError:
         if verify_token:
@@ -739,6 +740,7 @@ def _maybe_adjudicate_test_tampering(
             expected_revision=int(attempt["goal_revision"]),
             mark_dispatched=True,
             verify_attempt=(aid, verify_token),
+            task_id=attempt.get("task_id"),
         ):
             return "defer", receipt, None
         did_dispatch = True
@@ -1977,11 +1979,16 @@ def _load_constraints_tail(store: Any, goal_id: str) -> str:
 
 def _eval_warm_retry(
     store: Any, goal: dict[str, Any], task: dict[str, Any], prior_attempts: list[dict[str, Any]],
-    gen_profile: Any, base_sha: str, exec_cwd: Path,
+    gen_profile: Any, base_sha: str, exec_cwd: Path, *, current_attempt_id: str = "",
 ) -> tuple[str, str, str, str]:
     """Evaluate 9-field Warm Retry gate using independent attempt lineage & real worktree identity."""
     wt_id = str(Path(exec_cwd).resolve())
-    expected_parent = str(prior_attempts[0].get("attempt_id") or "") if prior_attempts else ""
+    others = [a for a in (prior_attempts or []) if str(a.get("attempt_id") or "") != current_attempt_id]
+    expected_parent = str(others[0].get("attempt_id") or "") if others else ""
+    try:
+        ctrl_rate = max(0.0, min(1.0, float(os.environ.get("KAPI_WARM_RETRY_CONTROL_RATE", "0.0") or 0.0)))
+    except ValueError:
+        ctrl_rate = 0.0
     try:
         from . import providers as _providers
         with store._ro() as conn:
@@ -1998,6 +2005,8 @@ def _eval_warm_retry(
                     "permission_fingerprint": str(gen_profile.tool_mode),
                     "model_identity": _router.canonical_profile_identity(gen_profile),
                 },
+                control_rate=ctrl_rate,
+                sampling_seed=f"{goal['goal_id']}:{task['task_id']}:{current_attempt_id or expected_parent}",
             )
             return dec.strategy, expected_parent, (dec.native_session_id if dec.eligible else ""), wt_id
     except Exception:
@@ -2018,7 +2027,8 @@ def _record_warm_session(
             _providers.record_provider_session(
                 conn, goal_id=goal["goal_id"], task_id=task["task_id"], attempt_id=aid,
                 provider=gen_profile.name, provider_instance=_router.profile_fingerprint(gen_profile)[:16],
-                native_session_id=sid, native_turn_id=f"turn-{aid}", parent_attempt_id=parent_aid,
+                native_session_id=sid, native_turn_id=str(getattr(exec_res, "turn_id", "") or ""),
+                parent_attempt_id=parent_aid,
                 goal_revision=int(goal.get("revision") or 1), base_commit=str(base_sha),
                 worktree_identity=wt_id, permission_fingerprint=str(gen_profile.tool_mode),
                 model_identity=_router.canonical_profile_identity(gen_profile),
@@ -3055,6 +3065,7 @@ def _run_independent_evidence_review(
             note=f"evidence_review:{aid}",
             expected_revision=int(attempt["goal_revision"]),
             require_dispatch_mark=True,
+            task_id=attempt.get("task_id"),
         )
     except BudgetExceededError as exc:
         if verify_token:
@@ -3120,6 +3131,7 @@ def _run_independent_evidence_review(
                 mark_dispatched=True,
                 verify_attempt=(aid, verify_token) if verify_token else None,
                 expected_review_absent=(aid, rec_fp),
+                task_id=attempt.get("task_id"),
             ):
                 fresh_att_chk = store.get_attempt(aid)
                 ex2 = fresh_att_chk.get("evidence_review")
@@ -4018,7 +4030,7 @@ def run_tick(
 
         # Pattern 2 (v2.0): Evaluate 9-field Warm Retry eligibility against independent attempt lineage & real worktree
         warm_retry_strategy, warm_parent_attempt_id, warm_native_session_id, task_worktree_identity = _eval_warm_retry(
-            store, goal, task, prior_attempts, gen_profile, str(base_sha), exec_cwd
+            store, goal, task, prior_attempts, gen_profile, str(base_sha), exec_cwd, current_attempt_id=aid
         )
 
         prompt = _build_worker_prompt(
@@ -4378,7 +4390,14 @@ def run_tick(
         if wt_path is not None and wt_path.exists() and (has_tree_change or not exec_res.ok):
             try:
                 from . import providers as _providers
-                _providers.create_attempt_checkpoint(wt_path, goal_id=goal_id, attempt_id=aid, message=f"kapi attempt checkpoint {aid}")
+                _sealed_sha = cand_commit if (exec_res.ok and has_tree_change and cand_commit != "no-git-commit") else None
+                _providers.create_attempt_checkpoint(
+                    wt_path,
+                    goal_id=goal_id,
+                    attempt_id=aid,
+                    message=f"kapi attempt checkpoint {aid}",
+                    commit_sha=_sealed_sha,
+                )
             except Exception:
                 pass
 
