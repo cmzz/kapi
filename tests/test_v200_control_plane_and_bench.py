@@ -225,13 +225,17 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
         assert st_ok == 200 and rq["ok"] is True
         new_rev = rq["goal_revision"]
 
-        # Missing expected_constraints_revision must be rejected (400) so silent CAS bypass is impossible
-        st_no_crev, _ = _req(
-            "POST",
-            f"/api/v1/workbench/{gid}/constraints",
+        # Missing, float, or string expected_constraints_revision / expected_revision MUST be rejected (400)
+        for bad_payload in (
             {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev},
-        )
-        assert st_no_crev == 400
+            {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev, "expected_constraints_revision": 1.9},
+            {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev, "expected_constraints_revision": "1"},
+            {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": 1.5, "expected_constraints_revision": crev + 1},
+        ):
+            st_bad_cas, _ = _req("POST", f"/api/v1/workbench/{gid}/constraints", bad_payload)
+            assert st_bad_cas == 400
+        st_bad_edit_f, _ = _req("POST", f"/api/v1/workbench/{gid}/task/edit", {"task_id": t1["task_id"], "expected_revision": 1.9, "action": "requeue"})
+        assert st_bad_edit_f == 400
 
         # Close constraint via workbench with updated CAS revision
         st_cl, cl = _req(
@@ -705,6 +709,147 @@ def test_buro_codex_v201_deep_audit_all_7_p1_regressions(tmp_path: Path) -> None
     from kapi import engines as _eng
     v_args = _eng.codex_disable_mcp_args(env={"KAPI_CODEX_KEEP_MCP": "1"}, allow_env_allowlist=False)
     assert "-c" in v_args and "features.apps=false" in v_args
+
+
+def test_pass2_self_review_regressions_warm_retry_turn_id_quota_and_atomic_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empirical regressions for Pass-2 Kapi Self-Review blocking findings."""
+    import concurrent.futures
+    import importlib.util
+    import threading
+    import time
+    from kapi.v3 import cli_events as _ce
+    from kapi.v3 import daemon as _daemon
+    from kapi.v3 import providers as _prov
+    from kapi.v3 import router as _router
+    from kapi.v3 import scheduler as _sched
+
+    # 1. Explicit turn_id in later turn.started/turn.completed MUST supersede earlier thread.started request_id
+    stream_tid = "\n".join([
+        json.dumps({"type": "thread.started", "thread_id": "th-99", "request_id": "req-early"}),
+        json.dumps({"type": "turn.started", "turn_id": "turn-real-42"}),
+        json.dumps({"type": "turn.completed", "turn_id": "turn-real-42", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+    ])
+    dec_tid = _ce.decode("codex", stream_tid)
+    assert dec_tid.session == "th-99"
+    assert dec_tid.turn_id == "turn-real-42"
+
+    # 2. Split error/data quota envelope preserves data.resetAt through cli_events -> classify_usage_limit
+    future_reset = int(time.time()) + 3600
+    split_stream = json.dumps({
+        "type": "error",
+        "error": {"code": "usage_limit_reached", "message": "Usage limit reached"},
+        "data": {"resetAt": future_reset},
+    }) + "\n"
+    dec_ul = _ce.decode("codex", split_stream)
+    assert dec_ul.usage_limit_event is not None
+    ul_info = _prov.classify_usage_limit(dec_ul.failure, payload=dec_ul.usage_limit_event)
+    assert ul_info.auto_resumable is True and ul_info.reset_at == float(future_reset)
+
+    # 3. Reachable Warm Retry across 2 real consecutive Git attempts in BOTH serial (daemon) and parallel (scheduler)
+    monkeypatch.setenv("KAPI_WARM_RETRY_CONTROL_RATE", "0.0")
+    p_codex = _router.ModelProfile(
+        name="codex", vendor="openai", tier="high", input_usd_per_1m=2.5, output_usd_per_1m=10.0,
+        adapter="cli", model="gpt-5.4", cli_bin="codex", cli_args=("exec", "--json"),
+    )
+    p_claude = _router.ModelProfile(
+        name="claude", vendor="anthropic", tier="standard", input_usd_per_1m=3.0, output_usd_per_1m=15.0,
+        adapter="cli", model="sonnet", cli_bin="claude", cli_args=("-p", "--output-format", "stream-json"),
+    )
+    profs = {"codex": p_codex, "claude": p_claude}
+    for mode in ("serial", "parallel"):
+        sub = tmp_path / f"warm_{mode}"
+        sub.mkdir()
+        st, goal, _db = _setup_goal(sub)
+        gid = goal["goal_id"]
+        repo = Path(goal["repo_root"])
+        wt_base = sub / "wts"
+        t = st.add_task(gid, subject=f"T-{mode}", description="Fix bug", write_scopes=["hello.txt"])
+        _daemon._ensure_goal_branch(repo, goal["goal_branch"], goal["base_branch"])
+        with st._tx() as conn:
+            conn.execute(
+                "UPDATE goals SET phase = 'active', generator_profile = 'codex', verifier_profile = 'claude', contract_json = '{}', start_key = ? WHERE goal_id = ?",
+                (f"sk-{mode}", gid),
+            )
+        seen_calls: list[dict] = []
+
+        def _fake_dispatch(profile, prompt="", cwd=None, resume_session_id=None, retry_strategy=None, **kw):
+            seen_calls.append({"cwd": str(cwd), "resume": resume_session_id, "strategy": retry_strategy})
+            if len(seen_calls) == 1:
+                return _router.ExecutionResult(
+                    ok=False, provider=profile.name, model=profile.model,
+                    output="", error="transient_attempt1_fail", exit_code=1,
+                    session_id=f"sess-{mode}-1", turn_id=f"turn-{mode}-1",
+                    actual_usd=0.01, usage_source="measured",
+                )
+            # Attempt 2: make a clean commit so we also verify real Git worktree execution
+            cdir = Path(cwd)
+            (cdir / "hello.txt").write_text(f"fixed-{mode}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(cdir), "add", "hello.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(cdir), "-c", "commit.gpgsign=false", "commit", "-m", "fix"], check=True, capture_output=True)
+            return _router.ExecutionResult(
+                ok=True, provider=profile.name, model=profile.model,
+                output="done", exit_code=0,
+                session_id=f"sess-{mode}-1", turn_id=f"turn-{mode}-2",
+                actual_usd=0.01, usage_source="measured",
+            )
+
+        from kapi.v3 import oracle as _oracle
+        def _fake_oracle(*a, **kw):
+            return _oracle.OracleReceipt(
+                passed=True, exit_code=0, metric_value=1.0, duration_ms=1,
+                oracle_cmd="true", oracle_version="1",
+            )
+
+        if mode == "serial":
+            _daemon.run_tick(st, gid, profiles=profs, dispatch_fn=_fake_dispatch, oracle_fn=_fake_oracle, use_worktree=True, worktree_base=wt_base)
+            _daemon.run_tick(st, gid, profiles=profs, dispatch_fn=_fake_dispatch, oracle_fn=_fake_oracle, use_worktree=True, worktree_base=wt_base)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                inflight: dict = {}
+                _sched.dispatch_local_parallel_batch(st, gid, executor=pool, inflight_futures=inflight, dispatch_fn=_fake_dispatch, oracle_fn=_fake_oracle, profiles=profs, worktree_base=wt_base)
+                for f in list(inflight.values()):
+                    f.result(timeout=20)
+                inflight.clear()
+                _sched.dispatch_local_parallel_batch(st, gid, executor=pool, inflight_futures=inflight, dispatch_fn=_fake_dispatch, oracle_fn=_fake_oracle, profiles=profs, worktree_base=wt_base)
+                for f in list(inflight.values()):
+                    f.result(timeout=20)
+
+        assert len(seen_calls) == 2, f"{mode}: {seen_calls}"
+        assert seen_calls[0]["cwd"] == seen_calls[1]["cwd"], f"{mode}: worktree path drifted"
+        assert seen_calls[0]["strategy"] == "cold_forced"
+        assert seen_calls[1]["strategy"] == "warm_resume", f"{mode}: expected warm_resume, got {seen_calls[1]}"
+        assert seen_calls[1]["resume"] == f"sess-{mode}-1"
+
+    # 4. Atomic directory exchange in scripts/build_goal_plugin.py never exposes a missing plugin dir to concurrent readers
+    spec_mod = importlib.util.spec_from_file_location(
+        "build_goal_plugin", Path(__file__).resolve().parents[1] / "scripts" / "build_goal_plugin.py"
+    )
+    assert spec_mod is not None and spec_mod.loader is not None
+    bgp = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(bgp)
+    plug_out = tmp_path / "kapi-agy-plugin"
+    bgp.build(plug_out, force=False)
+    missing_seen = []
+    stop_ev = threading.Event()
+
+    def _reader() -> None:
+        pj = plug_out / ".antigravity-plugin" / "plugin.json"
+        while not stop_ev.is_set():
+            if not pj.is_file():
+                missing_seen.append(True)
+
+    rt = threading.Thread(target=_reader, daemon=True)
+    rt.start()
+    try:
+        for _ in range(5):
+            bgp.build(plug_out, force=True)
+    finally:
+        stop_ev.set()
+        rt.join(timeout=5)
+    assert not missing_seen, "Concurrent reader observed missing plugin.json during --force rebuild!"
+
 
 
 

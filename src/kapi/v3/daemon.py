@@ -582,15 +582,28 @@ def _ensure_goal_branch(repo_root: Path, base_branch: str, goal_branch: str) -> 
     return sha
 
 
+def _plan_attempt_worktree(
+    base_dir: Path, goal_id: str, attempt_id: str, task_id: str | None = None
+) -> Path:
+    if task_id:
+        stable = base_dir / goal_id / f"task-{task_id}"
+        if not stable.exists():
+            return stable
+    return base_dir / goal_id / attempt_id
+
+
 def _create_attempt_worktree(
     repo_root: Path,
     goal_id: str,
     attempt_id: str,
     goal_branch: str,
     worktree_base: Path | None = None,
+    *,
+    task_id: str | None = None,
+    planned_wt: Path | None = None,
 ) -> tuple[Path, str, str]:
     base_dir = worktree_base or (_legacy.home_dir() / "v3-worktrees")
-    wt_path = base_dir / goal_id / attempt_id
+    wt_path = planned_wt or _plan_attempt_worktree(base_dir, goal_id, attempt_id, task_id=task_id)
     wt_path.parent.mkdir(parents=True, exist_ok=True)
     attempt_branch = f"kapi-v3-att/{goal_id}/{attempt_id}"
     base_sha = _git(["rev-parse", goal_branch], repo_root).stdout.strip()
@@ -3987,7 +4000,7 @@ def run_tick(
     try:
         if use_worktree:
             base_dir = worktree_base or (_legacy.home_dir() / "v3-worktrees")
-            planned_wt = base_dir / goal_id / aid
+            planned_wt = _plan_attempt_worktree(base_dir, goal_id, aid, task_id=task["task_id"])
             planned_branch = f"kapi-v3-att/{goal_id}/{aid}"
             base_sha = _git(["rev-parse", goal["goal_branch"]], repo_root).stdout.strip()
             # Persist deterministic worktree path BEFORE git worktree add so crash never orphans
@@ -4000,7 +4013,8 @@ def run_tick(
                     (str(planned_wt), planned_branch, base_sha, aid),
                 )
             wt_path, attempt_branch, actual_base_sha = _create_attempt_worktree(
-                repo_root, goal_id, aid, goal["goal_branch"], worktree_base=worktree_base
+                repo_root, goal_id, aid, goal["goal_branch"], worktree_base=worktree_base,
+                task_id=task["task_id"], planned_wt=planned_wt,
             )
             if actual_base_sha and actual_base_sha != base_sha:
                 base_sha = actual_base_sha

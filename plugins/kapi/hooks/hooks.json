@@ -10,6 +10,18 @@
           }
         ]
       }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "kapi-coder",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/hooks/verify-subagent-result.sh\"",
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }

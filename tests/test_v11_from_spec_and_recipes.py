@@ -765,7 +765,13 @@ def test_codex_0179_deprecation_warning_and_mcp_disable_and_kapi_config_verify(t
     assert "features.apps=false" in flags
     assert "mcp_servers.account_hub.enabled=false" in flags
     assert "mcp_servers.computer-use.enabled=false" in flags
-    assert _engines.codex_disable_mcp_args({"CODEX_HOME": str(fake_codex_home), "KAPI_CODEX_KEEP_MCP": "1"}) == []
+    # Default allow_env_allowlist=False (Verifier mode) MUST NOT allow KAPI_CODEX_KEEP_MCP bypass
+    assert _engines.codex_disable_mcp_args({"CODEX_HOME": str(fake_codex_home), "KAPI_CODEX_KEEP_MCP": "1"}) == flags
+    # Explicit allow_env_allowlist=True (Worker mode) honors KAPI_CODEX_KEEP_MCP=1 opt-out
+    assert _engines.codex_disable_mcp_args(
+        {"CODEX_HOME": str(fake_codex_home), "KAPI_CODEX_KEEP_MCP": "1"},
+        allow_env_allowlist=True,
+    ) == []
 
     # 3. Existing repo with `.kapi/config.toml` `[verify]` (NO `.kapi/verify.toml`, NO v2 Oracle script!)
     repo = _init_spec_repo(tmp_path, with_verify_toml=False)

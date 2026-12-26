@@ -861,9 +861,9 @@ def dispatch_local_parallel_batch(
         scratch_dir: Path | None = None
         try:
             base_dir = worktree_base or (_legacy.home_dir() / "v3-worktrees")
-            planned_wt = base_dir / goal_id / aid
             planned_branch = f"kapi-v3-att/{goal_id}/{aid}"
             with _daemon._goal_git_lock(store, goal_id):
+                planned_wt = _daemon._plan_attempt_worktree(base_dir, goal_id, aid, task_id=task["task_id"])
                 base_sha = _daemon._git(["rev-parse", goal["goal_branch"]], repo_root).stdout.strip()
                 with store._tx() as conn:
                     conn.execute(
@@ -871,7 +871,8 @@ def dispatch_local_parallel_batch(
                         (str(planned_wt), planned_branch, base_sha, aid),
                     )
                 wt_path, attempt_branch, actual_base_sha = _daemon._create_attempt_worktree(
-                    repo_root, goal_id, aid, goal["goal_branch"], worktree_base=worktree_base
+                    repo_root, goal_id, aid, goal["goal_branch"], worktree_base=worktree_base,
+                    task_id=task["task_id"], planned_wt=planned_wt,
                 )
                 if actual_base_sha and actual_base_sha != base_sha:
                     base_sha = actual_base_sha

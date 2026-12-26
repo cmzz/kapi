@@ -1,10 +1,38 @@
 """Build a goal-only native Antigravity plugin from the canonical workflow."""
 
 import argparse
+import ctypes
 import json
+import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
+
+
+def _atomic_swap_dirs(stage: Path, target: Path) -> None:
+    """Atomically exchange ``stage`` and ``target`` with zero missing-directory window."""
+    src_b = os.fsencode(stage)
+    dst_b = os.fsencode(target)
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        libc.renameatx_np.restype = ctypes.c_int
+        rc = libc.renameatx_np(-2, src_b, -2, dst_b, 0x00000002)  # AT_FDCWD=-2, RENAME_SWAP=2
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(stage), None, str(target))
+        return
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        libc.renameat2.restype = ctypes.c_int
+        rc = libc.renameat2(-100, src_b, -100, dst_b, 2)  # AT_FDCWD=-100, RENAME_EXCHANGE=2
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(stage), None, str(target))
+        return
+    raise OSError(f"Atomic directory exchange is unsupported on platform {sys.platform!r}")
 
 
 def _is_kapi_plugin_dir(path: Path) -> bool:
@@ -48,15 +76,8 @@ def build(out: Path, *, force: bool = False) -> None:
         (target / "SKILL.md").write_text(source.replace("../../commands/", "references/"))
         (target / "references/kapi-goal.md").write_bytes(goal_cmd_bytes)
         if out.exists():
-            backup = Path(tempfile.mkdtemp(prefix=f".{out.name}-bak-", dir=str(out.parent)))
-            backup.rmdir()
-            out.rename(backup)
-            try:
-                stage.rename(out)
-            except Exception:
-                backup.rename(out)
-                raise
-            shutil.rmtree(backup, ignore_errors=True)
+            _atomic_swap_dirs(stage, out)
+            shutil.rmtree(stage, ignore_errors=True)
         else:
             stage.rename(out)
     except Exception:

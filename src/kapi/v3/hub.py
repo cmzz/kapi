@@ -2071,7 +2071,10 @@ def make_hub_server(
                     )
                     st = KapiStore(resolved_db)
                     tid = str(body.get("task_id") or "").strip()
-                    exp_rev = int(body["expected_revision"])
+                    exp_rev_raw = body.get("expected_revision")
+                    if not isinstance(exp_rev_raw, int) or isinstance(exp_rev_raw, bool):
+                        raise ValueError("expected_revision must be an integer")
+                    exp_rev = exp_rev_raw
                     if body.get("action") == "requeue":
                         res = st.requeue_task(
                             wb_goal_id,
@@ -2117,12 +2120,12 @@ def make_hub_server(
                     act = str(body.get("action") or "add").strip().lower()
                     exp_rev_raw = body.get("expected_revision")
                     exp_crev_raw = body.get("expected_constraints_revision")
-                    if exp_crev_raw is None or isinstance(exp_crev_raw, bool):
+                    if not isinstance(exp_crev_raw, int) or isinstance(exp_crev_raw, bool):
                         raise ValueError("expected_constraints_revision integer is required for CAS constraint mutation")
-                    if isinstance(exp_rev_raw, bool):
+                    if exp_rev_raw is not None and (not isinstance(exp_rev_raw, int) or isinstance(exp_rev_raw, bool)):
                         raise ValueError("expected_revision must be an integer")
-                    exp_rev = int(exp_rev_raw) if exp_rev_raw is not None else None
-                    exp_crev = int(exp_crev_raw)
+                    exp_rev = exp_rev_raw
+                    exp_crev = exp_crev_raw
                     if act == "close":
                         cid_val = body.get("constraint_id")
                         if not isinstance(cid_val, str) or not cid_val.strip():

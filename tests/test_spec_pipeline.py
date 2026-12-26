@@ -568,10 +568,10 @@ def test_kapi_spec_command_inits_worktree_before_scaffolding_change():
 
     init_pos = src.index("INIT=$(kapi init)")
     cd_worktree_pos = src.index('cd "$WORKTREE_ROOT"')
-    new_change_pos = src.index("kapi plan new-change")
+    new_change_pos = src.index('mkdir -p "openspec/changes/$CHANGE_ID"')
 
     assert init_pos < cd_worktree_pos < new_change_pos, (
-        "`kapi init` → cd 进 worktree_root → `kapi plan new-change` 建脚手架 "
+        "`kapi init` → cd 进 worktree_root → 创建 `openspec/changes/$CHANGE_ID` 脚手架 "
         "三者必须严格按此顺序出现，否则脚手架会建在错误的 repo root（F2 根因复发）"
     )
 

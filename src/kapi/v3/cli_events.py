@@ -459,17 +459,17 @@ def _extract_structured_error_text(*records: Any, include_result_fields: bool = 
 
 
 def _extract_usage_limit_payload(*records: Any) -> dict[str, Any] | None:
-    """Preserve structured quota/resetAt payloads so Pattern 4 auto-parking receives resetAt."""
-    _KEYS = ("resetAt", "reset_at", "resets_at", "usage_limit", "usage_limit_reached", "retry_after")
+    """Preserve complete structured quota/resetAt envelopes so sibling error/data fields are never lost."""
+    _KEYS = ("resetAt", "reset_at", "resetsAt", "resets_at", "quota_reset_at", "usage_limit", "usage_limit_reached", "retry_after")
     for rec in records:
         if not isinstance(rec, dict):
             continue
         for cand in (rec, rec.get("error"), rec.get("item"), rec.get("data")):
             if not isinstance(cand, dict):
                 continue
-            code = str(cand.get("code") or cand.get("type") or cand.get("error_type") or "").lower()
-            if "usage_limit" in code or any(k in cand for k in _KEYS):
-                return dict(cand)
+            code = " ".join(str(cand.get(k) or "").lower() for k in ("code", "type", "error_type", "error_code"))
+            if "usage_limit" in code or "quota" in code or "plan_limit" in code or any(k in cand for k in _KEYS):
+                return dict(rec)
     return None
 
 
@@ -2141,6 +2141,7 @@ def decode(protocol: str, text: str) -> Reply:
     cdx_seen_explicit_sess: set[Any] = set()
     cdx_req_tracker = CodexTurnRequestTracker()
     saw_conflicting_event_type = False
+    saw_explicit_turn_id = False
     for event in records:
         if not isinstance(event, dict):
             continue
@@ -2220,8 +2221,14 @@ def decode(protocol: str, text: str) -> Reply:
             if kind != _INTERNAL_BILLING_NOTICE_KIND:
                 explicit_stream_sessions.add(ev_sess_val)
             ambient_sess = ev_sess_val
-        if not reply.turn_id:
-            for tk in ("turn_id", "response_id", "request_id"):
+        explicit_tid = event.get("turn_id")
+        if not (isinstance(explicit_tid, str) and explicit_tid.strip()) and isinstance(event.get("turn"), dict):
+            explicit_tid = event["turn"].get("id")
+        if isinstance(explicit_tid, str) and explicit_tid.strip():
+            reply.turn_id = explicit_tid.strip()
+            saw_explicit_turn_id = True
+        elif not saw_explicit_turn_id and not reply.turn_id:
+            for tk in ("response_id", "request_id"):
                 tv = event.get(tk)
                 if isinstance(tv, str) and tv.strip():
                     reply.turn_id = tv.strip()
