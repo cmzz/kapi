@@ -422,6 +422,23 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
         assert _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True, undo=True)["ok"] is False
         assert sk_md.read_text() == "# User customized skill\n"
 
+    # Unavailable canonical resources + partial/missing hash record MUST return conflict_unverified_legacy_skill_record
+    orig_loader = _wiring._load_skill_payloads
+    _wiring._load_skill_payloads = lambda _pr: {}  # type: ignore[assignment]
+    try:
+        for partial_rec in ({"managed": True, "files": {".kapi-managed": _wiring._sha256(b"kapi\n")}}, None):
+            st_data = json.loads(st_file.read_text())
+            if partial_rec is None:
+                st_data["cursor_skills"].pop(str(sk_md.parent), None)
+            else:
+                st_data["cursor_skills"][str(sk_md.parent)] = partial_rec
+            st_file.write_text(json.dumps(st_data), encoding="utf-8")
+            u_unv = _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True, undo=True)
+            assert u_unv["ok"] is False and any("conflict_unverified_legacy_skill_record" in e for e in u_unv["errors"])
+            assert (sk_md.parent / ".kapi-managed").is_file() and sk_md.read_text() == "# User customized skill\n"
+    finally:
+        _wiring._load_skill_payloads = orig_loader  # type: ignore[assignment]
+
     # Apply -> delete target -> reapply -> undo MUST NOT resurrect deleted pre-existing file!
     del_home = tmp_path / "del_home"
     del_repo = tmp_path / "del_repo"

@@ -228,17 +228,19 @@ def _sync_cursor_skills(
         dst = skills_dir / name
         key = str(dst)
         if undo:
+            req_keys = {".kapi-managed", "SKILL.md", f"references/{name}.md"}
             rec = state.get("cursor_skills", {}).get(key)
             if not isinstance(rec, dict):
                 if dst.is_dir() and not dst.is_symlink() and (dst / ".kapi-managed").is_file():
                     leg = _load_skill_payloads(plugin_root)
-                    if name in leg:
-                        ls_txt, lc_bytes = leg[name]
-                        ch = {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(ls_txt.encode("utf-8")), f"references/{name}.md": _sha256(lc_bytes)}
-                        mod = [r for r, h in ch.items() if (dst / r).is_file() and _sha256((dst / r).read_bytes()) != h]
-                        if mod:
-                            actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": f"conflict_modified_skill_file:{','.join(mod)}"})
-                            continue
+                    if name not in leg:
+                        actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": "conflict_unverified_legacy_skill_record"})
+                        continue
+                    ch = {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(leg[name][0].encode("utf-8")), f"references/{name}.md": _sha256(leg[name][1])}
+                    mod = [r for r, h in ch.items() if (dst / r).is_file() and _sha256((dst / r).read_bytes()) != h]
+                    if mod:
+                        actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": f"conflict_modified_skill_file:{','.join(mod)}"})
+                        continue
                 actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "applied": False})
                 continue
             if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
@@ -250,13 +252,9 @@ def _sync_cursor_skills(
                 actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "applied": False})
                 continue
             leg = _load_skill_payloads(plugin_root)
-            canon_u = (
-                {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(leg[name][0].encode("utf-8")), f"references/{name}.md": _sha256(leg[name][1])}
-                if name in leg else {}
-            )
-            owned_raw = rec.get("files") if isinstance(rec.get("files"), dict) else {}
-            owned_map = {**canon_u, **owned_raw}
-            if not owned_map:
+            canon_u = {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(leg[name][0].encode("utf-8")), f"references/{name}.md": _sha256(leg[name][1])} if name in leg else {}
+            owned_map = {**canon_u, **(rec.get("files") if isinstance(rec.get("files"), dict) else {})}
+            if not (req_keys <= set(owned_map)):
                 actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": "conflict_unverified_legacy_skill_record"})
                 continue
             modified = [rel for rel, h in owned_map.items() if (dst / rel).is_file() and _sha256((dst / rel).read_bytes()) != h]
