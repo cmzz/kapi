@@ -101,19 +101,22 @@ try:
         if db_path is not None:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.2)
             try:
+                active_count = conn.execute(
+                    "SELECT COUNT(*) FROM goals WHERE phase IN (\x27active\x27,\x27awaiting_coordinator\x27,\x27needs_human\x27,\x27paused_budget\x27)"
+                ).fetchone()[0]
                 goals = conn.execute(
-                    "SELECT goal_id, phase FROM goals WHERE phase IN (\x27active\x27,\x27awaiting_coordinator\x27,\x27needs_human\x27,\x27paused_budget\x27) ORDER BY updated_at DESC LIMIT 3"
+                    "SELECT goal_id, phase FROM goals WHERE phase IN (\x27active\x27,\x27awaiting_coordinator\x27,\x27needs_human\x27,\x27paused_budget\x27) ORDER BY updated_at DESC LIMIT 2"
                 ).fetchall()
                 pending = conn.execute(
                     "SELECT COUNT(*) FROM human_approvals WHERE status = \x27pending\x27"
                 ).fetchone()[0]
             finally:
                 conn.close()
-            if goals or pending:
+            if active_count or pending:
                 top = ", ".join(f"{g[0]}({g[1]})" for g in goals[:2]) or "none"
                 hub_url = os.environ.get("KAPI_HUB_URL") or "http://127.0.0.1:8770/#inbox"
                 lines = [
-                    f"[Kapi Active] {len(goals)} active goal(s), {pending} pending decision(s) in {repo_root.name}: {top}",
+                    f"[Kapi Active] {active_count} active goal(s), {pending} pending decision(s) in {repo_root.name}: {top}",
                 ]
                 if goals:
                     lines.append(f"Inspect: kapi goal digest --goal-id {goals[0][0]} | kapi inbox (MCP: kapi_goal_status / kapi_inbox_list)")

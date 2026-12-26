@@ -110,8 +110,34 @@ if [ "$SKIP_PLUGINS" -eq 0 ]; then
 
   if command -v kimi >/dev/null 2>&1; then
     KIMI_DIR="${HOME}/.kapi/plugins/kimi-kapi"
-    echo "==> Kimi Code detected — installing persistent plugin bundle to $KIMI_DIR..."
-    if run mkdir -p "${HOME}/.kapi/plugins" && run rm -rf "$KIMI_DIR" && run cp -R "$SRC_DIR/plugins/kapi" "$KIMI_DIR"; then
+    echo "==> Kimi Code detected — staging & installing persistent plugin bundle to $KIMI_DIR..."
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] stage $SRC_DIR/plugins/kapi -> $KIMI_DIR (atomic swap)"
+      SYNCED+=("kimi")
+    elif python3 - "$SRC_DIR/plugins/kapi" "$KIMI_DIR" "$SRC_DIR/scripts/build_goal_plugin.py" <<'PY'
+import importlib.util, json, shutil, sys, tempfile
+from pathlib import Path
+src, dst, mod_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+if not (src / ".kimi-plugin" / "plugin.json").is_file():
+    raise SystemExit("missing .kimi-plugin/plugin.json")
+if dst.exists() and not (dst / ".kimi-plugin" / "plugin.json").is_file():
+    raise SystemExit(f"refusing to overwrite unmanaged directory: {dst}")
+dst.parent.mkdir(parents=True, exist_ok=True)
+stage = Path(tempfile.mkdtemp(prefix=".kimi-kapi-stage-", dir=str(dst.parent)))
+try:
+    shutil.copytree(src, stage, dirs_exist_ok=True)
+    if dst.exists():
+        spec = importlib.util.spec_from_file_location("bgp", mod_path)
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        mod._atomic_swap_dirs(stage, dst)
+        shutil.rmtree(stage, ignore_errors=True)
+    else:
+        stage.rename(dst)
+except Exception:
+    shutil.rmtree(stage, ignore_errors=True)
+    raise
+PY
+    then
       SYNCED+=("kimi")
     else
       WARNED+=("kimi")

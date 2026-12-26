@@ -216,7 +216,9 @@ def _run_locked(
                         and pth.get("projectId") == record["project"]
                         and pth.get("model") == profile.model
                         and pth.get("providerInstanceId") == profile.provider
-                        and (not pth.get("worktreePath") or Path(pth["worktreePath"]).resolve() == cwd.resolve())
+                        and isinstance(pth.get("worktreePath"), str)
+                        and bool(pth["worktreePath"].strip())
+                        and Path(pth["worktreePath"]).resolve() == cwd.resolve()
                     ):
                         warm_t3 = True
                 except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError):

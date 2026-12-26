@@ -381,3 +381,25 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     assert "user_new" in post_mcp["mcpServers"] and "kapi" not in post_mcp["mcpServers"]
     assert (post_home / ".cursor" / "skills" / "kapi-goal" / "user_notes.md").is_file()
     assert not (post_home / ".cursor" / "skills" / "kapi-goal" / "SKILL.md").exists()
+
+    # Apply -> user removes kapi & adds other server -> reapply -> undo MUST preserve the new server!
+    re_home = tmp_path / "reapply_home"
+    re_repo = tmp_path / "reapply_repo"
+    re_repo.mkdir()
+    assert _wiring.wire_hosts(home=re_home, repo_root=re_repo, hosts=["cursor", "t3"], apply=True)["ok"] is True
+    (re_home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {"fresh": {"command": "echo"}}}, indent=2) + "\n", encoding="utf-8")
+    (re_repo / "AGENTS.md").write_text("# User replaced content\n", encoding="utf-8")
+    assert _wiring.wire_hosts(home=re_home, repo_root=re_repo, hosts=["cursor", "t3"], apply=True)["ok"] is True
+    assert _wiring.wire_hosts(home=re_home, repo_root=re_repo, hosts=["cursor", "t3"], apply=True, undo=True)["ok"] is True
+    assert "fresh" in json.loads((re_home / ".cursor" / "mcp.json").read_text())["mcpServers"]
+    assert (re_repo / "AGENTS.md").read_text() == "# User replaced content\n"
+
+    # Edited Cursor skill file is NEVER overwritten on reapply or deleted on undo!
+    ed_home = tmp_path / "edited_skill_home"
+    assert _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True)["ok"] is True
+    sk_md = ed_home / ".cursor" / "skills" / "kapi-goal" / "SKILL.md"
+    sk_md.write_text("# User customized skill\n", encoding="utf-8")
+    c_re = _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True)
+    assert c_re["ok"] is False and any("conflict_modified_skill_file" in e for e in c_re["errors"])
+    c_un = _wiring.wire_hosts(home=ed_home, hosts=["cursor"], apply=True, undo=True)
+    assert c_un["ok"] is False and sk_md.read_text() == "# User customized skill\n"

@@ -78,9 +78,10 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="显式接管 owner 判定仍存活的 in-progress 旧 run（崩溃后心跳未过期时的手动恢复通道）",
     )
+    from . import paths as _paths
     p_init.add_argument(
         "--runtime-host",
-        choices=["claude", "codex", "kimi", "agy", "cursor", "t3"],
+        choices=list(_paths.VALID_RUNTIME_HOSTS),
         default="claude",
         help="主 session 运行载体（默认 claude；支持 codex / kimi / agy / cursor / t3）",
     )
