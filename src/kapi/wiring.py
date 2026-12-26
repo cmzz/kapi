@@ -87,8 +87,18 @@ def _strip_block_only(text: str) -> str:
     return (before + after + "\n") if (before or after) else ""
 
 
+def _bad_file_target(path: Path) -> str:
+    if path.is_symlink() or path.is_dir():
+        return "conflict_non_regular_file_target"
+    if path.parent.exists() and not path.parent.is_dir():
+        return "conflict_non_directory_parent"
+    return ""
+
+
 def _upsert_managed_file(path: Path, content_fn: Callable[[str], str], state: dict[str, Any], *, apply: bool) -> dict[str, Any]:
     key = str(path)
+    if err := _bad_file_target(path):
+        return {"path": key, "action": "upsert_managed_block", "changed": False, "error": err}
     existed = path.is_file()
     old_bytes = path.read_bytes() if existed else b""
     old_text = old_bytes.decode("utf-8", errors="replace") if existed else ""
@@ -107,6 +117,8 @@ def _upsert_managed_file(path: Path, content_fn: Callable[[str], str], state: di
 
 def _undo_managed_file(path: Path, state: dict[str, Any], *, apply: bool) -> dict[str, Any]:
     key = str(path)
+    if err := _bad_file_target(path):
+        return {"path": key, "action": "remove_managed_block", "changed": False, "error": err}
     rec = state.get("files", {}).get(key)
     if not isinstance(rec, dict):
         return {"path": key, "action": "remove_managed_block", "changed": False, "applied": False}
@@ -150,6 +162,8 @@ def _inject_block(old: str, *, full_if_empty: str | None = None) -> str:
 def _merge_cursor_mcp(mcp_path: Path, state: dict[str, Any], *, apply: bool, undo: bool) -> dict[str, Any]:
     key = str(mcp_path)
     desired = {"command": "kapi", "args": ["mcp"]}
+    if err := _bad_file_target(mcp_path):
+        return {"path": key, "action": "remove_cursor_mcp" if undo else "upsert_cursor_mcp", "changed": False, "error": err}
     if undo:
         rec = state.get("cursor_mcp", {}).get(key)
         if not isinstance(rec, dict) or not mcp_path.is_file():
@@ -220,95 +234,79 @@ def _sync_cursor_skills(
 ) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
     skills_dir = home / ".cursor" / "skills"
-    payloads = {} if undo else _load_skill_payloads(plugin_root)
+    payloads = _load_skill_payloads(plugin_root)
+    act_name = "remove_cursor_skill" if undo else "install_cursor_skill"
+
+    def _err(key: str, code: str) -> None:
+        actions.append({"path": key, "action": act_name, "changed": False, "error": code})
+
     for name in ("kapi-goal", "kapi-spec"):
-        dst = skills_dir / name
-        key = str(dst)
+        dst, key = skills_dir / name, str(skills_dir / name)
+        req_keys = {".kapi-managed", "SKILL.md", f"references/{name}.md"}
+        canon_map = {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(payloads[name][0].encode("utf-8")), f"references/{name}.md": _sha256(payloads[name][1])} if name in payloads else {}
+        bad_tree = (
+            dst.is_symlink() or (dst.exists() and not dst.is_dir())
+            or (dst / "references").is_symlink() or ((dst / "references").exists() and not (dst / "references").is_dir())
+            or any((dst / r).is_symlink() or (dst / r).is_dir() for r in req_keys)
+        )
         if undo:
-            req_keys = {".kapi-managed", "SKILL.md", f"references/{name}.md"}
             rec = state.get("cursor_skills", {}).get(key)
             if not isinstance(rec, dict):
-                if dst.is_dir() and not dst.is_symlink() and (dst / ".kapi-managed").is_file():
-                    leg = _load_skill_payloads(plugin_root)
-                    if name not in leg:
-                        actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": "conflict_unverified_legacy_skill_record"})
-                        continue
-                    ch = {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(leg[name][0].encode("utf-8")), f"references/{name}.md": _sha256(leg[name][1])}
-                    mod = [r for r, h in ch.items() if (dst / r).is_file() and _sha256((dst / r).read_bytes()) != h]
+                if dst.is_dir() and not bad_tree and (dst / ".kapi-managed").is_file():
+                    if not canon_map:
+                        _err(key, "conflict_unverified_legacy_skill_record"); continue
+                    mod = [r for r, h in canon_map.items() if (dst / r).is_file() and _sha256((dst / r).read_bytes()) != h]
                     if mod:
-                        actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": f"conflict_modified_skill_file:{','.join(mod)}"})
-                        continue
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "applied": False})
-                continue
-            if dst.is_symlink() or (dst.exists() and not dst.is_dir()) or (dst / "references").is_symlink() or any((dst / r).is_symlink() for r in req_keys):
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": "conflict_replaced_skill_target"})
-                continue
+                        _err(key, f"conflict_modified_skill_file:{','.join(mod)}"); continue
+                actions.append({"path": key, "action": act_name, "changed": False, "applied": False}); continue
+            if bad_tree:
+                _err(key, "conflict_replaced_skill_target"); continue
             if not dst.exists():
-                if apply:
-                    state["cursor_skills"].pop(key, None)
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "applied": False})
-                continue
-            leg = _load_skill_payloads(plugin_root)
-            canon_u = {".kapi-managed": _sha256(b"kapi\n"), "SKILL.md": _sha256(leg[name][0].encode("utf-8")), f"references/{name}.md": _sha256(leg[name][1])} if name in leg else {}
+                if apply: state["cursor_skills"].pop(key, None)
+                actions.append({"path": key, "action": act_name, "changed": False, "applied": False}); continue
             owned_raw = rec.get("files") if isinstance(rec.get("files"), dict) else {}
-            owned_map = {k: v for k, v in {**canon_u, **owned_raw}.items() if k in req_keys}
+            owned_map = {k: v for k, v in {**canon_map, **owned_raw}.items() if k in req_keys}
             if not (req_keys <= set(owned_map)):
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": "conflict_unverified_legacy_skill_record"})
-                continue
-            modified = [rel for rel, h in owned_map.items() if (dst / rel).is_file() and _sha256((dst / rel).read_bytes()) != h]
-            if modified:
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": f"conflict_modified_skill_file:{','.join(modified)}"})
-                continue
-            existing_owned = [rel for rel in owned_map if (dst / rel).is_file() and not (dst / rel).is_symlink()]
-            if not apply:
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": bool(existing_owned), "applied": False})
-                continue
-            try:
-                for rel in existing_owned:
-                    (dst / rel).unlink()
-                refs_dir = dst / "references"
-                if refs_dir.is_dir() and not any(refs_dir.iterdir()):
-                    refs_dir.rmdir()
-                preserved_extra = any(dst.iterdir())
-                if not preserved_extra:
-                    dst.rmdir()
-                state["cursor_skills"].pop(key, None)
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": bool(existing_owned), "applied": bool(existing_owned), "preserved_user_files": preserved_extra})
-            except OSError as exc:
-                actions.append({"path": key, "action": "remove_cursor_skill", "changed": False, "error": f"remove_failed:{exc}"})
-            continue
-
-        if name not in payloads:
-            actions.append({"path": key, "action": "install_cursor_skill", "changed": False, "error": "skill_resource_missing"})
-            continue
-        skill_text, cmd_bytes = payloads[name]
-        is_managed = dst.is_dir() and not dst.is_symlink() and (dst / ".kapi-managed").is_file()
-        if (dst.exists() or dst.is_symlink()) and not is_managed:
-            actions.append({"path": key, "action": "install_cursor_skill", "changed": False, "error": "conflict_unmanaged_existing_skill"})
-            continue
-        skill_bytes = skill_text.encode("utf-8")
-        marker_bytes = b"kapi\n"
-        canon_hashes = {".kapi-managed": _sha256(marker_bytes), "SKILL.md": _sha256(skill_bytes), f"references/{name}.md": _sha256(cmd_bytes)}
-        prior_rec = state.get("cursor_skills", {}).get(key)
-        if is_managed:
-            stored_map = prior_rec["files"] if (isinstance(prior_rec, dict) and isinstance(prior_rec.get("files"), dict)) else {}
-            expected_hashes = {**canon_hashes, **stored_map}
-            mod = [rel for rel, h in expected_hashes.items() if (dst / rel).is_file() and _sha256((dst / rel).read_bytes()) != h]
+                _err(key, "conflict_unverified_legacy_skill_record"); continue
+            mod = [r for r, h in owned_map.items() if (dst / r).is_file() and _sha256((dst / r).read_bytes()) != h]
             if mod:
-                actions.append({"path": key, "action": "install_cursor_skill", "changed": False, "error": f"conflict_modified_skill_file:{','.join(mod)}"})
-                continue
-        up_to_date = (
-            is_managed
-            and (dst / "SKILL.md").is_file() and (dst / "SKILL.md").read_bytes() == skill_bytes
-            and (dst / "references" / f"{name}.md").is_file() and (dst / "references" / f"{name}.md").read_bytes() == cmd_bytes
-        )
+                _err(key, f"conflict_modified_skill_file:{','.join(mod)}"); continue
+            existing = [r for r in owned_map if (dst / r).is_file()]
+            if not apply:
+                actions.append({"path": key, "action": act_name, "changed": bool(existing), "applied": False}); continue
+            try:
+                for r in existing: (dst / r).unlink()
+                refs = dst / "references"
+                if refs.is_dir() and not any(refs.iterdir()): refs.rmdir()
+                extra = any(dst.iterdir())
+                if not extra: dst.rmdir()
+                state["cursor_skills"].pop(key, None)
+                actions.append({"path": key, "action": act_name, "changed": bool(existing), "applied": bool(existing), "preserved_user_files": extra})
+            except OSError as exc:
+                _err(key, f"remove_failed:{exc}")
+            continue
+        if not canon_map:
+            _err(key, "skill_resource_missing"); continue
+        if bad_tree:
+            _err(key, "conflict_replaced_skill_target"); continue
+        skill_bytes, cmd_bytes = payloads[name][0].encode("utf-8"), payloads[name][1]
+        is_managed = dst.is_dir() and (dst / ".kapi-managed").is_file()
+        if dst.exists() and not is_managed:
+            _err(key, "conflict_unmanaged_existing_skill"); continue
+        if is_managed:
+            prior_rec = state.get("cursor_skills", {}).get(key)
+            exp = {**canon_map, **(prior_rec["files"] if (isinstance(prior_rec, dict) and isinstance(prior_rec.get("files"), dict)) else {})}
+            mod = [r for r, h in exp.items() if (dst / r).is_file() and _sha256((dst / r).read_bytes()) != h]
+            if mod:
+                _err(key, f"conflict_modified_skill_file:{','.join(mod)}"); continue
+        up_to_date = is_managed and (dst / "SKILL.md").is_file() and (dst / "SKILL.md").read_bytes() == skill_bytes and (dst / "references" / f"{name}.md").is_file() and (dst / "references" / f"{name}.md").read_bytes() == cmd_bytes
         if not up_to_date and apply:
             (dst / "references").mkdir(parents=True, exist_ok=True)
-            (dst / ".kapi-managed").write_bytes(marker_bytes)
+            (dst / ".kapi-managed").write_bytes(b"kapi\n")
             (dst / "SKILL.md").write_bytes(skill_bytes)
             (dst / "references" / f"{name}.md").write_bytes(cmd_bytes)
-            state["cursor_skills"][key] = {"managed": True, "files": canon_hashes}
-        actions.append({"path": key, "action": "install_cursor_skill", "changed": not up_to_date, "applied": bool(apply and not up_to_date)})
+            state["cursor_skills"][key] = {"managed": True, "files": canon_map}
+        actions.append({"path": key, "action": act_name, "changed": not up_to_date, "applied": bool(apply and not up_to_date)})
     return actions
 
 
@@ -337,11 +335,13 @@ def wire_hosts(
     plugin_root: Path | None = None,
 ) -> dict[str, Any]:
     """Plan, apply, or undo bidirectional Kapi discovery across selected hosts."""
-    selected = [h.strip().lower() for h in (hosts or list(ALL_HOSTS)) if h.strip()]
+    selected = list(dict.fromkeys(h.strip().lower() for h in (hosts or list(ALL_HOSTS)) if h.strip()))
     unknown = [h for h in selected if h not in ALL_HOSTS]
     if unknown:
         raise ValueError(f"unknown wiring host(s): {', '.join(unknown)} (valid: {', '.join(ALL_HOSTS)})")
     mode = "undo" if undo else ("apply" if apply else "dry_run")
+    if st_err := _bad_file_target(_state_path(home)):
+        return {"ok": False, "mode": mode, "errors": [f"state:{_state_path(home)}:{st_err}"], "hosts": {}}
     if apply:
         pre = wire_hosts(home=home, repo_root=repo_root, hosts=selected, apply=False, undo=undo, which=which, plugin_root=plugin_root)
         if not pre["ok"]:

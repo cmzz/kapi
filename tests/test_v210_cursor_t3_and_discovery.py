@@ -456,6 +456,24 @@ def test_bidirectional_mcp_manifest_and_reversible_doctor_wire(tmp_path: Path) -
     u_sym = _wiring.wire_hosts(home=sym_home, hosts=["cursor"], apply=True, undo=True)
     assert u_sym["ok"] is False and any("conflict_replaced_skill_target" in e for e in u_sym["errors"])
     assert (ext_dir / "kapi-goal.md").is_file()
+    # Apply also rejects symlinked references/ (never writes outside managed dir)
+    (ext_dir / "kapi-goal.md").unlink()
+    a_sym = _wiring.wire_hosts(home=sym_home, hosts=["cursor"], apply=True)
+    assert a_sym["ok"] is False and not (ext_dir / "kapi-goal.md").exists()
+
+    # Directory at .cursor/mcp.json MUST fail preflight cleanly with zero sibling skill installs!
+    dir_home = tmp_path / "dir_mcp_home"
+    (dir_home / ".cursor" / "mcp.json").mkdir(parents=True)
+    d_res = _wiring.wire_hosts(home=dir_home, hosts=["cursor"], apply=True)
+    assert d_res["ok"] is False and not (dir_home / ".cursor" / "skills").exists()
+
+    # Duplicate host selection ['t3', 't3'] still records ownership state and undoes cleanly!
+    dup_home, dup_repo = tmp_path / "dup_home", tmp_path / "dup_repo"
+    dup_repo.mkdir()
+    assert _wiring.wire_hosts(home=dup_home, repo_root=dup_repo, hosts=["t3", "t3"], apply=True)["ok"] is True
+    assert (dup_repo / "AGENTS.md").is_file() and (dup_home / ".kapi" / "wiring-state.json").is_file()
+    assert _wiring.wire_hosts(home=dup_home, repo_root=dup_repo, hosts=["t3", "t3"], apply=True, undo=True)["ok"] is True
+    assert not (dup_repo / "AGENTS.md").exists()
 
     # Apply -> delete target -> reapply -> undo MUST NOT resurrect deleted pre-existing file!
     del_home = tmp_path / "del_home"
