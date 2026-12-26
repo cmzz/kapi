@@ -253,7 +253,7 @@ class CodexWorker(_BaseCliNativeWorker):
     def build_fork_argv(self, req: NativeRunRequest) -> list[str]:
         if not req.session_id:
             raise ValueError("codex fork requires session_id")
-        return [self.binary, "exec", "fork", req.session_id, *self._shared_flags(req), "-"]
+        return [self.binary, "exec", "--sandbox", "workspace-write", "fork", req.session_id, *self._shared_flags(req), "-"]
 
     def app_server_argv(self) -> list[str]:
         return [self.binary, "app-server"]

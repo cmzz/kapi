@@ -2122,8 +2122,8 @@ def make_hub_server(
                     exp_crev_raw = body.get("expected_constraints_revision")
                     if not isinstance(exp_crev_raw, int) or isinstance(exp_crev_raw, bool):
                         raise ValueError("expected_constraints_revision integer is required for CAS constraint mutation")
-                    if exp_rev_raw is not None and (not isinstance(exp_rev_raw, int) or isinstance(exp_rev_raw, bool)):
-                        raise ValueError("expected_revision must be an integer")
+                    if not isinstance(exp_rev_raw, int) or isinstance(exp_rev_raw, bool):
+                        raise ValueError("expected_revision integer is required for CAS constraint mutation")
                     exp_rev = exp_rev_raw
                     exp_crev = exp_crev_raw
                     if act == "close":

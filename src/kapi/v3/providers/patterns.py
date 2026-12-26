@@ -567,19 +567,8 @@ def create_attempt_checkpoint(
     wt = Path(worktree_path).resolve()
     ref_name = f"{CHECKPOINT_REF_PREFIX}/{_sanitize_ref_token(goal_id)}/{_sanitize_ref_token(attempt_id)}"
     if commit_sha and commit_sha != "no-git-commit":
-        subprocess.run(
-            ["git", "-C", str(wt), "update-ref", ref_name, commit_sha],
-            capture_output=True,
-            check=True,
-        )
-        return {
-            "ok": True,
-            "ref": ref_name,
-            "commit_sha": commit_sha,
-            "tree_sha": "",
-            "parent_sha": commit_sha,
-            "oracle_valid": False,
-        }
+        subprocess.run(["git", "-C", str(wt), "update-ref", ref_name, commit_sha], capture_output=True, check=True)
+        return {"ok": True, "ref": ref_name, "commit_sha": commit_sha, "tree_sha": "", "parent_sha": commit_sha, "oracle_valid": False}
     head_proc = subprocess.run(
         ["git", "-C", str(wt), "rev-parse", "HEAD"],
         capture_output=True,

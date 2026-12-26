@@ -458,26 +458,39 @@ def _extract_structured_error_text(*records: Any, include_result_fields: bool = 
     return "\n".join(parts)
 
 
+_RESET_KEYS = ("resetAt", "reset_at", "resetsAt", "resets_at", "quota_reset_at")
+
+
+def _has_reset_field(rec: Any) -> bool:
+    return isinstance(rec, dict) and any(
+        isinstance(c, dict) and any(c.get(k) is not None for k in _RESET_KEYS)
+        for c in (rec, rec.get("error"), rec.get("item"), rec.get("data"))
+    )
+
+
 def _extract_usage_limit_payload(*records: Any) -> dict[str, Any] | None:
-    """Preserve complete structured quota/resetAt envelopes so sibling error/data fields are never lost."""
-    _KEYS = ("resetAt", "reset_at", "resetsAt", "resets_at", "quota_reset_at", "usage_limit", "usage_limit_reached", "retry_after")
+    """Preserve complete structured quota/resetAt envelopes, preferring one carrying resetAt."""
+    _KEYS = (*_RESET_KEYS, "usage_limit", "usage_limit_reached", "retry_after")
+    best: dict[str, Any] | None = None
     for rec in records:
         if not isinstance(rec, dict):
             continue
         for cand in (rec, rec.get("error"), rec.get("item"), rec.get("data")):
-            if not isinstance(cand, dict):
-                continue
-            code = " ".join(str(cand.get(k) or "").lower() for k in ("code", "type", "error_type", "error_code"))
-            if "usage_limit" in code or "quota" in code or "plan_limit" in code or any(k in cand for k in _KEYS):
-                return dict(rec)
-    return None
+            if isinstance(cand, dict) and (
+                any(t in " ".join(str(cand.get(k) or "").lower() for k in ("code", "type", "error_type", "error_code")) for t in ("usage_limit", "quota", "plan_limit"))
+                or any(k in cand for k in _KEYS)
+            ):
+                if _has_reset_field(rec):
+                    return dict(rec)
+                best = best or dict(rec)
+                break
+    return best
 
 
 def _assign_reply_failure(reply: Reply, *records: Any, include_result_fields: bool = False) -> None:
-    if reply.usage_limit_event is None:
-        ul_ev = _extract_usage_limit_payload(*records)
-        if ul_ev is not None:
-            reply.usage_limit_event = ul_ev
+    ul_ev = _extract_usage_limit_payload(*records)
+    if ul_ev is not None and (reply.usage_limit_event is None or (not _has_reset_field(reply.usage_limit_event) and _has_reset_field(ul_ev))):
+        reply.usage_limit_event = ul_ev
     classified = classify_provider_failure_text(
         _extract_structured_error_text(*records, include_result_fields=include_result_fields)
     )

@@ -225,8 +225,12 @@ def test_hub_shared_dag_workbench_cas_endpoints(tmp_path: Path) -> None:
         assert st_ok == 200 and rq["ok"] is True
         new_rev = rq["goal_revision"]
 
-        # Missing, float, or string expected_constraints_revision / expected_revision MUST be rejected (400)
+        # Missing, null, float, or string expected_constraints_revision / expected_revision MUST be rejected (400) for both add & close
         for bad_payload in (
+            {"body": "No goal rev", "expected_constraints_revision": crev + 1},
+            {"body": "Null goal rev", "expected_revision": None, "expected_constraints_revision": crev + 1},
+            {"action": "close", "constraint_id": cid, "reason": "done", "expected_constraints_revision": crev + 1},
+            {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": None, "expected_constraints_revision": crev + 1},
             {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev},
             {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev, "expected_constraints_revision": 1.9},
             {"action": "close", "constraint_id": cid, "reason": "done", "expected_revision": new_rev, "expected_constraints_revision": "1"},
@@ -735,7 +739,7 @@ def test_pass2_self_review_regressions_warm_retry_turn_id_quota_and_atomic_swap(
     assert dec_tid.session == "th-99"
     assert dec_tid.turn_id == "turn-real-42"
 
-    # 2. Split error/data quota envelope preserves data.resetAt through cli_events -> classify_usage_limit
+    # 2. Split error/data quota envelope AND two-event sequence (incomplete error followed by turn.failed with resetAt)
     future_reset = int(time.time()) + 3600
     split_stream = json.dumps({
         "type": "error",
@@ -746,6 +750,21 @@ def test_pass2_self_review_regressions_warm_retry_turn_id_quota_and_atomic_swap(
     assert dec_ul.usage_limit_event is not None
     ul_info = _prov.classify_usage_limit(dec_ul.failure, payload=dec_ul.usage_limit_event)
     assert ul_info.auto_resumable is True and ul_info.reset_at == float(future_reset)
+
+    two_ev_stream = "\n".join([
+        json.dumps({"type": "error", "error": {"code": "usage_limit_reached", "message": "Usage limit reached"}}),
+        json.dumps({"type": "turn.failed", "error": {"code": "usage_limit_reached"}, "data": {"resetAt": future_reset}}),
+    ]) + "\n"
+    dec_two = _ce.decode("codex", two_ev_stream)
+    assert dec_two.usage_limit_event is not None
+    ul_two = _prov.classify_usage_limit(dec_two.failure, payload=dec_two.usage_limit_event)
+    assert ul_two.auto_resumable is True and ul_two.reset_at == float(future_reset)
+
+    # 2b. CodexWorker.build_fork_argv preserves --sandbox workspace-write BEFORE fork
+    fk_argv = _prov.CodexWorker().build_fork_argv(
+        _prov.NativeRunRequest(prompt="retry", cwd=tmp_path, session_id="th-1", effort="high")
+    )
+    assert fk_argv[:5] == ["codex", "exec", "--sandbox", "workspace-write", "fork"]
 
     # 3. Reachable Warm Retry across 2 real consecutive Git attempts in BOTH serial (daemon) and parallel (scheduler)
     monkeypatch.setenv("KAPI_WARM_RETRY_CONTROL_RATE", "0.0")
