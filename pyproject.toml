@@ -1,6 +1,6 @@
 [project]
 name = "kapi"
-version = "2.0.0"
+version = "2.0.1"
 description = "The zero-trust Meta-Harness for AI coding agents — clean-checkout oracles, 6 native client integrations (AGY, Codex, Claude, Orca, T3Code, MiniMax Code), federated human decision hub, and deterministic check ratchet."
 requires-python = ">=3.11"
 authors = [{ name = "Kapi Contributors" }]

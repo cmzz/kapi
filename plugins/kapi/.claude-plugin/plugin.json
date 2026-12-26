@@ -1,6 +1,6 @@
 {
   "name": "kapi",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Zero-trust Meta-Harness for Claude Code: dual-loop spec & code verification, durable goals, 6 first-class native coding clients (AGY/Codex/Claude/Orca/T3Code/MiniMax Code), federated decision hub, and deterministic check ratchet.",
   "author": {
     "name": "Kapi Contributors"
