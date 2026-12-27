@@ -35,6 +35,17 @@ jobs:
           echo "$RUNNER_TEMP/ci-bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Static lint (ruff)
+        run: |
+          uv run ruff check --select E9,F63,F7,F81,F82 src/kapi/ tests/invariants/ tests/test_v241_orca_mcp_hardening.py tests/test_v242_hygiene_and_receipt_guards.py
+          uv run ruff check --select E9,F,B src/kapi/v3/orca_client.py src/kapi/v3/orca_worker.py src/kapi/v3/mcp_server.py src/kapi/v3/constraints.py tests/invariants/ tests/test_v241_orca_mcp_hardening.py tests/test_v242_hygiene_and_receipt_guards.py
+
+      - name: Typecheck (scoped pyright)
+        run: uv run pyright
+
+      - name: Run deterministic check ratchet
+        run: uv run kapi checks run
+
       - name: Run test suite
         run: >-
           uv run pytest -q

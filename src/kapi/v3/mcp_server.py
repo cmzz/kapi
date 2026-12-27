@@ -19,7 +19,6 @@ Security Redline (BYOB §10):
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import os
@@ -478,8 +477,10 @@ def _tool_decision_inspect(
         )
 
     matched_id = _extract_item_id(item) or item_id
-    shortfall = item.get("budget_shortfall") if isinstance(item.get("budget_shortfall"), dict) else {}
-    details = item.get("details") if isinstance(item.get("details"), dict) else {}
+    raw_shortfall = item.get("budget_shortfall")
+    shortfall: dict[str, Any] = raw_shortfall if isinstance(raw_shortfall, dict) else {}
+    raw_details = item.get("details")
+    details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
 
     needed_usd = item.get("needed_usd")
     if needed_usd is None:

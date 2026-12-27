@@ -18,13 +18,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import _legacy
-from . import contracts, external, merge_queue_v3, orca_client, router
+from . import contracts, external, merge_queue_v3, router
 from .orca_client import (AGENTS_SUPPORTING_MODEL, CoordinatorDisconnectedError, OrcaClient, OrcaError, format_worker_display_name, resolve_orca_agent_id)
-from .store import BudgetExceededError, ConflictError, KapiStore
+from .store import BudgetExceededError, ConflictError, KapiStore, NotFoundError
 
 
 # Positive whitelist of Orca `worker-stop` processAction/status values proving exit.
 CONFIRMED_STOP_ACTIONS = frozenset({"closed_agent_terminal", "stopped", "already_stopped", "exited", "terminated"})
+# Single-source-of-truth active dispatch states eligible for live steering (soft-deny, etc.).
+ACTIVE_DISPATCH_STATES = frozenset({"starting", "running", "waiting_human"})
 
 # Single-vendor Orca agents that omit `--model` on `worker-start`, pinned to their real upstream vendor.
 FIXED_AGENT_CANONICAL_VENDOR: dict[str, str] = {"mimo-code": "xiaomi", "zcode": "zhipu"}
@@ -224,11 +226,14 @@ def _extract_id(obj: Any, *paths: tuple[str, ...]) -> str:
 
 def _extract_worker_state(show: dict[str, Any]) -> tuple[str, str, str, bool]:
     """Normalize Orca ``worker-show`` JSON into ``(state, liveness, stop_reason, waiting_human)``."""
-    dispatch = show.get("dispatch") if isinstance(show.get("dispatch"), dict) else show
-    obs = show.get("observation") if isinstance(show.get("observation"), dict) else {}
-    task = show.get("task") if isinstance(show.get("task"), dict) else {}
+    raw_dispatch = show.get("dispatch")
+    dispatch: dict[str, Any] = raw_dispatch if isinstance(raw_dispatch, dict) else show
+    raw_obs = show.get("observation")
+    obs: dict[str, Any] = raw_obs if isinstance(raw_obs, dict) else {}
+    raw_task = show.get("task")
+    task: dict[str, Any] = raw_task if isinstance(raw_task, dict) else {}
 
-    agent_wait = obs.get("agentWait") if isinstance(obs, dict) else None
+    agent_wait = obs.get("agentWait")
     waiting_human = agent_wait is not None and bool(agent_wait)
 
     liveness = str(obs.get("liveness") or dispatch.get("liveness") or show.get("liveness") or "").strip().lower()
@@ -478,13 +483,32 @@ def dispatch_task(
         except ConflictError:
             cur_disp = store.get_external_dispatch(aid)
             if cur_disp and cur_disp.get("lifecycle_state") == "fenced_unknown":
-                # Preserve immutable fence + worktree lock while recording learned dispatch_id & abandoning live worker!
-                store.update_external_dispatch(aid, dispatch_id=dispatch_id, lifecycle_state=None, meta_patch={"late_start_receipt": started, "late_abandoned": True})
-                try:
-                    cli.worker_abandon(dispatch_id, retry_request=_det_request_id("late-abandon", gid, aid))
-                except OrcaError:
-                    pass
-                return {"ok": False, "goal_id": gid, "task_id": tid, "attempt_id": aid, "action": "fenced_unknown", "dispatch_id": dispatch_id}
+                # Preserve immutable fence + worktree lock: persist intent BEFORE abandon RPC, then record honest outcome!
+                store.update_external_dispatch(
+                    aid,
+                    dispatch_id=dispatch_id,
+                    lifecycle_state=None,
+                    meta_patch={"late_start_receipt": started, "late_abandon_requested_at": time.time()},
+                )
+                abandon_ok, abandon_err = _call_worker_abandon(cli, dispatch_id, retry_request=_det_request_id("late-abandon", gid, aid))
+                stop_ev = "abandoned" if abandon_ok else "abandon_uncertain"
+                store.update_external_dispatch(
+                    aid,
+                    lifecycle_state=None,
+                    stop_evidence=stop_ev,
+                    meta_patch={"late_abandoned": abandon_ok, **({"late_abandon_error": abandon_err} if abandon_err else {})},
+                )
+                return {
+                    "ok": False,
+                    "goal_id": gid,
+                    "task_id": tid,
+                    "attempt_id": aid,
+                    "action": "fenced_unknown",
+                    "dispatch_id": dispatch_id,
+                    "late_abandoned": abandon_ok,
+                    "stop_evidence": stop_ev,
+                    **({"late_abandon_error": abandon_err} if abandon_err else {}),
+                }
             raise
         return {
             "ok": True,
@@ -848,6 +872,18 @@ def expire_orca_attempt(store: KapiStore, goal: dict[str, Any], attempt: dict[st
     return {"attempt_id": aid, "reconciled": "orca_stopped", "dispatch_id": dispatch_id}
 
 
+def _call_worker_abandon(cli: OrcaClient, dispatch_id: str, *, retry_request: str) -> tuple[bool, str | None]:
+    """Invoke ``worker-abandon`` honestly: only ``OrcaCallResult.ok == True`` confirms abandonment."""
+    try:
+        res = cli.worker_abandon(dispatch_id, retry_request=retry_request)
+        if res.ok:
+            return True, None
+        detail = (res.error_message or res.raw_stderr or res.raw_stdout or "worker_abandon_failed").strip()[:200]
+        return False, f"rc={res.returncode}:{detail}"
+    except OrcaError as exc:
+        return False, f"{exc.code}:{exc}"
+
+
 def abandon_orca_attempt(store: KapiStore, goal_id: str, attempt_id: str, *, client: OrcaClient | None = None) -> dict[str, Any]:
     """Explicit operator abandonment: fences Dispatch without claiming process exit."""
     disp = store.get_external_dispatch(attempt_id)
@@ -858,18 +894,7 @@ def abandon_orca_attempt(store: KapiStore, goal_id: str, attempt_id: str, *, cli
     handle = disp.get("coordinator_handle") or ""
     cli = (client or OrcaClient(coordinator_handle=handle)).with_handle(handle)
     req_id = _det_request_id("abandon", goal_id, attempt_id)
-    try:
-        res = cli.worker_abandon(disp["dispatch_id"], retry_request=req_id)
-        abandon_ok = bool(res.ok)
-        abandon_err = (
-            None
-            if abandon_ok
-            else f"rc={res.returncode}:{(res.error_message or res.raw_stderr or res.raw_stdout or 'worker_abandon_failed').strip()[:200]}"
-        )
-    except OrcaError as exc:
-        # Fail-closed: Orca may have accepted abandonment before timing out or disconnecting.
-        abandon_ok = False
-        abandon_err = f"{exc.code}:{exc}"
+    abandon_ok, abandon_err = _call_worker_abandon(cli, disp["dispatch_id"], retry_request=req_id)
     confirmed = bool(abandon_ok and abandon_err is None)
     return _quarantine_fenced_unknown(
         store,
@@ -900,7 +925,7 @@ def soft_deny_orca_attempt(
     disp = store.get_external_dispatch(attempt_id)
     if disp is None or disp.get("goal_id") != goal_id or not disp.get("dispatch_id"):
         raise ConflictError(f"no active Orca dispatch found for attempt {attempt_id} in goal {goal_id}")
-    if disp.get("lifecycle_state") not in ("starting", "running", "waiting_human"):
+    if disp.get("lifecycle_state") not in ACTIVE_DISPATCH_STATES:
         raise ConflictError(f"Orca dispatch for attempt {attempt_id} is not active ({disp.get('lifecycle_state')})")
     att = store.get_attempt(attempt_id)
     if att.get("status") not in ("reserved", "running"):
@@ -1153,7 +1178,8 @@ def sync_approvals_to_gates(
     for appr in pending_approvals:
         if store.get_orca_gate(appr["approval_id"]) is not None:
             continue
-        det = appr.get("details") if isinstance(appr.get("details"), dict) else {}
+        raw_det = appr.get("details")
+        det: dict[str, Any] = raw_det if isinstance(raw_det, dict) else {}
         appr_att = det.get("attempt_id")
         appr_task = appr.get("task_id") or det.get("task_id")
         target_orca_task = ""

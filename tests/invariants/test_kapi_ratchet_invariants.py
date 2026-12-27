@@ -87,7 +87,7 @@ def test_ratchet_telemetry_contract_registered():
         if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "emit_event":
             for arg in node.args:
                 if isinstance(arg, ast.Dict):
-                    for k, v in zip(arg.keys, arg.values):
+                    for k, v in zip(arg.keys, arg.values, strict=False):
                         if (
                             isinstance(k, ast.Constant)
                             and k.value == "kind"
@@ -139,4 +139,84 @@ def test_v2_meta_harness_slimming_and_zero_trust_invariants():
         src = py_file.read_text(encoding="utf-8")
         assert "merge_queue_v3" not in src, f"NativeWorker {py_file.name} must never touch merge_queue_v3"
         assert "OracleReceipt(" not in src, f"NativeWorker {py_file.name} must never construct OracleReceipt"
+
+
+def find_orca_client_double_violations(tree: ast.AST, rel: str) -> list[str]:
+    """Detect forbidden OrcaClient subclassing, patching, or monkeypatching in test ASTs."""
+    violations: list[str] = []
+    client_aliases: set[str] = {"OrcaClient"}
+
+    def _is_orca_client_ref(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in client_aliases
+        if isinstance(node, ast.Attribute):
+            return node.attr == "OrcaClient"
+        return False
+
+    def _is_orca_client_str(node: ast.AST) -> bool:
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            return False
+        parts = [p for p in node.value.strip().split(".") if p]
+        return any(part in client_aliases for part in parts)
+
+    # Pass 1: fixed-point closure over imports (`OrcaClient as OC`) and chained assignments (`Client = OC`).
+    all_nodes = list(ast.walk(tree))
+    for node in all_nodes:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "OrcaClient":
+                    client_aliases.add(alias.asname or alias.name)
+    changed = True
+    while changed:
+        changed = False
+        for node in all_nodes:
+            if isinstance(node, ast.Assign) and _is_orca_client_ref(node.value):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in client_aliases:
+                        client_aliases.add(tgt.id)
+                        changed = True
+            elif isinstance(node, ast.AnnAssign) and node.value is not None and _is_orca_client_ref(node.value):
+                if isinstance(node.target, ast.Name) and node.target.id not in client_aliases:
+                    client_aliases.add(node.target.id)
+                    changed = True
+
+    # Pass 2: flag subclassing, monkeypatch.setattr / patch / patch.object, and direct attribute assignment.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            if any(_is_orca_client_ref(base) for base in node.bases):
+                violations.append(f"{rel}:{node.lineno}:subclass:{node.name}")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            attr_name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+            if attr_name in ("setattr", "patch", "object"):
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                target_nodes: list[ast.AST] = list(node.args[:2])
+                for key in ("target", "name", "attribute"):
+                    if key in kw_map:
+                        target_nodes.append(kw_map[key])
+                if any(_is_orca_client_ref(arg) or _is_orca_client_str(arg) for arg in target_nodes):
+                    violations.append(f"{rel}:{node.lineno}:{attr_name}:OrcaClient")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Attribute) and (_is_orca_client_ref(tgt.value) or tgt.attr == "OrcaClient"):
+                    violations.append(f"{rel}:{node.lineno}:assign:{tgt.attr}")
+        elif isinstance(node, ast.AnnAssign):
+            tgt = node.target
+            if isinstance(tgt, ast.Attribute) and (_is_orca_client_ref(tgt.value) or tgt.attr == "OrcaClient"):
+                violations.append(f"{rel}:{node.lineno}:assign:{tgt.attr}")
+    return violations
+
+
+def test_no_orca_client_subclass_or_monkeypatch_in_tests():
+    """R-KAPI-5: Forbid subclassing or monkeypatching OrcaClient in tests; use real OrcaClient(runner=...)."""
+    tests_root = REPO_ROOT / "tests"
+    violations: list[str] = []
+    for py_file in sorted(tests_root.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        violations.extend(find_orca_client_double_violations(tree, rel))
+    assert not violations, (
+        "Tests must use real OrcaClient(runner=...) instead of subclassing/monkeypatching OrcaClient: "
+        f"{violations}"
+    )
 

@@ -158,20 +158,13 @@ class OrcaClient:
         stderr = (proc.stderr or "").strip()
         parsed = self._parse_json_output(stdout)
         expects_json = "--json" in args
-        err_obj = parsed.get("error") if isinstance(parsed, dict) else None
-        err_code = ""
-        err_msg = ""
-        if isinstance(err_obj, dict):
-            err_code = str(err_obj.get("code") or "").strip()
-            err_msg = str(err_obj.get("message") or "").strip()
-        elif isinstance(parsed, dict) and parsed.get("ok") is False:
-            err_code = str(parsed.get("code") or "orca_error").strip()
-            err_msg = str(parsed.get("message") or stderr or stdout).strip()
-        elif proc.returncode == 0 and expects_json and not parsed:
+        has_payload_error, err_code, err_msg = self._extract_payload_error(parsed, stderr=stderr, stdout=stdout)
+        if not has_payload_error and proc.returncode == 0 and expects_json and not parsed:
+            has_payload_error = True
             err_code = "invalid_json_response"
             err_msg = "Orca CLI returned empty or unparseable JSON output"
 
-        ok = (proc.returncode == 0 and (bool(parsed) if expects_json else True) and (parsed.get("ok") is not False if parsed else True))
+        ok = (proc.returncode == 0 and (bool(parsed) if expects_json else True) and not has_payload_error)
         if not ok and err_code in COORDINATOR_DISCONNECT_CODES:
             raise CoordinatorDisconnectedError(err_msg or f"Orca coordinator disconnected ({err_code})", code=err_code, returncode=proc.returncode, payload=parsed)
         if not ok and not allow_nonzero:
@@ -184,24 +177,108 @@ class OrcaClient:
         return OrcaCallResult(ok=ok, returncode=proc.returncode, data=parsed, error_code=err_code, error_message=err_msg, raw_stdout=stdout, raw_stderr=stderr)
 
     @staticmethod
+    def _extract_payload_error(parsed: dict[str, Any], *, stderr: str, stdout: str) -> tuple[bool, str, str]:
+        if not isinstance(parsed, dict) or not parsed:
+            return False, "", ""
+
+        def _clean(val: Any) -> str:
+            return val.strip() if isinstance(val, str) else ""
+
+        def _find_disconnect(obj: dict[str, Any]) -> tuple[str, str]:
+            candidates: list[tuple[str, str]] = []
+            raw_err = obj.get("error")
+            if isinstance(raw_err, dict):
+                candidates.append((_clean(raw_err.get("code")), _clean(raw_err.get("message"))))
+            candidates.append((_clean(obj.get("code")), _clean(obj.get("message"))))
+            for code, msg in candidates:
+                if code in COORDINATOR_DISCONNECT_CODES:
+                    err_str = _clean(raw_err) if isinstance(raw_err, str) else ""
+                    return code, msg or err_str or stderr or stdout or code
+            return "", ""
+
+        # Coordinator disconnect codes always take highest precedence across envelope & nested result.
+        nested = parsed.get("result")
+        for scope in (parsed, nested) if isinstance(nested, dict) else (parsed,):
+            d_code, d_msg = _find_disconnect(scope)
+            if d_code:
+                return True, d_code, d_msg
+
+        def _inspect(obj: dict[str, Any]) -> tuple[bool, str, str]:
+            raw_code = _clean(obj.get("code"))
+            raw_msg = _clean(obj.get("message"))
+            if "error" in obj:
+                err_obj = obj.get("error")
+                is_no_error = err_obj is None or err_obj is False or (isinstance(err_obj, str) and not err_obj.strip())
+                if not is_no_error:
+                    if isinstance(err_obj, dict):
+                        ec = _clean(err_obj.get("code")) or raw_code or "orca_error"
+                        em = _clean(err_obj.get("message")) or raw_msg or stderr or stdout or ec
+                    elif isinstance(err_obj, str):
+                        ec = raw_code or "orca_error"
+                        em = err_obj.strip()
+                    else:
+                        ec = raw_code or "orca_error"
+                        em = raw_msg or str(err_obj) or stderr or stdout or ec
+                    return True, ec, em
+            if "ok" in obj and obj.get("ok") is not True:
+                ec = raw_code or "orca_error"
+                em = raw_msg or stderr or stdout or f"orca_ok_{obj.get('ok')!r}"
+                return True, ec, em
+            return False, "", ""
+
+        has_err, ec, em = _inspect(parsed)
+        if has_err:
+            return True, ec, em
+        if isinstance(nested, dict):
+            return _inspect(nested)
+        return False, "", ""
+
+    @staticmethod
     def _parse_json_output(stdout: str) -> dict[str, Any]:
         if not stdout:
             return {}
         try:
             obj = json.loads(stdout)
-            return obj if isinstance(obj, dict) else {"result": obj}
+            return obj if isinstance(obj, dict) else {}
         except json.JSONDecodeError:
-            # Handle trailing non-JSON diagnostics by scanning JSON lines from the end.
-            for line in reversed(stdout.splitlines()):
-                s = line.strip()
-                if s.startswith("{") and s.endswith("}"):
+            # Decode complete top-level JSON objects starting only at line boundaries.
+            # Fail closed immediately on truncated `{...}`, top-level `[...]`/literals,
+            # trailing junk on the same line, or multiple top-level JSON documents.
+            decoder = json.JSONDecoder()
+            docs: list[dict[str, Any]] = []
+            pos = 0
+            length = len(stdout)
+            while pos < length:
+                nl = stdout.find("\n", pos)
+                line_end = length if nl < 0 else nl
+                stripped = stdout[pos:line_end].lstrip()
+                if not stripped:
+                    pos = line_end + 1
+                    continue
+                if stripped.startswith("["):
+                    return {}
+                if stripped.startswith("{"):
+                    json_start = line_end - len(stripped)
                     try:
-                        obj = json.loads(s)
-                        if isinstance(obj, dict):
-                            return obj
+                        obj, end = decoder.raw_decode(stdout, json_start)
                     except json.JSONDecodeError:
-                        continue
-            return {}
+                        return {}
+                    if not isinstance(obj, dict):
+                        return {}
+                    rest_nl = stdout.find("\n", end)
+                    rest_end = length if rest_nl < 0 else rest_nl
+                    if stdout[end:rest_end].strip():
+                        return {}
+                    docs.append(obj)
+                    pos = rest_end + 1
+                    continue
+                try:
+                    json.loads(stripped)
+                except json.JSONDecodeError:
+                    pos = line_end + 1
+                    continue
+                return {}
+            return docs[0] if len(docs) == 1 else {}
 
     @staticmethod
     def _result_dict(payload: dict[str, Any]) -> dict[str, Any]:

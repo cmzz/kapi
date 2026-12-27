@@ -20,3 +20,17 @@ argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invaria
 timeout_sec = 55
 required = true
 protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]
+
+[[check]]
+name = "ratchet-v2-meta-harness-slimming-and-loc-redline"
+argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_v2_meta_harness_slimming_and_zero_trust_invariants"]
+timeout_sec = 55
+required = true
+protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]
+
+[[check]]
+name = "ratchet-no-orca-client-test-double-bypass"
+argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_no_orca_client_subclass_or_monkeypatch_in_tests"]
+timeout_sec = 55
+required = true
+protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]

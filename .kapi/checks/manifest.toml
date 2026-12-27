@@ -32,3 +32,25 @@ command = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_inva
 budget_ms = 5000
 proof_mode = "fixture_red"
 origin_change = "project-check-ratchet"
+
+[[checks]]
+id = "v2-meta-harness-slimming-and-loc-redline"
+layer = "L3"
+engine = "invariant-test"
+status = "active"
+files = ["tests/invariants/test_kapi_ratchet_invariants.py"]
+command = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_v2_meta_harness_slimming_and_zero_trust_invariants"]
+budget_ms = 5000
+proof_mode = "fixture_red"
+origin_change = "v2.4.2-hygiene-ratchet"
+
+[[checks]]
+id = "no-orca-client-test-double-bypass"
+layer = "L3"
+engine = "invariant-test"
+status = "active"
+files = ["tests/invariants/test_kapi_ratchet_invariants.py"]
+command = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_no_orca_client_subclass_or_monkeypatch_in_tests"]
+budget_ms = 5000
+proof_mode = "fixture_red"
+origin_change = "v2.4.2-hygiene-ratchet"

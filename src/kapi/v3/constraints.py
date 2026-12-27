@@ -178,7 +178,7 @@ def list_constraints(
         "constraint_id", "goal_id", "body", "status", "supersedes_id",
         "invalidation_condition", "close_reason", "created_at", "updated_at",
     ]
-    return [dict(r) if isinstance(r, sqlite3.Row) else dict(zip(cols, r)) for r in rows]
+    return [dict(r) if isinstance(r, sqlite3.Row) else dict(zip(cols, r, strict=False)) for r in rows]
 
 
 def render_constraints_tail(
@@ -350,7 +350,7 @@ def list_advisories(
         "advisory_id", "goal_id", "severity", "source", "message",
         "evidence_ref", "disposition", "disposition_note", "created_at", "updated_at",
     ]
-    return [dict(r) if isinstance(r, sqlite3.Row) else dict(zip(cols, r)) for r in conn.execute(q, (goal_id,)).fetchall()]
+    return [dict(r) if isinstance(r, sqlite3.Row) else dict(zip(cols, r, strict=False)) for r in conn.execute(q, (goal_id,)).fetchall()]
 
 
 def ack_advisory(

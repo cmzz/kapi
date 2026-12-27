@@ -1,24 +1,12 @@
 """Zero-Mock verification tests for Kapi v2.4.1 (Orca & MCP Protocol Hardening).
 
-Covers all 7 empirical findings from the Buro + Codex v2.4.0 audit AND all 11 Round-1 P0/P1 audit findings:
-1. Honest worker-abandon fencing: non-zero `OrcaCallResult(ok=False)` MUST record `abandon_uncertain`, never `abandoned`.
-2. 5-state approval-gate delivery reconciliation: post-commit `gate-resolve` failure persists `answered_not_delivered`
-   without reopening SQLite approval; `reconcile_mirrored_gates` repairs idempotently, never lies `answered_delivered`
-   when binding is missing, and never double-fires RPCs on `sync-gates`.
-3. Gate-to-task binding: task-scoped approval for T1 (with active dispatch) binds to T1's latest `external_task_id` via
-   `attempts.task_id`; T3 (no dispatch) is skipped; goal-scoped approval across parallel tasks creates a dedicated goal
-   gate task matching the EXACT real `OrcaClient.task_create` signature!
-4. `"Approve & Resume"` gate card aligns `--resume-goal` and safely handles finite vs non-numeric/bool/NaN `needed_usd`.
-5. Two-stage `kapi goal orca bot-setup` uses proper `shlex.quote` (zero shell injection on metacharacters or spaces).
-6. Strict `readonly` vs `advisor` MCP privilege separation: true zero-write on `chmod 0444` DBs under `--readonly`,
-   unified `--db` lock across ALL tools (`kapi_goal_status`, `kapi_task_next`, `kapi_inbox_list`, `kapi_goal_advise`),
-   whitespace-proof `advisor_source` pinning, atomic open-advisory cap inside SQLite transaction.
-7. Soft-deny steering (`OrcaClient.deny` with `--from <handle>`, active lifecycle whitelist, failure audit logging on exception).
+All Orca interactions execute through the REAL `OrcaClient(runner=...)` subprocess seam
+so every test validates genuine CLI argv construction, `--from`, `--spec-file`/`--body-file`,
+and `_invoke()` JSON/error receipt parsing (zero `OrcaClient` subclassing or monkeypatching).
 """
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import shlex
@@ -48,12 +36,20 @@ def _make_git_repo(tmp_path: Path, name: str = "repo") -> Path:
     return repo
 
 
-class _FakeOrcaClient(orca_client.OrcaClient):
-    """Signature-faithful OrcaClient test double recording every protocol call."""
+def _flag_value(cmd: list[str], flag: str) -> str | None:
+    if flag in cmd:
+        idx = cmd.index(flag)
+        if idx + 1 < len(cmd):
+            return cmd[idx + 1]
+    return None
+
+
+class _OrcaSubprocessHarness:
+    """Subprocess-seam harness for real `OrcaClient(runner=...)` (no subclassing)."""
 
     def __init__(self) -> None:
-        super().__init__(coordinator_handle="term-coord-1")
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.raw_argvs: list[list[str]] = []
         self.abandon_ok = True
         self.gate_resolve_fail = False
         self.deny_ok = True
@@ -62,75 +58,143 @@ class _FakeOrcaClient(orca_client.OrcaClient):
         self._gate_seq = 0
         self._task_seq = 0
 
-    def with_handle(self, handle: str) -> "_FakeOrcaClient":
-        return self
+    def client(self, *, handle: str = "term-coord-1") -> orca_client.OrcaClient:
+        return orca_client.OrcaClient(coordinator_handle=handle, runner=self.runner)
 
-    def worker_abandon(self, dispatch_id: str, *, retry_request: str | None = None) -> orca_client.OrcaCallResult:
-        self.calls.append(("worker_abandon", {"dispatch_id": dispatch_id, "retry_request": retry_request}))
-        if self.abandon_ok:
-            return orca_client.OrcaCallResult(ok=True, returncode=0, data={"ok": True}, raw_stdout='{"ok":true}')
-        return orca_client.OrcaCallResult(ok=False, returncode=1, data={}, error_code="orca_busy", error_message="orca daemon busy", raw_stderr="orca daemon busy")
+    def runner(self, cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.raw_argvs.append(list(cmd))
+        assert cmd[1] == "orchestration", f"unexpected command: {cmd}"
+        assert "--environment" in cmd and _flag_value(cmd, "--environment") == "local"
+        assert "--json" in cmd
+        sub = cmd[2]
 
-    def task_create(
-        self,
-        *,
-        run_id: str,
-        spec_text: str,
-        task_title: str,
-        display_name: str,
-        deps: list[str] | None = None,
-        retry_request: str | None = None,
-        handle: str | None = None,
-    ) -> dict[str, Any]:
-        # Bind against real OrcaClient.task_create signature to forbid signature drift!
-        inspect.signature(orca_client.OrcaClient.task_create).bind(
-            self,
-            run_id=run_id,
-            spec_text=spec_text,
-            task_title=task_title,
-            display_name=display_name,
-            deps=deps,
-            retry_request=retry_request,
-            handle=handle,
-        )
-        self._task_seq += 1
-        tid = f"otask-goal-{self._task_seq}"
-        self.calls.append(("task_create", {"run_id": run_id, "task_title": task_title, "display_name": display_name, "retry_request": retry_request, "id": tid}))
-        return {"task": {"id": tid}}
+        if sub == "worker-abandon":
+            dispatch_id = _flag_value(cmd, "--dispatch")
+            req_id = _flag_value(cmd, "--retry-request")
+            self.calls.append(("worker_abandon", {"dispatch_id": dispatch_id, "retry_request": req_id}))
+            if self.abandon_ok:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                json.dumps({"error": {"code": "orca_busy", "message": "orca daemon busy"}}),
+                "orca daemon busy",
+            )
 
-    def gate_create(self, *, orca_task_id: str, question: str, options: list[str] | None = None, retry_request: str | None = None) -> dict[str, Any]:
-        self._gate_seq += 1
-        gid = f"ogate-{self._gate_seq}"
-        self.calls.append(("gate_create", {"orca_task_id": orca_task_id, "question": question, "options": options, "retry_request": retry_request, "id": gid}))
-        return {"gate": {"id": gid}}
+        if sub == "task-create":
+            spec_file = _flag_value(cmd, "--spec-file")
+            assert spec_file and Path(spec_file).is_file(), "task-create must pass readable --spec-file"
+            spec_text = Path(spec_file).read_text(encoding="utf-8")
+            self._task_seq += 1
+            tid = f"otask-goal-{self._task_seq}"
+            self.calls.append(
+                (
+                    "task_create",
+                    {
+                        "run_id": _flag_value(cmd, "--run"),
+                        "spec_text": spec_text,
+                        "task_title": _flag_value(cmd, "--task-title"),
+                        "display_name": _flag_value(cmd, "--display-name"),
+                        "retry_request": _flag_value(cmd, "--retry-request"),
+                        "from": _flag_value(cmd, "--from"),
+                        "id": tid,
+                    },
+                )
+            )
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"task": {"id": tid}}), "")
 
-    def gate_resolve(self, *, gate_id: str, resolution: str, retry_request: str | None = None) -> dict[str, Any]:
-        self.calls.append(("gate_resolve", {"gate_id": gate_id, "resolution": resolution, "retry_request": retry_request}))
-        if self.gate_resolve_fail:
-            raise orca_client.OrcaError("gate-resolve timed out", code="orca_timeout")
-        return {"gate": {"id": gate_id, "status": "resolved"}}
+        if sub == "gate-create":
+            self._gate_seq += 1
+            gid = f"ogate-{self._gate_seq}"
+            raw_opts = _flag_value(cmd, "--options") or "[]"
+            self.calls.append(
+                (
+                    "gate_create",
+                    {
+                        "orca_task_id": _flag_value(cmd, "--task"),
+                        "question": _flag_value(cmd, "--question"),
+                        "options": json.loads(raw_opts),
+                        "retry_request": _flag_value(cmd, "--retry-request"),
+                        "from": _flag_value(cmd, "--from"),
+                        "id": gid,
+                    },
+                )
+            )
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"gate": {"id": gid}}), "")
 
-    def deny(
-        self,
-        dispatch_id: str,
-        *,
-        prompt_id: str,
-        reason: str,
-        retry_request: str | None = None,
-        handle: str | None = None,
-    ) -> orca_client.OrcaCallResult:
-        self.calls.append(("deny", {"dispatch_id": dispatch_id, "prompt_id": prompt_id, "reason": reason, "retry_request": retry_request, "handle": handle}))
-        if self.deny_raise:
-            raise orca_client.OrcaError("orca disconnected", code="disconnected")
-        if self.deny_ok:
-            return orca_client.OrcaCallResult(ok=True, returncode=0, data={"denied": True}, raw_stdout='{"denied":true}')
-        return orca_client.OrcaCallResult(ok=False, returncode=1, data={}, error_code="prompt_not_found", error_message="prompt_not_found", raw_stderr="prompt_not_found")
+        if sub == "gate-resolve":
+            gate_id = _flag_value(cmd, "--id")
+            self.calls.append(
+                (
+                    "gate_resolve",
+                    {
+                        "gate_id": gate_id,
+                        "resolution": _flag_value(cmd, "--resolution"),
+                        "retry_request": _flag_value(cmd, "--retry-request"),
+                        "from": _flag_value(cmd, "--from"),
+                    },
+                )
+            )
+            if self.gate_resolve_fail:
+                raise subprocess.TimeoutExpired(cmd, timeout=30.0)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"gate": {"id": gate_id, "status": "resolved"}}), "")
 
-    def reply(self, *, message_id: str, body: str, run_id: str, retry_request: str | None = None) -> dict[str, Any]:
-        self.calls.append(("reply", {"message_id": message_id, "run_id": run_id, "retry_request": retry_request}))
-        if self.reply_fail:
-            raise orca_client.OrcaError("channel closed", code="reply_failed")
-        return {"ok": True, "messageId": message_id}
+        if sub == "deny":
+            self.calls.append(
+                (
+                    "deny",
+                    {
+                        "dispatch_id": _flag_value(cmd, "--dispatch"),
+                        "prompt_id": _flag_value(cmd, "--prompt"),
+                        "reason": _flag_value(cmd, "--reason"),
+                        "retry_request": _flag_value(cmd, "--retry-request"),
+                        "from": _flag_value(cmd, "--from"),
+                    },
+                )
+            )
+            if self.deny_raise:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({"error": {"code": "no_active_sender_terminal", "message": "orca disconnected"}}),
+                    "orca disconnected",
+                )
+            if self.deny_ok:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"denied": True}), "")
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                json.dumps({"error": {"code": "prompt_not_found", "message": "prompt_not_found"}}),
+                "prompt_not_found",
+            )
+
+        if sub == "reply":
+            body_file = _flag_value(cmd, "--body-file")
+            assert body_file and Path(body_file).is_file(), "reply must pass readable --body-file"
+            self.calls.append(
+                (
+                    "reply",
+                    {
+                        "message_id": _flag_value(cmd, "--id"),
+                        "body": Path(body_file).read_text(encoding="utf-8"),
+                        "run_id": _flag_value(cmd, "--run"),
+                        "retry_request": _flag_value(cmd, "--retry-request"),
+                        "from": _flag_value(cmd, "--from"),
+                    },
+                )
+            )
+            if self.reply_fail:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({"error": {"code": "reply_failed", "message": "channel closed"}}),
+                    "channel closed",
+                )
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"ok": True, "messageId": _flag_value(cmd, "--id")}), ""
+            )
+
+        raise AssertionError(f"unhandled orca subcommand in harness: {cmd}")
 
 
 def _start_dispatch(
@@ -175,9 +239,9 @@ def test_honest_worker_abandon_nonzero_records_abandon_uncertain(tmp_path: Path)
     )
     _start_dispatch(store, gid=gid, att=att, run_id="run-1", external_task_id="otask-1", dispatch_id="disp-1")
 
-    cli = _FakeOrcaClient()
-    cli.abandon_ok = False
-    res = orca_worker.abandon_orca_attempt(store, gid, att["attempt_id"], client=cli)
+    harness = _OrcaSubprocessHarness()
+    harness.abandon_ok = False
+    res = orca_worker.abandon_orca_attempt(store, gid, att["attempt_id"], client=harness.client())
     assert res["reconciled"] == "fenced_unknown"
     assert res["stop_evidence"] == "abandon_uncertain"
     disp = store.get_external_dispatch(att["attempt_id"])
@@ -203,8 +267,7 @@ def test_gate_delivery_reconciliation_task_binding_and_needed_usd_safety(tmp_pat
     _start_dispatch(store, gid=gid, att=a1, run_id="run-par-1", external_task_id="otask-1", dispatch_id="disp-1")
     _start_dispatch(store, gid=gid, att=a2, run_id="run-par-1", external_task_id="otask-2", dispatch_id="disp-2")
 
-    # 1. Task-scoped approval for T1 (HAS dispatch otask-1 via attempts.task_id) MUST bind to otask-1 (P0-4)!
-    #    Also test non-numeric needed_usd ("unknown") does not crash sync_approvals_to_gates (P1-6)!
+    # 1. Task-scoped approval for T1 (HAS dispatch otask-1 via attempts.task_id) MUST bind to otask-1!
     t1_blk = store.block_task_locally(
         gid, t1["task_id"], kind="blocked_escalation", title="T1 needs clarification",
         details={"task_id": t1["task_id"], "needed_usd": "unknown"},
@@ -216,14 +279,15 @@ def test_gate_delivery_reconciliation_task_binding_and_needed_usd_safety(tmp_pat
         details={"task_id": t3["task_id"], "needed_usd": True},
     )
     ap_t3_id = str(t3_blk.get("approval_id") or (t3_blk.get("approval") or {}).get("approval_id"))
-    # 3. Goal-scoped approval across 2 parallel tasks MUST allocate a dedicated goal gate task + include --resume-goal & needed_usd!
+    # 3. Goal-scoped approval across 2 parallel tasks MUST allocate a dedicated goal gate task!
     _, ap_goal = store.pause_with_approval(
         goal_id=gid, expected_revision=int(store.get_goal(gid)["revision"]),
         phase="needs_human", blocked_code="budget_exceeded", blocked_message="budget cap",
         approval_kind="budget_exceeded", approval_title="Budget cap reached",
         details={"needed_usd": 4.25},
     )
-    cli = _FakeOrcaClient()
+    harness = _OrcaSubprocessHarness()
+    cli = harness.client()
     created = orca_worker.sync_approvals_to_gates(store, gid, client=cli)
     by_appr = {c["approval_id"]: c for c in created}
     assert set(by_appr.keys()) == {ap_t1_id, ap_goal["approval_id"]}
@@ -231,17 +295,16 @@ def test_gate_delivery_reconciliation_task_binding_and_needed_usd_safety(tmp_pat
     assert by_appr[ap_goal["approval_id"]]["orca_task_id"].startswith("otask-goal-")
     assert store.get_orca_gate(ap_t3_id) is None
 
-    goal_gc = next(c[1] for c in cli.calls if c[0] == "gate_create" and ap_goal["approval_id"] in c[1]["question"])
-    # Multiple pending approvals exist (T1 + T3 + goal) -> omit --resume-goal to avoid mutual blocker deadlock (Round-2 P1-5)!
-    assert "--resume-goal" not in goal_gc["question"] and "resume_goal=false" in goal_gc["question"]
-    assert "needed_usd=$4.25" in goal_gc["question"]
-    t1_gc = next(c[1] for c in cli.calls if c[0] == "gate_create" and ap_t1_id in c[1]["question"])
-    assert "needed_usd=" not in t1_gc["question"]
-    assert "--resume-goal" not in t1_gc["question"]
+    goal_gc = next(c[1] for c in harness.calls if c[0] == "gate_create" and ap_goal["approval_id"] in str(c[1]["question"]))
+    assert "--resume-goal" not in str(goal_gc["question"]) and "resume_goal=false" in str(goal_gc["question"])
+    assert "needed_usd=$4.25" in str(goal_gc["question"])
+    t1_gc = next(c[1] for c in harness.calls if c[0] == "gate_create" and ap_t1_id in str(c[1]["question"]))
+    assert "needed_usd=" not in str(t1_gc["question"])
+    assert "--resume-goal" not in str(t1_gc["question"])
 
     # 4. Commit approval in SQLite, then simulate gate-resolve timeout -> answered_not_delivered (approval stays approved!)
     store.decide_approval(ap_goal["approval_id"], decision="approved", note="ok", resume_goal=False)
-    cli.gate_resolve_fail = True
+    harness.gate_resolve_fail = True
     with pytest.raises(orca_client.OrcaError):
         orca_worker.resolve_mirrored_gate(store, ap_goal["approval_id"], client=cli)
     gate_row = store.get_orca_gate(ap_goal["approval_id"])
@@ -253,17 +316,18 @@ def test_gate_delivery_reconciliation_task_binding_and_needed_usd_safety(tmp_pat
         conn.execute("DELETE FROM orca_bindings WHERE goal_id = ?", (gid,))
     direct_no_bind = orca_worker.resolve_mirrored_gate(store, ap_goal["approval_id"], client=cli)
     assert direct_no_bind is not None and direct_no_bind["delivery_state"] == "answered_not_delivered"
-    assert store.get_orca_gate(ap_goal["approval_id"])["status"] == "answered_not_delivered"
+    gate_after_unbind = store.get_orca_gate(ap_goal["approval_id"])
+    assert gate_after_unbind is not None and gate_after_unbind["status"] == "answered_not_delivered"
     rep_no_bind = orca_worker.reconcile_mirrored_gates(store, gid, client=cli)
     assert any(r["approval_id"] == ap_goal["approval_id"] and r["delivery_state"] == "answered_not_delivered" for r in rep_no_bind)
     store.upsert_orca_binding(goal_id=gid, run_id="run-par-1", coordinator_handle="term-coord-1", max_concurrency=2)
 
     # 6. Subsequent sync_approvals_to_gates repairs the answered_not_delivered gate idempotently (single RPC)!
-    cli.gate_resolve_fail = False
+    harness.gate_resolve_fail = False
     orca_worker.sync_approvals_to_gates(store, gid, client=cli)
     repaired_gate = store.get_orca_gate(ap_goal["approval_id"])
     assert repaired_gate is not None and repaired_gate["status"] == "resolved"
-    resolve_reqs = [c[1]["retry_request"] for c in cli.calls if c[0] == "gate_resolve"]
+    resolve_reqs = [c[1]["retry_request"] for c in harness.calls if c[0] == "gate_resolve"]
     assert len(resolve_reqs) == 2 and resolve_reqs[0] == resolve_reqs[1]
 
     # 7. When ONLY ONE goal-level pending approval exists, gate card DOES include --resume-goal & 'Approve & Resume'!
@@ -277,15 +341,14 @@ def test_gate_delivery_reconciliation_task_binding_and_needed_usd_safety(tmp_pat
     )
     solo_gates = orca_worker.sync_approvals_to_gates(store, gid, client=cli)
     assert len(solo_gates) == 1
-    solo_gc = next(c[1] for c in cli.calls if c[0] == "gate_create" and ap_solo["approval_id"] in c[1]["question"])
-    assert "--resume-goal" in solo_gc["question"] and "Approve & Resume" in solo_gc["options"]
+    solo_gc = next(c[1] for c in harness.calls if c[0] == "gate_create" and ap_solo["approval_id"] in str(c[1]["question"]))
+    assert "--resume-goal" in str(solo_gc["question"]) and "Approve & Resume" in solo_gc["options"]
 
 
 def test_soft_deny_steering_from_arg_terminal_guard_and_exception_audit(tmp_path: Path) -> None:
-    # Verify real OrcaClient.deny passes --from <handle> (P1-5)
     captured_argv: list[list[str]] = []
 
-    def _fake_runner(cmd, **kw):
+    def _fake_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         captured_argv.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, '{"denied":true}', "")
 
@@ -308,8 +371,8 @@ def test_soft_deny_steering_from_arg_terminal_guard_and_exception_audit(tmp_path
     att = store.reserve_attempt(goal_id=gid, task_id=t1["task_id"], provider="codex", model="codex", base_commit="abc", estimated_max_usd=0.0, lease_ttl_sec=600.0)
     _start_dispatch(store, gid=gid, att=att, run_id="run-d-1", external_task_id="otask-1", dispatch_id="disp-1")
 
-    cli = _FakeOrcaClient()
-    # Round-2 P0: worker awaiting permission prompt is in lifecycle_state='waiting_human' -> MUST be soft-deniable!
+    harness = _OrcaSubprocessHarness()
+    cli = harness.client()
     store.update_external_dispatch(att["attempt_id"], lifecycle_state="waiting_human")
     res = orca_worker.soft_deny_orca_attempt(
         store, gid, att["attempt_id"], prompt_id="apr-orca-99",
@@ -322,15 +385,15 @@ def test_soft_deny_steering_from_arg_terminal_guard_and_exception_audit(tmp_path
     assert "orca.permission_soft_deny_requested" in ev_types
     assert "orca.permission_soft_denied" in ev_types
 
-    # Exception during cli.deny MUST record orca.permission_soft_deny_failed (P1-9)
-    cli.deny_raise = True
-    with pytest.raises(orca_client.OrcaError):
+    # Coordinator disconnect during cli.deny raises CoordinatorDisconnectedError and logs soft_deny_failed!
+    harness.deny_raise = True
+    with pytest.raises(orca_client.CoordinatorDisconnectedError):
         orca_worker.soft_deny_orca_attempt(
             store, gid, att["attempt_id"], prompt_id="apr-orca-100", reason="stay local", client=cli,
         )
     assert "orca.permission_soft_deny_failed" in [e["kind"] for e in store.list_events(gid)]
 
-    # Settled dispatch lifecycle MUST be rejected (P1-9)
+    # Settled dispatch lifecycle MUST be rejected!
     store.update_external_dispatch(att["attempt_id"], lifecycle_state="settled_ok")
     with pytest.raises(ConflictError, match="not active"):
         orca_worker.soft_deny_orca_attempt(
@@ -338,14 +401,14 @@ def test_soft_deny_steering_from_arg_terminal_guard_and_exception_audit(tmp_path
         )
 
     # Reply delivery intent + failure audit
-    cli.reply_fail = True
+    harness.reply_fail = True
     with pytest.raises(orca_client.OrcaError):
         orca_worker.reply_structured_message(store, gid, message_id="msg-1", blocker="wait", client=cli)
     ev_types2 = [e["kind"] for e in store.list_events(gid)]
     assert "orca.message_reply_intent" in ev_types2 and "orca.message_reply_failed" in ev_types2
 
 
-def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quoting(tmp_path: Path, capsys) -> None:
+def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quoting(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     repo = _make_git_repo(tmp_path, "mcp_repo")
     db1 = tmp_path / "db1.db"
     db2 = tmp_path / "db2.db"
@@ -364,16 +427,15 @@ def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quotin
     gid = g1["goal_id"]
     gid2 = g2["goal_id"]
 
-    # Mutual exclusion of readonly + advisor
     with pytest.raises(ValueError, match="cannot combine"):
         mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "ping"}, db_path=db1, readonly=True, advisor=True)
 
-    # Strict --readonly tool schema allows only action=['list']
-    ro_tools = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, db_path=db1, readonly=True)["result"]["tools"]
+    ro_resp = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, db_path=db1, readonly=True)
+    assert ro_resp is not None
+    ro_tools = ro_resp["result"]["tools"]
     adv_schema = next(t for t in ro_tools if t["name"] == "kapi_goal_advise")["inputSchema"]
     assert adv_schema["properties"]["action"]["enum"] == ["list"]
 
-    # P0-1: Scoped --advisor --db db1 blocks db2 pivot across ALL tools (kapi_goal_status, kapi_task_next, kapi_goal_advise)!
     for tid, tname, targs in (
         (20, "kapi_goal_status", {"goal_id": gid2, "db_path": str(db2)}),
         (21, "kapi_task_next", {"goal_id": gid2, "db_path": str(db2)}),
@@ -383,9 +445,9 @@ def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quotin
             {"jsonrpc": "2.0", "id": tid, "method": "tools/call", "params": {"name": tname, "arguments": targs}},
             db_path=db1, advisor=True, advisor_source="bot-a",
         )
+        assert resp is not None
         assert json.loads(resp["result"]["content"][0]["text"])["error"] == "db_path_not_authorized", (tname, resp)
 
-    # P1-10: Whitespace advisor_source MUST still pin to 'advisor-mcp' and ignore caller-supplied spoofed source!
     ws_add = mcp_server.handle_jsonrpc_message(
         {
             "jsonrpc": "2.0", "id": 23, "method": "tools/call",
@@ -393,11 +455,11 @@ def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quotin
         },
         db_path=db1, advisor=True, advisor_source="   ",
     )
+    assert ws_add is not None
     ws_body = json.loads(ws_add["result"]["content"][0]["text"])
     assert ws_body["ok"] is True and ws_body["source_pinned"] is True
     assert ws_body["advisory"]["source"] == "advisor-mcp"
 
-    # P0-1: Strict --readonly works on a genuinely chmod 0444 read-only SQLite file across ALL read tools!
     os.chmod(db2, 0o444)
     try:
         for tid, tname, targs in (
@@ -410,12 +472,12 @@ def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quotin
                 {"jsonrpc": "2.0", "id": tid, "method": "tools/call", "params": {"name": tname, "arguments": targs}},
                 db_path=db2, readonly=True,
             )
+            assert r_ro is not None
             body = json.loads(r_ro["result"]["content"][0]["text"])
             assert body.get("ok") is True, (tname, body)
     finally:
         os.chmod(db2, 0o644)
 
-    # Codex #6: Atomic open-advisory volume cap enforced inside SQLite transaction
     for i in range(mcp_server.MAX_OPEN_ADVISORIES_PER_GOAL - 1):
         store1.add_advisory(gid, severity="info", message=f"note {i}", source="seed")
     capped = mcp_server.handle_jsonrpc_message(
@@ -425,9 +487,9 @@ def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quotin
         },
         db_path=db1, advisor=True, advisor_source="bot-a",
     )
+    assert capped is not None
     assert json.loads(capped["result"]["content"][0]["text"])["error"] == "advisory_open_limit_reached"
 
-    # P0-2: bot-setup shell quoting resists injection metacharacters AND spaces in --db!
     _cli.main(["goal", "orca", "bot-setup", "--name", "bot;echo PWNED", "--db", "/Users/Shared/Kapi Data/kapi.db"])
     bs = json.loads(capsys.readouterr().out)
     argv1 = shlex.split(bs["steps"][0]["command"])
@@ -435,9 +497,8 @@ def test_mcp_privilege_separation_chmod444_readonly_db_lock_and_bot_setup_quotin
     assert argv1[argv1.index("--name") + 1] == "bot;echo PWNED"
     watches_val = argv1[argv1.index("--watches") + 1]
     assert "/Users/Shared/Kapi Data/kapi.db" in watches_val
-    assert ";" not in argv1  # no unquoted shell command separator token
+    assert ";" not in argv1
 
-    # CLI rejects --readonly --advisor together
     with pytest.raises(SystemExit) as excinfo:
         _cli.main(["mcp", "--readonly", "--advisor"])
     assert excinfo.value.code == 2
