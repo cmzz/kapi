@@ -136,9 +136,31 @@ _ADVISORY_TOOL: dict[str, Any] = {
     },
 }
 
+_ADVISORY_READONLY_TOOL: dict[str, Any] = {
+    "name": "kapi_goal_advise",
+    "description": (
+        "Strictly read-only listing of Layer-5 goal-drift advisories (action='list' only; "
+        "writes are forbidden in --readonly mode — use `kapi mcp --advisor` to write advisories)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list"], "default": "list"},
+            "goal_id": {"type": "string"},
+            "db_path": {"type": "string"},
+            "open_only": {"type": "boolean", "default": True},
+        },
+        "required": ["goal_id"],
+        "additionalProperties": False,
+    },
+}
+
 _ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in TOOLS)
-READONLY_TOOLS: list[dict[str, Any]] = [t for t in TOOLS if t["name"] != "kapi_task_submit"] + [_ADVISORY_TOOL]
+READONLY_TOOLS: list[dict[str, Any]] = [t for t in TOOLS if t["name"] != "kapi_task_submit"] + [_ADVISORY_READONLY_TOOL]
 _READONLY_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in READONLY_TOOLS)
+ADVISOR_TOOLS: list[dict[str, Any]] = [t for t in TOOLS if t["name"] != "kapi_task_submit"] + [_ADVISORY_TOOL]
+_ADVISOR_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in ADVISOR_TOOLS)
+MAX_OPEN_ADVISORIES_PER_GOAL = 50
 
 
 class _InvalidParamsError(ValueError):
@@ -294,6 +316,40 @@ def _call_with_supported_kwargs(
     return fn(**accepted), set(accepted.keys())
 
 
+def _authorize_db_path(
+    arg_db: str | None,
+    configured_db: Path | None,
+    *,
+    lock_db_path: bool = False,
+    restrict_to_home: bool = False,
+) -> tuple[Path, dict[str, Any] | None]:
+    """Resolve and authorize a requested SQLite db_path across all MCP tools."""
+    from .. import _legacy as _legacy
+
+    resolved_db = _resolve_db_path(arg_db, configured_db).resolve()
+    cfg_db = Path(configured_db).expanduser().resolve() if configured_db is not None else None
+    if arg_db is not None:
+        if lock_db_path and cfg_db is not None:
+            if resolved_db != cfg_db:
+                return resolved_db, _tool_json_result(
+                    {"ok": False, "error": "db_path_not_authorized", "db_path": str(resolved_db)},
+                    is_error=True,
+                )
+        elif restrict_to_home:
+            allowed_home = _legacy.home_dir().resolve()
+            if not (resolved_db == cfg_db or resolved_db.is_relative_to(allowed_home)):
+                return resolved_db, _tool_json_result(
+                    {"ok": False, "error": "db_path_not_authorized", "db_path": str(resolved_db)},
+                    is_error=True,
+                )
+    if not resolved_db.is_file():
+        return resolved_db, _tool_json_result(
+            {"ok": False, "error": "db_not_found", "db_path": str(resolved_db)},
+            is_error=True,
+        )
+    return resolved_db, None
+
+
 def _collect_inbox(
     *,
     include_remote: bool,
@@ -302,6 +358,7 @@ def _collect_inbox(
     registry_path: Path | None,
     nodes_path: Path | None,
     inbox_provider: Callable[..., Any] | None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     candidate_kwargs: dict[str, Any] = {
         "include_remote": include_remote,
@@ -310,6 +367,7 @@ def _collect_inbox(
         "nodes_path": nodes_path,
         "db_path": db_path,
         "local_stores": [db_path] if db_path is not None else None,
+        "read_only": read_only,
     }
 
     if inbox_provider is not None:
@@ -371,9 +429,11 @@ def _tool_inbox_list(
     registry_path: Path | None,
     nodes_path: Path | None,
     inbox_provider: Callable[..., Any] | None,
+    lock_db_path: bool = False,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     _check_extra_keys(arguments, {"include_remote", "include_delivered"})
-    include_remote = _optional_bool(arguments, "include_remote", True)
+    include_remote = False if lock_db_path else _optional_bool(arguments, "include_remote", True)
     include_delivered = _optional_bool(arguments, "include_delivered", True)
     payload = _collect_inbox(
         include_remote=include_remote,
@@ -382,6 +442,7 @@ def _tool_inbox_list(
         registry_path=registry_path,
         nodes_path=nodes_path,
         inbox_provider=inbox_provider,
+        read_only=read_only,
     )
     return _tool_json_result(payload, is_error=False)
 
@@ -393,10 +454,12 @@ def _tool_decision_inspect(
     registry_path: Path | None,
     nodes_path: Path | None,
     inbox_provider: Callable[..., Any] | None,
+    lock_db_path: bool = False,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     _check_extra_keys(arguments, {"item_id", "include_remote"})
     item_id = _require_str(arguments, "item_id")
-    include_remote = _optional_bool(arguments, "include_remote", True)
+    include_remote = False if lock_db_path else _optional_bool(arguments, "include_remote", True)
 
     inbox = _collect_inbox(
         include_remote=include_remote,
@@ -405,6 +468,7 @@ def _tool_decision_inspect(
         registry_path=registry_path,
         nodes_path=nodes_path,
         inbox_provider=inbox_provider,
+        read_only=read_only,
     )
     item = _find_inbox_item(inbox.get("items") or [], item_id)
     if item is None:
@@ -538,6 +602,9 @@ def _tool_goal_status(
     arguments: dict[str, Any],
     *,
     db_path: Path | None,
+    lock_db_path: bool = False,
+    restrict_to_home: bool = False,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     _check_extra_keys(arguments, {"goal_id", "db_path", "format", "since"})
     goal_id = _require_str(arguments, "goal_id")
@@ -547,11 +614,11 @@ def _tool_goal_status(
     if fmt not in ("json", "markdown"):
         raise _InvalidParamsError("argument 'format' must be 'json' or 'markdown'")
 
-    resolved_db = _resolve_db_path(arg_db, db_path)
-    if not resolved_db.is_file():
-        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
+    resolved_db, err = _authorize_db_path(arg_db, db_path, lock_db_path=lock_db_path, restrict_to_home=restrict_to_home)
+    if err is not None:
+        return err
 
-    store = KapiStore(resolved_db)
+    store = KapiStore(resolved_db, read_only=read_only)
     try:
         parallel_wave = _build_parallel_wave_summary(store, goal_id)
         if fmt == "markdown":
@@ -587,17 +654,20 @@ def _tool_task_next(
     arguments: dict[str, Any],
     *,
     db_path: Path | None,
+    lock_db_path: bool = False,
+    restrict_to_home: bool = False,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     _check_extra_keys(arguments, {"goal_id", "db_path", "max_count"})
     goal_id = _require_str(arguments, "goal_id")
     arg_db = _optional_str(arguments, "db_path")
     max_count = _optional_pos_int(arguments, "max_count")
 
-    resolved_db = _resolve_db_path(arg_db, db_path)
-    if not resolved_db.is_file():
-        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
+    resolved_db, err = _authorize_db_path(arg_db, db_path, lock_db_path=lock_db_path, restrict_to_home=restrict_to_home)
+    if err is not None:
+        return err
 
-    store = KapiStore(resolved_db)
+    store = KapiStore(resolved_db, read_only=read_only)
     try:
         ready = _host_driver.list_ready_tasks(store, goal_id, max_count=max_count)
     except NotFoundError as exc:
@@ -611,6 +681,7 @@ def _tool_task_submit(
     arguments: dict[str, Any],
     *,
     db_path: Path | None,
+    lock_db_path: bool = False,
 ) -> dict[str, Any]:
     _check_extra_keys(arguments, {"goal_id", "attempt_id", "lease_token", "db_path"})
     goal_id = _require_str(arguments, "goal_id")
@@ -618,9 +689,9 @@ def _tool_task_submit(
     lease_token = _require_str(arguments, "lease_token")
     arg_db = _optional_str(arguments, "db_path")
 
-    resolved_db = _resolve_db_path(arg_db, db_path)
-    if not resolved_db.is_file():
-        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
+    resolved_db, err = _authorize_db_path(arg_db, db_path, lock_db_path=lock_db_path)
+    if err is not None:
+        return err
 
     store = KapiStore(resolved_db)
     try:
@@ -666,10 +737,17 @@ def _tool_task_submit(
     return _tool_json_result(compact, is_error=False)
 
 
-def _tool_goal_advise(arguments: dict[str, Any], *, db_path: Path | None) -> dict[str, Any]:
+def _tool_goal_advise(
+    arguments: dict[str, Any],
+    *,
+    db_path: Path | None,
+    allow_write: bool = False,
+    lock_db_path: bool = False,
+    pinned_source: str | None = None,
+    max_open_advisories: int = MAX_OPEN_ADVISORIES_PER_GOAL,
+) -> dict[str, Any]:
     import sqlite3
 
-    from .. import _legacy as _legacy
     from . import constraints as _constraints
 
     _check_extra_keys(
@@ -680,19 +758,22 @@ def _tool_goal_advise(arguments: dict[str, Any], *, db_path: Path | None) -> dic
     action = (_optional_str(arguments, "action") or "list").lower()
     if action not in ("list", "add"):
         raise _InvalidParamsError("argument 'action' must be 'list' or 'add'")
+    if action == "add" and not allow_write:
+        return _tool_json_result(
+            {
+                "ok": False,
+                "error": "readonly_mode_forbids_advisory_write",
+                "hint": "Use `kapi mcp --advisor` to grant scoped Layer-5 advisory write access.",
+            },
+            is_error=True,
+        )
     arg_db = _optional_str(arguments, "db_path")
-    resolved_db = _resolve_db_path(arg_db, db_path).resolve()
-    # Restrict caller-supplied db_path to configured db_path or Kapi-managed home dir
-    if arg_db is not None:
-        allowed_home = _legacy.home_dir().resolve()
-        cfg_db = Path(db_path).expanduser().resolve() if db_path is not None else None
-        if not (resolved_db == cfg_db or resolved_db.is_relative_to(allowed_home)):
-            return _tool_json_result({"ok": False, "error": "db_path_not_authorized", "db_path": str(resolved_db)}, is_error=True)
-    if not resolved_db.is_file():
-        return _tool_json_result({"ok": False, "error": "db_not_found", "db_path": str(resolved_db)}, is_error=True)
+    resolved_db, err = _authorize_db_path(arg_db, db_path, lock_db_path=lock_db_path, restrict_to_home=True)
+    if err is not None:
+        return err
     if action == "list":
         open_only = _optional_bool(arguments, "open_only", True)
-        conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{resolved_db.resolve().as_uri()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             if conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
@@ -706,11 +787,27 @@ def _tool_goal_advise(arguments: dict[str, Any], *, db_path: Path | None) -> dic
         sev = _optional_str(arguments, "severity") or "info"
         msg = _require_str(arguments, "message")
         ev_ref = _optional_str(arguments, "evidence_ref") or ""
-        src = _optional_str(arguments, "source") or "orca-advisor"
-        rec = store.add_advisory(goal_id, severity=sev, message=msg, evidence_ref=ev_ref, source=src)
-        return _tool_json_result({"ok": True, "advisory": rec, "advisory_only": True})
+        if pinned_source is not None:
+            src = (pinned_source.strip() or "advisor-mcp")[:64]
+        else:
+            src = (_optional_str(arguments, "source") or "advisor-mcp")[:64]
+        rec = store.add_advisory(
+            goal_id,
+            severity=sev,
+            message=msg,
+            evidence_ref=ev_ref,
+            source=src,
+            max_open=int(max_open_advisories),
+        )
+        return _tool_json_result({"ok": True, "advisory": rec, "advisory_only": True, "source_pinned": pinned_source is not None})
     except (NotFoundError, ValueError) as exc:
-        return _tool_json_result({"ok": False, "error": str(exc)}, is_error=True)
+        err_str = str(exc)
+        if err_str.startswith("advisory_open_limit_reached"):
+            return _tool_json_result(
+                {"ok": False, "error": "advisory_open_limit_reached", "limit": int(max_open_advisories), "detail": err_str},
+                is_error=True,
+            )
+        return _tool_json_result({"ok": False, "error": err_str}, is_error=True)
 
 
 def handle_jsonrpc_message(
@@ -721,8 +818,12 @@ def handle_jsonrpc_message(
     nodes_path: Path | None = None,
     inbox_provider: Callable[..., Any] | None = None,
     readonly: bool = False,
+    advisor: bool = False,
+    advisor_source: str | None = None,
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a response dict or ``None`` for notifications."""
+    if readonly and advisor:
+        raise ValueError("cannot combine readonly and advisor modes")
     if not isinstance(msg, dict):
         return _jsonrpc_error(None, _ERR_INVALID_REQUEST, "Invalid Request: expected JSON object")
 
@@ -744,8 +845,18 @@ def handle_jsonrpc_message(
     if method == "notifications/initialized":
         return None
 
-    active_tools = READONLY_TOOLS if readonly else TOOLS
-    active_names = _READONLY_TOOL_NAMES if readonly else _ALLOWED_TOOL_NAMES
+    if advisor:
+        active_tools = ADVISOR_TOOLS
+        active_names = _ADVISOR_TOOL_NAMES
+        mode_desc = "Scoped Kapi Layer-5 advisor MCP bridge (read + advisory-only writes; no submit/approval mutations). "
+    elif readonly:
+        active_tools = READONLY_TOOLS
+        active_names = _READONLY_TOOL_NAMES
+        mode_desc = "Strictly read-only Kapi MCP bridge (zero SQLite writes; no advisory/submit/approval mutations). "
+    else:
+        active_tools = TOOLS
+        active_names = _ALLOWED_TOOL_NAMES
+        mode_desc = "Ultra-thin Kapi read/propose MCP bridge (5 tools). "
 
     if method == "initialize":
         return _jsonrpc_result(
@@ -754,10 +865,7 @@ def handle_jsonrpc_message(
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                "instructions": (
-                    ("Read-only Kapi advisor MCP bridge (no submit/approval mutations). " if readonly else "Ultra-thin Kapi read/propose MCP bridge (5 tools). ")
-                    + HUMAN_APPROVAL_POLICY
-                ),
+                "instructions": mode_desc + HUMAN_APPROVAL_POLICY,
             },
         )
 
@@ -792,19 +900,56 @@ def handle_jsonrpc_message(
         else:
             return _jsonrpc_error(req_id, _ERR_INVALID_PARAMS, "Invalid params: arguments must be an object")
 
+        lock_db = bool((advisor or readonly) and db_path is not None)
+        restrict_home = bool(advisor or readonly)
+        eff_pinned_source = ((advisor_source or "").strip() or "advisor-mcp") if advisor else None
         try:
             if tool_name == "kapi_inbox_list":
-                res = _tool_inbox_list(arguments, db_path=db_path, registry_path=registry_path, nodes_path=nodes_path, inbox_provider=inbox_provider)
+                res = _tool_inbox_list(
+                    arguments,
+                    db_path=db_path,
+                    registry_path=registry_path,
+                    nodes_path=nodes_path,
+                    inbox_provider=inbox_provider,
+                    lock_db_path=lock_db,
+                    read_only=bool(readonly),
+                )
             elif tool_name == "kapi_decision_inspect":
-                res = _tool_decision_inspect(arguments, db_path=db_path, registry_path=registry_path, nodes_path=nodes_path, inbox_provider=inbox_provider)
+                res = _tool_decision_inspect(
+                    arguments,
+                    db_path=db_path,
+                    registry_path=registry_path,
+                    nodes_path=nodes_path,
+                    inbox_provider=inbox_provider,
+                    lock_db_path=lock_db,
+                    read_only=bool(readonly),
+                )
             elif tool_name == "kapi_goal_status":
-                res = _tool_goal_status(arguments, db_path=db_path)
+                res = _tool_goal_status(
+                    arguments,
+                    db_path=db_path,
+                    lock_db_path=lock_db,
+                    restrict_to_home=restrict_home,
+                    read_only=bool(readonly),
+                )
             elif tool_name == "kapi_task_next":
-                res = _tool_task_next(arguments, db_path=db_path)
+                res = _tool_task_next(
+                    arguments,
+                    db_path=db_path,
+                    lock_db_path=lock_db,
+                    restrict_to_home=restrict_home,
+                    read_only=bool(readonly),
+                )
             elif tool_name == "kapi_task_submit":
-                res = _tool_task_submit(arguments, db_path=db_path)
+                res = _tool_task_submit(arguments, db_path=db_path, lock_db_path=lock_db)
             elif tool_name == "kapi_goal_advise":
-                res = _tool_goal_advise(arguments, db_path=db_path)
+                res = _tool_goal_advise(
+                    arguments,
+                    db_path=db_path,
+                    allow_write=bool(advisor),
+                    lock_db_path=lock_db,
+                    pinned_source=eff_pinned_source,
+                )
             else:  # pragma: no cover - guarded by active_names
                 return _jsonrpc_error(req_id, _ERR_METHOD_NOT_FOUND, f"tool_not_found_or_forbidden: {tool_name}")
         except _InvalidParamsError as exc:
@@ -927,8 +1072,12 @@ def serve_stdio(
     nodes_path: Path | None = None,
     inbox_provider: Callable[..., Any] | None = None,
     readonly: bool = False,
+    advisor: bool = False,
+    advisor_source: str | None = None,
 ) -> int:
     """Run the JSON-RPC 2.0 MCP server loop on stdio, exiting ``0`` cleanly on EOF."""
+    if readonly and advisor:
+        raise ValueError("cannot combine --readonly and --advisor modes")
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
 
@@ -956,6 +1105,8 @@ def serve_stdio(
                 nodes_path=nodes_path,
                 inbox_provider=inbox_provider,
                 readonly=readonly,
+                advisor=advisor,
+                advisor_source=advisor_source,
             )
         except Exception as exc:  # pragma: no cover - defensive boundary
             print(f"[kapi-mcp] unhandled server error: {exc}", file=sys.stderr)

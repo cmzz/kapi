@@ -361,7 +361,29 @@ def test_advisory_queue_brief_status_mcp_readonly_and_orca_bot_setup(tmp_path: P
     )
     assert "error" in blocked_sub and "tool_not_found_or_forbidden" in blocked_sub["error"]["message"]
 
-    # Calling kapi_goal_advise in readonly mode records a non-blocking observation cleanly
+    # Calling kapi_goal_advise(action='add') in strict --readonly mode MUST be rejected fail-closed!
+    ro_blocked_add = mcp_server.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "kapi_goal_advise",
+                "arguments": {
+                    "action": "add",
+                    "goal_id": gid,
+                    "severity": "critical",
+                    "message": "Should fail in strict readonly",
+                    "evidence_ref": "app.py:1",
+                },
+            },
+        },
+        db_path=db_path,
+        readonly=True,
+    )
+    assert json.loads(ro_blocked_add["result"]["content"][0]["text"])["error"] == "readonly_mode_forbids_advisory_write"
+
+    # Calling kapi_goal_advise(action='add') in scoped --advisor mode records a source-pinned non-blocking observation!
     ro_adv = mcp_server.handle_jsonrpc_message(
         {
             "jsonrpc": "2.0",
@@ -375,16 +397,19 @@ def test_advisory_queue_brief_status_mcp_readonly_and_orca_bot_setup(tmp_path: P
                     "severity": "critical",
                     "message": "Payout snapshot missing currency lock",
                     "evidence_ref": "app.py:1",
+                    "source": "spoofed-caller",
                 },
             },
         },
         db_path=db_path,
-        readonly=True,
+        advisor=True,
+        advisor_source="kapi-watch",
     )
     adv_payload = json.loads(ro_adv["result"]["content"][0]["text"])
     assert adv_payload["ok"] is True and adv_payload["advisory_only"] is True
+    assert adv_payload["source_pinned"] is True and adv_payload["advisory"]["source"] == "kapi-watch"
 
-    # Ack advisory & verify `kapi goal status --brief` + `kapi goal orca bot-setup`
+    # Ack advisory & verify `kapi goal status --brief` + staged `kapi goal orca bot-setup`
     store.ack_advisory(gid, adv["advisory_id"], disposition="acknowledged", note="Will check after t1")
     assert len(store.list_advisories(gid, open_only=True)) == 1
 
@@ -395,9 +420,11 @@ def test_advisory_queue_brief_status_mcp_readonly_and_orca_bot_setup(tmp_path: P
 
     _cli.main(["goal", "orca", "bot-setup", "--name", "kapi-watch"])
     bot_out = json.loads(capsys.readouterr().out)
-    assert bot_out["ok"] is True and bot_out["mcp_command"] == "kapi mcp --readonly"
+    assert bot_out["ok"] is True and bot_out["mcp_command"] == "kapi mcp --advisor --advisor-source kapi-watch"
+    assert bot_out["requires_human_confirmation_between_steps"] is True
+    assert len(bot_out["steps"]) == 4 and bot_out["steps"][0]["wait_for_human_accept"] is True
     assert any("orca bot create --offer" in c for c in bot_out["commands"])
-    assert any("orca bot tools add 'kapi mcp --readonly' --name kapi-readonly --bot kapi-watch" == c for c in bot_out["commands"])
+    assert any("orca bot tools add 'kapi mcp --advisor --advisor-source kapi-watch' --name kapi-advisor --bot kapi-watch" == c for c in bot_out["commands"])
 
     # Codex #7: kapi_goal_advise rejects unauthorized external db_path & returns goal_not_found on read-only list
     unauth = mcp_server.handle_jsonrpc_message(

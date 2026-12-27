@@ -445,6 +445,26 @@ class OrcaClient:
         args = ["orchestration", "worker-keep-open", "--environment", "local", "--dispatch", dispatch_id, "--json", "--full"]
         return self._invoke(args, allow_nonzero=True)
 
+    def deny(
+        self,
+        dispatch_id: str,
+        *,
+        prompt_id: str,
+        reason: str,
+        retry_request: str | None = None,
+        handle: str | None = None,
+    ) -> OrcaCallResult:
+        """Deny a worker's permission prompt with a reason while keeping the worker alive."""
+        args = [
+            "orchestration", "deny", "--environment", "local",
+            "--dispatch", dispatch_id, "--prompt", prompt_id, "--reason", reason,
+            *self._from_args(handle),
+        ]
+        if retry_request:
+            args += ["--retry-request", retry_request]
+        args += ["--json", "--full"]
+        return self._invoke(args, allow_nonzero=True)
+
     def request_show(self, request_id: str) -> dict[str, Any]:
         args = ["orchestration", "request-show", "--environment", "local", "--request", request_id, "--json", "--full"]
         return self._result_dict(self._invoke(args).data)

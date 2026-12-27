@@ -10,7 +10,7 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.4.0"><img src="https://img.shields.io/badge/version-2.4.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.4.1"><img src="https://img.shields.io/badge/version-2.4.1-2563eb" alt="Version"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--42.1%25%20LOC-7c3aed" alt="-42.1% LOC"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
@@ -132,7 +132,7 @@ Driven by empirical telemetry across 14 production goal databases, **Kapi v2.4.0
 - **Cumulative Final-Review Diff Baseline**: Final cross-vendor and tool-free reviews now diff against the goal's original `contract.base_sha` across all promoted commits (fixing the zero-diff `base_commit == candidate_commit` blind spot on multi-commit goals).
 - **Complete `host_native` Finalization & Remediation Loop (`kapi task finalize`)**: `kapi task next` surfaces `ready_for_final` (prioritizing final acceptance over optional work); `kapi task finalize --goal-id <id>` (or `kapi task submit --auto-finalize`) runs final Oracle + cross-vendor review in `final_only` mode without ever dispatching rogue code tasks; exhausted final rejections transition atomically to `needs_human(final_review_remediation_required)` with remediation unlocked from `active`, `needs_human`, and `paused`.
 - **Monorepo `[deps]` Workspaces + Deterministic `[[prepare]]` Codegen**: `.kapi/verify.toml` supports `workspaces = ["server", "web"]` (plus auto-detection under `--auto-deps`) and shell-free `[[prepare]]` steps (e.g. `prisma generate`) that clean newly generated untracked artifacts in `finally:` and classify failures as `infra_blocked:infra_prereq_missing`.
-- **Non-Hijacking Layer-5 Advisor Plane (`kapi goal advise` · `--brief` · `kapi mcp --readonly` · `kapi goal orca bot-setup`)**: Parallel advisors (or Orca Bots) inspect goals via `kapi mcp --readonly` (strictly forbidding `kapi_task_submit`) and write graded `info`/`warning`/`critical` advisories with mandatory `evidence_ref` — surfaced to the working session only at task boundaries (`kapi task next` / `kapi goal status --brief`) without ever mutating contracts, approvals, or budgets.
+- **Non-Hijacking Layer-5 Advisor Plane (`kapi goal advise` · `--brief` · `kapi mcp --readonly` / `--advisor` · `kapi goal orca bot-setup` · `kapi goal orca deny`)**: Strict 3-tier MCP privilege separation (`--readonly` enforces zero SQLite writes even on `0444` DBs; `--advisor` pins source identity, locks `--db`, caps open advisories atomically, and forbids `kapi_task_submit`), staged human-confirmed `orca bot` setup with zero-noise `orca bot reply` guidance, 5-state approval-gate delivery reconciliation (`answered_not_delivered` repair), honest `worker-abandon` fencing, and non-fatal `kapi goal orca deny` soft-steering.
 
 ---
 

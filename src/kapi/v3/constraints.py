@@ -285,6 +285,7 @@ def add_advisory(
     message: str,
     evidence_ref: str = "",
     source: str = "advisor",
+    max_open: int | None = None,
 ) -> dict[str, Any]:
     """Record a non-blocking, evidence-backed Layer-5 observation (never mutates contracts/approvals)."""
     sev = str(severity or "info").strip().lower()
@@ -298,6 +299,15 @@ def add_advisory(
         raise ValueError(f"advisory_evidence_ref_required_for_{sev}")
     clean_src = " ".join((source or "advisor").split()).strip()[:80] or "advisor"
     ensure_advisories_table(conn)
+    if max_open is not None:
+        open_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM goal_advisories WHERE goal_id = ? AND disposition = 'open'",
+                (goal_id,),
+            ).fetchone()[0]
+        )
+        if open_cnt >= int(max_open):
+            raise ValueError(f"advisory_open_limit_reached:{open_cnt}/{int(max_open)}")
     now = time.time()
     aid = f"adv-{uuid.uuid4().hex[:10]}"
     conn.execute(

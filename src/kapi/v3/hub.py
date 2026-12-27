@@ -244,7 +244,13 @@ def register_local_store(db_path: Path, repo_root: Path | None = None, *, label:
     }
 
 
-def discover_local_stores(*, registry_path: Path | None = None, v3_root: Path | None = None, include_v3_scan: bool = True) -> list[dict[str, Any]]:
+def discover_local_stores(
+    *,
+    registry_path: Path | None = None,
+    v3_root: Path | None = None,
+    include_v3_scan: bool = True,
+    read_only: bool = False,
+) -> list[dict[str, Any]]:
     """Merge explicit `hub.toml` entries with non-ephemeral `~/.kapi/v3/*/kapi-v3.db` stores."""
     target = Path(registry_path).expanduser() if registry_path is not None else DEFAULT_HUB_REGISTRY_PATH
     merged_by_db: dict[str, dict[str, Any]] = {}
@@ -286,7 +292,7 @@ def discover_local_stores(*, registry_path: Path | None = None, v3_root: Path | 
                     merged_by_db[key]["exists"] = True
                     continue
                 try:
-                    goals = KapiStore(db_resolved).list_goals()
+                    goals = KapiStore(db_resolved, read_only=read_only).list_goals()
                 except Exception:
                     continue
                 if not goals:
@@ -776,6 +782,7 @@ def collect_inbox(
     remote_timeout_sec: float = 8.0,
     transport_factory: Callable[..., Any] | None = None,
     goal_id: str | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Scan local stores and optionally remote nodes into a prioritized Attention Inbox."""
     items: list[dict[str, Any]] = []
@@ -795,7 +802,7 @@ def collect_inbox(
             if db_p.is_file():
                 store_specs.append({"store_id": _store_id_for_path(db_p), "db_path": key, "label": db_p.parent.name})
     else:
-        for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True):
+        for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True, read_only=read_only):
             key = str(Path(entry["db_path"]).expanduser().resolve())
             if key in seen_dbs or not entry.get("exists"):
                 continue
@@ -808,7 +815,7 @@ def collect_inbox(
         db_p = Path(spec["db_path"])
         try:
             proj = _project_store_inbox(
-                KapiStore(db_p),
+                KapiStore(db_p, read_only=read_only),
                 node_id="local",
                 store_id=spec.get("store_id"),
                 store_label=spec.get("label"),
@@ -1220,7 +1227,12 @@ def execute_hub_decision(
                 try:
                     gate_info = orca_worker.resolve_mirrored_gate(KapiStore(resolved_db), clean_decision_id)
                 except Exception as gate_exc:
-                    gate_info = {"resolved": False, "error": type(gate_exc).__name__}
+                    gate_info = {
+                        "resolved": False,
+                        "delivery_state": "answered_not_delivered",
+                        "reconcile_hint": f"kapi goal orca sync-gates --goal-id {clean_goal_id}",
+                        "error": type(gate_exc).__name__,
+                    }
 
             updated_goal = KapiStore(resolved_db).get_goal(clean_goal_id)
             result: dict[str, Any] = {

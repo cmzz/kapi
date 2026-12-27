@@ -323,15 +323,23 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_og.add_argument("--goal-id", required=True)
     p_og.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca sync-gates")
 
-    p_obs = sub_orca.add_parser("bot-setup", help="Emit Orca Bot Layer-5 Advisor setup commands wired to `kapi mcp --readonly`")
-    p_obs.add_argument("--name", default="kapi-advisor", help="Orca Bot name (default: kapi-advisor)")
+    p_obs = sub_orca.add_parser("bot-setup", help="Emit staged Orca Bot Layer-5 Advisor setup commands wired to `kapi mcp --advisor`")
+    p_obs.add_argument("--name", default="kapi-advisor", help="Proposed Orca Bot name (default: kapi-advisor)")
     p_obs.add_argument("--agent", default="codex", help="Advisor agent engine (default: codex)")
+    p_obs.add_argument("--db", default=None, help="Optional SQLite DB path to lock the advisor MCP server to")
     p_obs.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca bot-setup")
 
     p_oa = sub_orca.add_parser("abandon", help="Explicitly fence an Orca dispatch without claiming process exit")
     p_oa.add_argument("--goal-id", required=True)
     p_oa.add_argument("--attempt-id", required=True)
     p_oa.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca abandon")
+
+    p_od = sub_orca.add_parser("deny", help="Soft-deny a worker permission prompt with a reason while keeping worker context alive")
+    p_od.add_argument("--goal-id", required=True)
+    p_od.add_argument("--attempt-id", required=True)
+    p_od.add_argument("--prompt-id", required=True, help="Orca approval/prompt id from the worker escalation")
+    p_od.add_argument("--reason", required=True, help="Reasoned steering message (never expands contract/budget/write_scopes)")
+    p_od.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca deny")
 
     p_om = sub_orca.add_parser("send", help="Send structured contract/commit/evidence metadata to an Orca worker or run")
     p_om.add_argument("--goal-id", required=True)
@@ -359,7 +367,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_or.add_argument("--blocker", default=None)
     p_or.set_defaults(handler=cmd_goal_orca, _cmd_path="goal orca reply")
 
-    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gfetch, p_grl, p_gt, p_gat, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_ch, p_attach, p_os, p_og, p_oa, p_om, p_op, p_or):
+    for cmd in (p_gc, p_gfs, p_gl, p_gs, p_gfetch, p_grl, p_gt, p_gat, p_start, p_worker, p_gp, p_gr, p_ga, p_gd, p_ch, p_attach, p_os, p_og, p_oa, p_od, p_om, p_op, p_or):
         cmd.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
     for cmd in (p_gp, p_gr, p_ga):
         cmd.add_argument("--revision", type=int, help="Current revision from goal show")
@@ -790,7 +798,9 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_mcp.add_argument("--db", default=None, help="Default SQLite goal store path")
     p_mcp.add_argument("--registry", default=None, help="Override ~/.kapi/hub.toml path")
     p_mcp.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
-    p_mcp.add_argument("--readonly", action="store_true", help="Advisor read-only mode (exposes kapi_goal_advise, forbids kapi_task_submit)")
+    p_mcp.add_argument("--readonly", action="store_true", help="Strict zero-write read-only MCP mode (lists advisories only; forbids all SQLite writes)")
+    p_mcp.add_argument("--advisor", action="store_true", help="Scoped Layer-5 advisor MCP mode (read + kapi_goal_advise write with pinned source; forbids kapi_task_submit)")
+    p_mcp.add_argument("--advisor-source", default=None, help="Pinned advisory source identity in --advisor mode (default: advisor-mcp)")
     p_mcp.set_defaults(handler=cmd_mcp, _cmd_path="mcp")
 
 
@@ -1220,7 +1230,12 @@ def cmd_goal_approve(args: argparse.Namespace) -> None:
             try:
                 gate_info = orca_worker.resolve_mirrored_gate(proj_store, args.approval_id)
             except Exception as gate_exc:
-                gate_info = {"resolved": False, "error": str(gate_exc)}
+                gate_info = {
+                    "resolved": False,
+                    "delivery_state": "answered_not_delivered",
+                    "reconcile_hint": f"kapi goal orca sync-gates --goal-id {res.get('goal_id', '')}",
+                    "error": str(gate_exc),
+                }
         out = {"ok": True, "approval": res}
         if gate_info is not None:
             out["orca_gate"] = gate_info
@@ -1250,21 +1265,38 @@ def cmd_goal_orca(args: argparse.Namespace) -> None:
 
             bname = str(getattr(args, "name", "kapi-advisor") or "kapi-advisor")
             bagent = str(getattr(args, "agent", "codex") or "codex")
+            locked_db = str(getattr(args, "db", "") or "").strip()
+            mcp_parts = ["kapi", "mcp", "--advisor", "--advisor-source", shlex.quote(bname)]
+            if locked_db:
+                mcp_parts += ["--db", shlex.quote(locked_db)]
+            mcp_cmd = " ".join(mcp_parts)
+            step1_cmd = (
+                f"orca bot create --offer --name {shlex.quote(bname)} --agent {shlex.quote(bagent)} "
+                f"--purpose {shlex.quote('Watch active Kapi goals for Layer-5 goal drift and surface graded non-blocking advice')} "
+                f"--watches {shlex.quote(f'Kapi goals, final reviews, and workspace blockers via {mcp_cmd}')} "
+                f"--does {shlex.quote('Record evidence-backed advisories via kapi_goal_advise without hijacking main sessions')} "
+                f"--reports {shlex.quote('Use orca bot reply --react 👍 + NO_REPLY for quiet acks, --note path:line:text on PRs, and orca bot post --to owner only for warning/critical alerts')}"
+            )
+            step2_cmd = "orca bot list --json"
+            step3_cmd = f"orca bot tools add {shlex.quote(mcp_cmd)} --name kapi-advisor --bot {shlex.quote(bname)}"
+            step4_cmd = f"orca bot tools --bot {shlex.quote(bname)} --json"
             _io.emit({
                 "ok": True,
                 "bot_name": bname,
-                "mcp_command": "kapi mcp --readonly",
-                "commands": [
-                    (
-                        f"orca bot create --offer --name {shlex.quote(bname)} --agent {shlex.quote(bagent)} "
-                        f"--purpose 'Watch active Kapi goals for Layer-5 goal drift and surface graded non-blocking advice' "
-                        f"--watches 'Kapi goals, final reviews, and workspace blockers via kapi mcp --readonly' "
-                        f"--does 'Record evidence-backed advisories via kapi_goal_advise without hijacking main sessions' "
-                        f"--reports 'Post concise alerts to owner DM via orca bot post when human approval or remediation is needed'"
-                    ),
-                    f"orca bot tools add 'kapi mcp --readonly' --name kapi-readonly --bot {shlex.quote(bname)}",
+                "mcp_command": mcp_cmd,
+                "readonly_mcp_command": "kapi mcp --readonly",
+                "requires_human_confirmation_between_steps": True,
+                "steps": [
+                    {"stage": 1, "id": "propose_bot", "wait_for_human_accept": True, "command": step1_cmd},
+                    {"stage": 2, "id": "confirm_bot_identity", "note": "Verify final bot name in case owner edited the offer card before attaching tools.", "command": step2_cmd},
+                    {"stage": 3, "id": "attach_mcp_tool", "command": step3_cmd},
+                    {"stage": 4, "id": "verify_tools", "command": step4_cmd},
                 ],
-                "security_policy": "Read-only advisor only: kapi_task_submit and human approvals remain strictly outside bot authority.",
+                "commands": [step1_cmd, step2_cmd, step3_cmd, step4_cmd],
+                "security_policy": (
+                    "Privilege separation: `--advisor` grants read + source-pinned advisory writes only (kapi_task_submit and human approvals forbidden); "
+                    "use `kapi mcp --readonly` when zero SQLite writes are desired."
+                ),
             })
             return
         store = _store_from_args(args)
@@ -1276,14 +1308,25 @@ def cmd_goal_orca(args: argparse.Namespace) -> None:
                     "goal_id": args.goal_id,
                     "binding": store.get_orca_binding(args.goal_id),
                     "dispatches": store.list_external_dispatches(args.goal_id),
+                    "gates": store.list_orca_gates(args.goal_id),
                 }
             )
         elif args.orca_cmd == "sync-gates":
-            gates = orca_worker.sync_approvals_to_gates(store, args.goal_id)
-            _io.emit({"ok": True, "goal_id": args.goal_id, "gates": gates})
+            repaired = orca_worker.reconcile_mirrored_gates(store, args.goal_id)
+            gates = orca_worker.sync_approvals_to_gates(store, args.goal_id, reconcile_first=False)
+            _io.emit({"ok": True, "goal_id": args.goal_id, "gates": gates, "repaired_gates": repaired})
         elif args.orca_cmd == "abandon":
             res = orca_worker.abandon_orca_attempt(store, args.goal_id, args.attempt_id)
             _io.emit({"ok": True, **res})
+        elif args.orca_cmd == "deny":
+            res = orca_worker.soft_deny_orca_attempt(
+                store,
+                args.goal_id,
+                args.attempt_id,
+                prompt_id=args.prompt_id,
+                reason=args.reason,
+            )
+            _io.emit(res)
         elif args.orca_cmd == "send":
             res = orca_worker.send_structured_message(
                 store,
@@ -2451,11 +2494,18 @@ def cmd_mcp(args: argparse.Namespace) -> None:
     db_path = Path(args.db).expanduser() if getattr(args, "db", None) else None
     reg_path = Path(args.registry).expanduser() if getattr(args, "registry", None) else None
     nodes_path = Path(args.nodes_file).expanduser() if getattr(args, "nodes_file", None) else None
+    ro_flag = bool(getattr(args, "readonly", False))
+    adv_flag = bool(getattr(args, "advisor", False))
+    if ro_flag and adv_flag:
+        _io.emit_error("invalid_args", "cannot combine --readonly and --advisor modes", exit_code=2)
+        return
     rc = _mcp_server.serve_stdio(
         db_path=db_path,
         registry_path=reg_path,
         nodes_path=nodes_path,
-        readonly=bool(getattr(args, "readonly", False)),
+        readonly=ro_flag,
+        advisor=adv_flag,
+        advisor_source=getattr(args, "advisor_source", None),
     )
     if rc:
         raise SystemExit(rc)

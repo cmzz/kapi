@@ -246,24 +246,37 @@ def _is_explicit_invalid_or_reserved_usage(raw_us: Any, *, actual_usd: Any = Non
 class KapiStore:
     """Thread-safe, crash-safe SQLite WAL store for Kapi 3.0."""
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, read_only: bool = False):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+        self._read_only = bool(read_only)
+        if not self._read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=10.0,
-            isolation_level=None,  # explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK
-        )
+        if self._read_only:
+            conn = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=10.0,
+                isolation_level=None,
+            )
+        else:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=10.0,
+                isolation_level=None,  # explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK
+            )
         conn.row_factory = sqlite3.Row
         conn.create_function(_legacy.SQL_WRITER_FN, 0, lambda: policy.WRITER_VERSION)
         conn.create_function(_legacy.SQL_SERIES_FN, 0, lambda: policy._LEGACY_SERIES_VERSION)
         # Databases from Kapi <= 1.0.0 keep legacy-named triggers until _init_db migrates them.
         conn.create_function(_legacy.LEGACY_SQL_WRITER_FN, 0, lambda: policy.WRITER_VERSION)
         conn.create_function(_legacy.LEGACY_SQL_SERIES_FN, 0, lambda: policy._LEGACY_SERIES_VERSION)
-        conn.execute("PRAGMA foreign_keys = ON;")
+        if self._read_only:
+            conn.execute("PRAGMA query_only = ON;")
+        else:
+            conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
@@ -342,6 +355,8 @@ class KapiStore:
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
+        if self._read_only:
+            raise PermissionError("KapiStore opened in read_only mode")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
@@ -1718,6 +1733,7 @@ class KapiStore:
         message: str,
         evidence_ref: str = "",
         source: str = "advisor",
+        max_open: int | None = None,
     ) -> dict[str, Any]:
         """Record a non-blocking Layer-5 observation (never alters contracts, tasks, or approvals)."""
         from . import constraints as _constraints
@@ -1726,7 +1742,13 @@ class KapiStore:
             if conn.execute("SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
                 raise NotFoundError(f"goal not found: {goal_id}")
             rec = _constraints.add_advisory(
-                conn, goal_id=goal_id, severity=severity, message=message, evidence_ref=evidence_ref, source=source
+                conn,
+                goal_id=goal_id,
+                severity=severity,
+                message=message,
+                evidence_ref=evidence_ref,
+                source=source,
+                max_open=max_open,
             )
             self._append_event(
                 conn,
@@ -6168,6 +6190,22 @@ class KapiStore:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def list_orca_gates(self, goal_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
+        with self._ro() as conn:
+            if not self._has_orca_tables_in_conn(conn):
+                return []
+            if status is not None:
+                rows = conn.execute(
+                    "SELECT * FROM orca_gates WHERE goal_id = ? AND status = ? ORDER BY created_at ASC",
+                    (goal_id, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM orca_gates WHERE goal_id = ? ORDER BY created_at ASC",
+                    (goal_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     def mark_orca_gate_resolved(self, approval_id: str) -> dict[str, Any] | None:
         now = _utc_now()
         with self._tx() as conn:
@@ -6180,6 +6218,27 @@ class KapiStore:
             row = conn.execute(
                 "SELECT * FROM orca_gates WHERE approval_id = ?", (approval_id,)
             ).fetchone()
+            return dict(row) if row is not None else None
+
+    def mark_orca_gate_delivery_failed(self, approval_id: str, *, error: str = "") -> dict[str, Any] | None:
+        now = _utc_now()
+        with self._tx() as conn:
+            if not self._has_orca_tables_in_conn(conn):
+                return None
+            conn.execute(
+                "UPDATE orca_gates SET status = 'answered_not_delivered', updated_at = ? WHERE approval_id = ? AND status != 'resolved'",
+                (now, approval_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM orca_gates WHERE approval_id = ?", (approval_id,)
+            ).fetchone()
+            if row is not None:
+                self._append_event(
+                    conn,
+                    row["goal_id"],
+                    "orca.gate_delivery_failed",
+                    {"approval_id": approval_id, "gate_id": row["gate_id"], "error": str(error)[:240]},
+                )
             return dict(row) if row is not None else None
 
     # ── Cross-Node Remote Submissions (Kapi v1.4.0) ──────────────────────

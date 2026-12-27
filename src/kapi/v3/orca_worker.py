@@ -861,19 +861,97 @@ def abandon_orca_attempt(store: KapiStore, goal_id: str, attempt_id: str, *, cli
     try:
         res = cli.worker_abandon(disp["dispatch_id"], retry_request=req_id)
         abandon_ok = bool(res.ok)
-        abandon_err = None
+        abandon_err = (
+            None
+            if abandon_ok
+            else f"rc={res.returncode}:{(res.error_message or res.raw_stderr or res.raw_stdout or 'worker_abandon_failed').strip()[:200]}"
+        )
     except OrcaError as exc:
         # Fail-closed: Orca may have accepted abandonment before timing out or disconnecting.
         abandon_ok = False
         abandon_err = f"{exc.code}:{exc}"
+    confirmed = bool(abandon_ok and abandon_err is None)
     return _quarantine_fenced_unknown(
         store,
         goal_id,
         attempt_id,
-        reason="orca_worker_abandoned" if abandon_err is None else "orca_worker_abandon_uncertain",
-        stop_evidence="abandoned" if abandon_err is None else "abandon_uncertain",
+        reason="orca_worker_abandoned" if confirmed else "orca_worker_abandon_uncertain",
+        stop_evidence="abandoned" if confirmed else "abandon_uncertain",
         details={"dispatch_id": disp["dispatch_id"], "abandon_ok": abandon_ok, **({"abandon_error": abandon_err} if abandon_err else {})},
     )
+
+
+def soft_deny_orca_attempt(
+    store: KapiStore,
+    goal_id: str,
+    attempt_id: str,
+    *,
+    prompt_id: str,
+    reason: str,
+    client: OrcaClient | None = None,
+) -> dict[str, Any]:
+    """Soft-deny one worker permission prompt while keeping worker context alive (zero contract/budget expansion)."""
+    clean_prompt = str(prompt_id or "").strip()
+    clean_reason = str(reason or "").strip()[:500]
+    if not clean_prompt:
+        raise ValueError("prompt_id is required")
+    if not clean_reason:
+        raise ValueError("reason is required for soft-deny steering")
+    disp = store.get_external_dispatch(attempt_id)
+    if disp is None or disp.get("goal_id") != goal_id or not disp.get("dispatch_id"):
+        raise ConflictError(f"no active Orca dispatch found for attempt {attempt_id} in goal {goal_id}")
+    if disp.get("lifecycle_state") not in ("starting", "running", "waiting_human"):
+        raise ConflictError(f"Orca dispatch for attempt {attempt_id} is not active ({disp.get('lifecycle_state')})")
+    att = store.get_attempt(attempt_id)
+    if att.get("status") not in ("reserved", "running"):
+        raise ConflictError(f"attempt {attempt_id} is not active ({att.get('status')})")
+    handle = disp.get("coordinator_handle") or ""
+    cli = (client or OrcaClient(coordinator_handle=handle)).with_handle(handle)
+    req_id = _det_request_id("deny", goal_id, attempt_id, clean_prompt, clean_reason)
+    with store._tx() as conn:
+        store._append_event(
+            conn,
+            goal_id,
+            "orca.permission_soft_deny_requested",
+            {"attempt_id": attempt_id, "dispatch_id": disp["dispatch_id"], "prompt_id": clean_prompt, "reason": clean_reason, "request_id": req_id},
+        )
+    try:
+        res = cli.deny(disp["dispatch_id"], prompt_id=clean_prompt, reason=clean_reason, retry_request=req_id)
+    except Exception as exc:
+        with store._tx() as conn:
+            store._append_event(
+                conn,
+                goal_id,
+                "orca.permission_soft_deny_failed",
+                {"attempt_id": attempt_id, "dispatch_id": disp["dispatch_id"], "prompt_id": clean_prompt, "reason": clean_reason, "ok": False, "error": str(exc)[:240]},
+            )
+        raise
+    with store._tx() as conn:
+        store._append_event(
+            conn,
+            goal_id,
+            "orca.permission_soft_denied" if res.ok else "orca.permission_soft_deny_failed",
+            {
+                "attempt_id": attempt_id,
+                "dispatch_id": disp["dispatch_id"],
+                "prompt_id": clean_prompt,
+                "reason": clean_reason,
+                "ok": bool(res.ok),
+                "returncode": int(res.returncode),
+            },
+        )
+    return {
+        "ok": bool(res.ok),
+        "goal_id": goal_id,
+        "attempt_id": attempt_id,
+        "dispatch_id": disp["dispatch_id"],
+        "prompt_id": clean_prompt,
+        "reason": clean_reason,
+        "worker_kept_alive": bool(res.ok),
+        "request_id": req_id,
+        "data": res.data if isinstance(res.data, dict) else {},
+        **({"error": (res.error_message or res.raw_stderr or res.raw_stdout or "orca_deny_failed").strip()[:240]} if not res.ok else {}),
+    }
 
 
 def on_attempt_finalized(store: KapiStore, goal: dict[str, Any], attempt: dict[str, Any], *, client: OrcaClient | None = None) -> None:
@@ -999,37 +1077,127 @@ def reply_structured_message(
     body = json.dumps(payload, ensure_ascii=False, indent=2)
     cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     req_id = _det_request_id("reply", goal_id, message_id, body)
-    replied = cli.reply(message_id=message_id, body=body, run_id=binding["run_id"], retry_request=req_id)
     with store._tx() as conn:
-        store._append_event(conn, goal_id, "orca.message_replied", {"message_id": message_id, "payload": payload})
-    return {"ok": True, "goal_id": goal_id, "replied": replied, "payload": payload}
+        store._append_event(conn, goal_id, "orca.message_reply_intent", {"message_id": message_id, "request_id": req_id})
+    try:
+        replied = cli.reply(message_id=message_id, body=body, run_id=binding["run_id"], retry_request=req_id)
+    except Exception as exc:
+        with store._tx() as conn:
+            store._append_event(conn, goal_id, "orca.message_reply_failed", {"message_id": message_id, "request_id": req_id, "error": str(exc)[:240]})
+        raise
+    with store._tx() as conn:
+        store._append_event(conn, goal_id, "orca.message_replied", {"message_id": message_id, "request_id": req_id, "payload": payload})
+    return {"ok": True, "goal_id": goal_id, "replied": replied, "payload": payload, "delivery_state": "answered_delivered"}
 
 
-def sync_approvals_to_gates(store: KapiStore, goal_id: str, *, client: OrcaClient | None = None) -> list[dict[str, Any]]:
-    """Mirror pending Kapi ``human_approvals`` into Orca Decision Gates (read/propose projection)."""
+def reconcile_mirrored_gates(store: KapiStore, goal_id: str, *, client: OrcaClient | None = None) -> list[dict[str, Any]]:
+    """Repair Orca Decision Gates whose Kapi approval is already committed (handles answered_not_delivered)."""
+    proj_store = store if type(store) is KapiStore else KapiStore(store.db_path)
+    repaired: list[dict[str, Any]] = []
+    for gate in proj_store.list_orca_gates(goal_id):
+        if gate.get("status") == "resolved":
+            continue
+        appr_id = str(gate["approval_id"])
+        try:
+            appr = proj_store.get_approval(appr_id)
+        except NotFoundError:
+            continue
+        if appr.get("status") not in ("approved", "rejected"):
+            continue
+        try:
+            res = resolve_mirrored_gate(proj_store, appr_id, client=client)
+            if res is not None and res.get("status") == "resolved":
+                repaired.append({**res, "delivery_state": "answered_delivered"})
+            elif res is not None:
+                repaired.append({**res, "resolved": False, "delivery_state": "answered_not_delivered"})
+        except Exception as exc:
+            repaired.append({"approval_id": appr_id, "gate_id": gate.get("gate_id"), "resolved": False, "delivery_state": "answered_not_delivered", "error": str(exc)[:240]})
+    return repaired
+
+
+def sync_approvals_to_gates(
+    store: KapiStore,
+    goal_id: str,
+    *,
+    client: OrcaClient | None = None,
+    reconcile_first: bool = True,
+) -> list[dict[str, Any]]:
+    """Mirror pending Kapi ``human_approvals`` into Orca Decision Gates & repair resolved-but-undelivered gates."""
+    import math
+
     binding = store.get_orca_binding(goal_id)
     if binding is None:
         return []
+    if reconcile_first:
+        reconcile_mirrored_gates(store, goal_id, client=client)
     goal = store.get_goal(goal_id)
     cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     dispatches = store.list_external_dispatches(goal_id)
+    attempt_to_task = {
+        str(a["attempt_id"]): str(a["task_id"])
+        for a in store.list_attempts(goal_id)
+        if a.get("attempt_id") and a.get("task_id")
+    }
     task_by_attempt = {d["attempt_id"]: d["external_task_id"] for d in dispatches if d.get("external_task_id")}
-    fallback_orca_task = next(iter(task_by_attempt.values()), "")
-    if not fallback_orca_task:
-        return []
+    # dispatches are ordered created_at DESC -> setdefault keeps the latest external_task_id per Kapi task
+    task_by_kapi_task: dict[str, str] = {}
+    for d in dispatches:
+        ext_tid = d.get("external_task_id")
+        kapi_tid = d.get("task_id") or attempt_to_task.get(str(d.get("attempt_id") or ""))
+        if kapi_tid and ext_tid:
+            task_by_kapi_task.setdefault(str(kapi_tid), str(ext_tid))
+    unique_orca_tasks = list(dict.fromkeys(v for v in task_by_attempt.values() if v))
 
+    pending_approvals = store.list_approvals(goal_id, status="pending")
     created_gates: list[dict[str, Any]] = []
-    for appr in store.list_approvals(goal_id, status="pending"):
+    for appr in pending_approvals:
         if store.get_orca_gate(appr["approval_id"]) is not None:
             continue
-        appr_att = (appr.get("details") or {}).get("attempt_id") if isinstance(appr.get("details"), dict) else None
-        target_orca_task = task_by_attempt.get(str(appr_att or ""), "") or fallback_orca_task
+        det = appr.get("details") if isinstance(appr.get("details"), dict) else {}
+        appr_att = det.get("attempt_id")
+        appr_task = appr.get("task_id") or det.get("task_id")
+        target_orca_task = ""
+        if appr_att and str(appr_att) in task_by_attempt:
+            target_orca_task = task_by_attempt[str(appr_att)]
+        elif appr_task and str(appr_task) in task_by_kapi_task:
+            target_orca_task = task_by_kapi_task[str(appr_task)]
+        elif not appr_att and not appr_task:
+            # Goal-scoped approval: reuse single task if unambiguous, else create a dedicated goal gate task
+            if len(unique_orca_tasks) == 1:
+                target_orca_task = unique_orca_tasks[0]
+            else:
+                try:
+                    trec = cli.task_create(
+                        run_id=binding["run_id"],
+                        spec_text=f"Dedicated goal-level decision gate anchor for {goal_id}",
+                        task_title=f"Kapi Goal Decision ({goal_id})",
+                        display_name=f"Goal Gate ({goal_id[:16]})",
+                        retry_request=_det_request_id("goalgatetask", goal_id),
+                    )
+                    target_orca_task = _extract_id(trec, ("task", "id"), ("taskId",), ("id",))
+                except OrcaError:
+                    target_orca_task = ""
+        if not target_orca_task:
+            continue
+
+        can_resume = len(pending_approvals) == 1 and not appr_task and not appr_att
+        impact_bits = ["resume_goal=true" if can_resume else "resume_goal=false"]
+        raw_usd = det.get("needed_usd")
+        if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool) and math.isfinite(float(raw_usd)):
+            impact_bits.append(f"needed_usd=${float(raw_usd):.2f}")
+        if appr.get("kind") == "blocked_escalation" or det.get("retry_failed"):
+            impact_bits.append("hint=--retry-failed")
+        approve_cmd = (
+            f"kapi goal approve --host orca --approval-id {appr['approval_id']} "
+            f"--revision {goal['revision']}"
+            + (" --resume-goal" if can_resume else "")
+        )
         question = (
             f"[Kapi rev={goal['revision']}] {appr['title']} "
-            f"(approval={appr['approval_id']}; approve via `kapi goal approve --host orca "
-            f"--approval-id {appr['approval_id']} --revision {goal['revision']}`)"
+            f"(approval={appr['approval_id']}; impact: {', '.join(impact_bits)}; "
+            f"approve via `{approve_cmd}`)"
         )
-        options = ["Approve & Resume", "Reject", "Inspect & Hold"]
+        options = ["Approve & Resume" if can_resume else "Approve", "Reject", "Inspect & Hold"]
         req_id = _det_request_id("gate", goal_id, appr["approval_id"])
         rec = cli.gate_create(orca_task_id=target_orca_task, question=question, options=options, retry_request=req_id)
         gate_id = _extract_id(rec, ("gate", "id"), ("gateId",), ("id",))
@@ -1051,11 +1219,16 @@ def resolve_mirrored_gate(store: KapiStore, approval_id: str, *, client: OrcaCli
         return gate
     binding = proj_store.get_orca_binding(appr["goal_id"])
     if binding is None:
-        return gate
+        updated = proj_store.mark_orca_gate_delivery_failed(approval_id, error="orca_binding_missing")
+        return {**(updated or gate), "resolved": False, "delivery_state": "answered_not_delivered", "error": "orca_binding_missing"}
     cli = (client or OrcaClient(coordinator_handle=binding["coordinator_handle"])).with_handle(binding["coordinator_handle"])
     resolution = f"{appr['status']}: {appr.get('decision_note') or 'decided in Kapi'}"
     req_id = _det_request_id("gateres", appr["goal_id"], approval_id, appr["status"])
-    cli.gate_resolve(gate_id=gate["gate_id"], resolution=resolution, retry_request=req_id)
+    try:
+        cli.gate_resolve(gate_id=gate["gate_id"], resolution=resolution, retry_request=req_id)
+    except Exception as exc:
+        proj_store.mark_orca_gate_delivery_failed(approval_id, error=str(exc))
+        raise
     return proj_store.mark_orca_gate_resolved(approval_id)
 
 
@@ -1097,7 +1270,12 @@ def tick_goal(
         except OrcaError:
             pass
 
-    # 1. Reconcile in-flight Orca workers and verify committed candidates.
+    # 1. Reconcile in-flight Orca workers and verify committed candidates, plus repair any undelivered resolved gates.
+    if existing_binding is not None:
+        try:
+            reconcile_mirrored_gates(store, goal_id, client=cli)
+        except OrcaError:
+            pass
     rec = daemon.reconcile_goal(store, goal_id, oracle_runner=eff_oracle, profiles=eff_profiles, dispatch_fn=eff_dispatch, orca_client=cli)
     if rec.get("branch_clean") is False:
         return {"ok": True, "goal_id": goal_id, "action": "branch_reconcile_retry", "reconciled": rec["actions"]}
@@ -1108,7 +1286,7 @@ def tick_goal(
     if goal["phase"] != "active":
         if goal["phase"] == "needs_human":
             try:
-                sync_approvals_to_gates(store, goal_id, client=cli)
+                sync_approvals_to_gates(store, goal_id, client=cli, reconcile_first=False)
             except OrcaError:
                 pass
         return {
@@ -1173,7 +1351,7 @@ def tick_goal(
             except ConflictError:
                 return {"ok": True, "goal_id": goal_id, "action": "replan_superseded"}
             try:
-                sync_approvals_to_gates(store, goal_id, client=cli)
+                sync_approvals_to_gates(store, goal_id, client=cli, reconcile_first=False)
             except OrcaError:
                 pass
             return {"ok": True, "goal_id": goal_id, "action": "needs_human", "reason": "tasks_exhausted"}
