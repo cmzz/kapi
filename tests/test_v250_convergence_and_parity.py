@@ -636,7 +636,7 @@ def test_from_spec_emits_runtime_resolution_and_goal_provenance_and_supports_pro
 def test_host_detect_environment_reports_orca_available_when_cli_installed() -> None:
     env = host.detect_environment(
         {"ANTIGRAVITY_CONVERSATION_ID": "conv-1"},
-        which_fn=lambda exe: "/usr/local/bin/orca" if exe == "orca" else None,
+        which_fn=lambda exe: f"/usr/local/bin/{exe}" if exe in ("orca", "orca-ide") else None,
     )
     assert env["orca_cli_available"] is True
     assert env["orca_terminal_present"] is False

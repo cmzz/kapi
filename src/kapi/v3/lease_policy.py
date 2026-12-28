@@ -100,19 +100,25 @@ def compute_worktree_content_digest(
                 continue
             st_info = cand.stat()
             size = st_info.st_size
-            digest.update(f"F:{size}:{st_info.st_mtime_ns}:".encode("ascii"))
+            digest.update(f"F:{size}:".encode("ascii"))
             if remaining > 0:
                 to_read = min(remaining, 65536)
                 with cand.open("rb") as fh:
                     chunk = fh.read(to_read)
                     remaining -= len(chunk)
                     digest.update(hashlib.sha256(chunk).digest())
-                    if size > to_read and remaining > 0:
-                        tail_n = min(remaining, 16384, size - to_read)
-                        fh.seek(size - tail_n)
-                        tail_chunk = fh.read(tail_n)
-                        remaining -= len(tail_chunk)
-                        digest.update(hashlib.sha256(tail_chunk).digest())
+                    if size > to_read:
+                        tail_n = min(remaining, 16384, size - to_read) if remaining > 0 else 0
+                        if tail_n > 0:
+                            fh.seek(size - tail_n)
+                            tail_chunk = fh.read(tail_n)
+                            remaining -= len(tail_chunk)
+                            digest.update(hashlib.sha256(tail_chunk).digest())
+                        # Only fall back to mtime_ns when unhashed middle bytes exist (>head+tail budget)
+                        if size > to_read + tail_n:
+                            digest.update(f"mtime:{st_info.st_mtime_ns}:".encode("ascii"))
+            else:
+                digest.update(f"mtime:{st_info.st_mtime_ns}:".encode("ascii"))
         return digest.hexdigest()
     except (OSError, RuntimeError):
         return None
