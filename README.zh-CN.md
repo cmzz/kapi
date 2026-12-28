@@ -153,7 +153,7 @@ Kapi v2.0 基于「Kapi × T3Code × MiniMax Code」三仓源码深度审计与�
 
 ### 1. 永久瘦身 41.1%（并由棘轮锁死防反弹）
 - 永久删除 **20** 个实验性 A/B/C 自进化与 `series` 模块（`-26.3k` LOC）、**14** 个历史单终端模块（`kapi-run`、`kapi-coder` 与旧流水线）以及 `router.py` 中 5.6k 行 CLI 计费巨石（`9,852 -> 1,629` LOC）。
-- 核心 `src/kapi/` 从 **`101,731` LOC（103 文件）→ `59,949` LOC（77 文件）**（净减 `-41,782` LOC），由永久不变量 **`R-KAPI-4`** 锁死（`<= 60,000` LOC、0 退役模块、0 `NativeWorker` 越权触碰 `merge_queue_v3` 或伪造 `OracleReceipt`）。
+- 核心 `src/kapi/` 从 **`101,731` LOC（103 文件）→ `59,949` LOC（77 文件）**（净减 `-41,782` LOC），架构边界由永久不变量 **`R-KAPI-4`** 锁死（0 退役模块、0 `NativeWorker` 越权触碰 `merge_queue_v3` 或伪造 `OracleReceipt`）。
 - 拆出纯单轮无工具 `ToolFreeInference`（`src/kapi/v3/tool_free.py`）专供只读复审/规划；`DDL_31` SHA-256 逐字节零改动；**0 新增外部 Python 依赖**。
 
 ### 2. 六大一等原生编程客户端接入（`src/kapi/v3/providers/`）
@@ -362,7 +362,7 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 | --- | --- | --- |
 | **极速快车道（`kapi gate`）、两级 Oracle 与章节批处理** | 稳定（`v2.3.0`） | 一键零信任 `kapi gate`、`.kapi/verify.toml` `tier = "stage" \| "final"`、`--batch-by-section` 无环收缩、`--auto-deps` CoW 缓存 |
 | **生命周期加固、OpenSpec 更新与垃圾回收（`kapi gc` / `openspec`）** | 稳定（`v2.2.0`） | 兼容性门禁 `kapi openspec status\|update`、`[deps]` CoW 缓存、宿主原生终审修复环、安全 `kapi gc` |
-| **Meta-Harness 核心与 7 大原生客户端** | 稳定（`v2.0`–`v2.3`） | `antigravity`、`codex`、`claude`、`cursor`、`orca`、`t3code`、`mcode`；7 大模式；`59.4k` LOC 由 `R-KAPI-4` 永久锁死（`<= 60,000`） |
+| **Meta-Harness 核心与 7 大原生客户端** | 稳定（`v2.0`–`v2.4`） | `antigravity`、`codex`、`claude`、`cursor`、`orca`、`t3code`、`mcode`；7 大模式；零信任架构边界由 `R-KAPI-4` 与 `R-KAPI-5` 永久锁死 |
 | **MiniMax T1 控制面与 `kapi bench`** | 稳定（`v2.0.0`） | 单任务局部阻断、`<= 500` Token `kapi goal constrain`、`kapi hub` Shared DAG Workbench、单快照增量 `kapi goal digest --since`、`kapi bench run` |
 | **宿主原生并发子 Agent 驱动（`kapi task`）** | 稳定 | AGY / Codex / Claude Code / Orca 原生并发子 Agent 卡片 + 无损续租与 WIP `.patch` 归档 |
 | **联邦决策中心与超薄 MCP（`kapi hub` / `inbox` / `mcp`）** | 稳定 | 聚合本地与远端节点、Owner-Routed CAS 写回、5 工具纯 stdlib MCP 且零静默审批 |

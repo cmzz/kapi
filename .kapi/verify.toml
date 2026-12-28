@@ -22,7 +22,7 @@ required = true
 protect_paths = [".kapi/checks/manifest.toml", "tests/invariants/test_kapi_ratchet_invariants.py"]
 
 [[check]]
-name = "ratchet-v2-meta-harness-slimming-and-loc-redline"
+name = "ratchet-v2-meta-harness-zero-trust-invariants"
 argv = ["uv", "run", "pytest", "-q", "tests/invariants/test_kapi_ratchet_invariants.py", "-k", "test_v2_meta_harness_slimming_and_zero_trust_invariants"]
 timeout_sec = 55
 required = true

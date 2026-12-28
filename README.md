@@ -153,7 +153,7 @@ Kapi v2.0 is a deliberate architectural reset grounded in a three-repository sou
 
 ### 1. Permanent 41.1% codebase slimming (enforced by ratchet)
 - Permanently deleted **20** experimental A/B/C self-evolution & `series` modules (`-26.3k` LOC), **14** legacy single-terminal modules (`kapi-run`, `kapi-coder`, old pipeline/plan/coder loops), and the 5.6k-LOC CLI billing monolith inside `router.py` (`9,852 -> 1,629` LOC).
-- Core `src/kapi/` dropped from **`101,731` LOC (103 files) → `59,949` LOC (77 files)** (`-41,782` LOC), permanently locked by invariant **`R-KAPI-4`** (`<= 60,000` LOC, zero retired modules, zero `NativeWorker` touching `merge_queue_v3` or constructing `OracleReceipt`).
+- Core `src/kapi/` dropped from **`101,731` LOC (103 files) → `59,949` LOC (77 files)** (`-41,782` LOC), with architectural boundaries permanently locked by invariant **`R-KAPI-4`** (zero retired modules, zero `NativeWorker` touching `merge_queue_v3` or constructing `OracleReceipt`).
 - Replaced the built-in HTTP coding tool-loop with a thin single-turn `ToolFreeInference` (`src/kapi/v3/tool_free.py`) strictly for read-only review/planning. `DDL_31` SHA-256 remains byte-identical; **0 new external Python dependencies**.
 
 ### 2. Six first-class native client integrations (`src/kapi/v3/providers/`)
@@ -362,7 +362,7 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 | --- | --- | --- |
 | **Velocity Fast-Track (`kapi gate`), Two-Tier Oracles & Batching** | Stable (`v2.3.0`) | One-shot clean-checkout `kapi gate`, `tier = "stage" \| "final"` in `.kapi/verify.toml`, `--batch-by-section` cycle-safe DAG contraction, `--auto-deps` CoW cache |
 | **Lifecycle Hardening, OpenSpec Updater & GC (`kapi gc` / `openspec`)** | Stable (`v2.2.0`) | Compatibility-gated `kapi openspec status\|update`, `[deps]` CoW cache, host-native final-review remediation loop, safe `kapi gc` cleanup |
-| **Meta-Harness Core & 7 Native Clients** | Stable (`v2.0`–`v2.3`) | `antigravity`, `codex`, `claude`, `cursor`, `orca`, `t3code`, `mcode`; 7 patterns; `59.4k` LOC permanently locked by `R-KAPI-4` (`<= 60,000`) |
+| **Meta-Harness Core & 7 Native Clients** | Stable (`v2.0`–`v2.4`) | `antigravity`, `codex`, `claude`, `cursor`, `orca`, `t3code`, `mcode`; 7 patterns; zero-trust boundaries locked by `R-KAPI-4` & `R-KAPI-5` |
 | **MiniMax T1 Control Plane & `kapi bench`** | Stable (`v2.0.0`) | Task-local blocking, `<= 500`-token `kapi goal constrain`, Shared DAG Workbench in `kapi hub`, single-snapshot incremental `kapi goal digest --since`, `kapi bench run` |
 | **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live parallel native subagent cards in AGY, Codex, Claude Code & Orca + lossless lease reclaim & WIP `.patch` archival |
 | **Federated Decision Hub & Ultra-Thin MCP (`kapi hub` / `inbox` / `mcp`)** | Stable | Aggregates local stores + remote nodes, Owner-Routed CAS writes, 5-tool pure-stdlib MCP with zero silent approvals |

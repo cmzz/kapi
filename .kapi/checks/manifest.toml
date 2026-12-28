@@ -34,7 +34,7 @@ proof_mode = "fixture_red"
 origin_change = "project-check-ratchet"
 
 [[checks]]
-id = "v2-meta-harness-slimming-and-loc-redline"
+id = "v2-meta-harness-zero-trust-invariants"
 layer = "L3"
 engine = "invariant-test"
 status = "active"

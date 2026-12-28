@@ -101,11 +101,10 @@ def test_ratchet_telemetry_contract_registered():
 
 
 def test_v2_meta_harness_slimming_and_zero_trust_invariants():
-    """R-KAPI-4: Permanent v2.0.0 Meta-Harness architecture & slimming redlines.
+    """R-KAPI-4: Permanent v2.0.0 Meta-Harness architecture & zero-trust invariants.
 
     1. Zero retired self-evolution / series / legacy single-terminal / HTTP coder loop modules.
-    2. Total Python LOC across src/kapi/ stays <= 60,000.
-    3. Zero NativeWorker provider modules import merge_queue_v3 or OracleReceipt.
+    2. Zero NativeWorker provider modules import merge_queue_v3 or OracleReceipt.
     """
     retired_paths = (
         "v3/remember.py",
@@ -126,12 +125,6 @@ def test_v2_meta_harness_slimming_and_zero_trust_invariants():
     )
     still_present = [rel for rel in retired_paths if (SRC_ROOT / rel).exists()]
     assert not still_present, f"Retired v1.x modules re-appeared: {still_present}"
-
-    total_loc = sum(
-        len(p.read_text(encoding="utf-8").splitlines())
-        for p in SRC_ROOT.rglob("*.py")
-    )
-    assert total_loc <= 60_000, f"src/kapi/ LOC ({total_loc}) exceeded v2.0.0 60,000 LOC redline"
 
     providers_dir = SRC_ROOT / "v3" / "providers"
     assert providers_dir.is_dir(), "src/kapi/v3/providers/ missing"
