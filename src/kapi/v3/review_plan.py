@@ -93,18 +93,18 @@ def _classify_test_file_family(norm_path: str) -> str:
     return ""
 
 
-def detect_uncovered_changed_tests(
+def detect_test_coverage_gaps(
     changed_files: list[str],
     verify_commands: list[str],
     *,
     command_cwds: list[str] | None = None,
-) -> list[str]:
-    """Return collectible changed/added test files excluded by narrowed test commands, computed per runner family.
+) -> dict[str, Any]:
+    """Return structured per-language test coverage gaps for truthful coverage receipts.
 
-    - Only evaluates collectible test modules (`test_*.py`, `*_test.py`, `*.test|spec.{ts,tsx,js,jsx}`, `*_test.go|rs`).
-    - Evaluates coverage independently per language/runner family so `npm test` NEVER masks uncovered `.py` tests.
-    - Normalizes `./` prefixes and working directories, and treats narrowed selectors (`::test_a`, `-k`, `-m`)
-      conservatively as NOT covering the whole file.
+    Keys:
+    - `uncovered_changed_tests`: changed test files omitted by narrowed commands of a present runner.
+    - `missing_runner_families`: language families with changed test files that have NO configured runner.
+    - `full_suite_families`: language families where a broad (unfiltered, un-narrowed) runner ran.
     """
     import shlex as _shlex
 
@@ -114,8 +114,6 @@ def detect_uncovered_changed_tests(
         fam = _classify_test_file_family(norm)
         if fam:
             by_family.setdefault(fam, []).append(norm)
-    if not by_family:
-        return []
 
     family_runner_res: dict[str, re.Pattern[str]] = {
         "python": re.compile(r"\b(?:pytest|unittest)\b", re.IGNORECASE),
@@ -128,68 +126,143 @@ def detect_uncovered_changed_tests(
         cwds.append(".")
 
     uncovered: list[str] = []
-    for fam, files in by_family.items():
-        runner_re = family_runner_res[fam]
+    missing_runner_families: dict[str, list[str]] = {}
+    full_suite_families: set[str] = set()
+
+    # Detect broad runners across ALL families (even when no test file changed in diff!)
+    for fam, runner_re in family_runner_res.items():
         fam_cmds = [
             (str(cmd or "").strip(), normalize_finding_path(cwds[i]) if cwds[i] not in (".", "./", "") else "")
             for i, cmd in enumerate(verify_commands)
             if runner_re.search(str(cmd or ""))
         ]
+        files = sorted(set(by_family.get(fam) or []))
         if not fam_cmds:
+            if files:
+                missing_runner_families[fam] = files
             continue
 
         covered_set: set[str] = set()
         for cmd, cmd_cwd in fam_cmds:
-            try:
-                toks = _shlex.split(cmd)
-            except ValueError:
-                toks = cmd.split()
-            has_filter_flag = any(
-                t in ("-k", "-m", "-t", "--grep", "--testNamePattern")
-                or t.startswith(("-k=", "-m=", "-t=", "--grep="))
-                for t in toks
-            )
-            # Extract explicit path/node args (skip flags & runner binary prefix tokens)
-            explicit_paths: list[str] = []
-            has_node_selector = False
-            skip_next = False
-            for tok in toks:
-                if skip_next:
-                    skip_next = False
+            # Split compound shell commands (`&&`, `||`, `;`, `|`) and inspect ONLY segments matching this runner!
+            segments = [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd) if seg.strip()]
+            runner_segments = [seg for seg in segments if runner_re.search(seg)] or [cmd]
+            for seg in runner_segments:
+                try:
+                    toks = _shlex.split(seg)
+                except ValueError:
+                    toks = seg.split()
+                has_filter_flag = any(
+                    t in ("-k", "-m", "-t", "--grep", "--testNamePattern", "-run", "--run", "-skip", "--skip")
+                    or t.startswith(("-k=", "-m=", "-t=", "--grep=", "-run=", "--run=", "-skip=", "--skip="))
+                    for t in toks
+                )
+                if fam == "go":
+                    go_pkg_args: list[str] = []
+                    skip_go_next = False
+                    go_val_flags = ("-run", "--run", "-skip", "--skip", "-count", "-timeout", "-tags", "-cpu", "-parallel", "-bench", "-coverprofile", "-o")
+                    for tok in toks:
+                        if skip_go_next:
+                            skip_go_next = False
+                            continue
+                        if tok in go_val_flags:
+                            skip_go_next = True
+                            continue
+                        if tok.startswith("-") or tok in ("go", "test"):
+                            continue
+                        go_pkg_args.append(tok)
+                    if not go_pkg_args:
+                        go_pkg_args = ["."]
+                    is_recursive_root = any(p in ("./...", "...") for p in go_pkg_args)
+                    if is_recursive_root and not has_filter_flag:
+                        full_suite_families.add("go")
+                        for tf in files:
+                            if not cmd_cwd or tf.startswith(cmd_cwd + "/"):
+                                covered_set.add(tf)
+                        continue
+                    if not has_filter_flag:
+                        for tf in files:
+                            tf_dir = normalize_finding_path(str(Path(tf).parent))
+                            if tf_dir == ".":
+                                tf_dir = ""
+                            for gp in go_pkg_args:
+                                recursive = gp.endswith("/...") or gp == "..."
+                                base_gp = gp[:-4] if gp.endswith("/...") else ("" if gp in (".", "./", "...") else gp)
+                                norm_gp = normalize_finding_path(base_gp)
+                                full_gp = normalize_finding_path(f"{cmd_cwd}/{norm_gp}" if (cmd_cwd and norm_gp) else (cmd_cwd or norm_gp))
+                                if recursive:
+                                    if not full_gp or tf_dir == full_gp or tf_dir.startswith(full_gp + "/"):
+                                        covered_set.add(tf)
+                                        break
+                                else:
+                                    if tf_dir == full_gp:
+                                        covered_set.add(tf)
+                                        break
                     continue
-                if tok in ("-k", "-m", "-t", "-c", "-o", "--extra", "--group", "--config", "--rootdir", "--ignore"):
-                    skip_next = True
-                    continue
-                if tok.startswith("-") or tok in ("&&", "||", ";", "|", "uv", "run", "pytest", "vitest", "jest", "mocha", "npm", "pnpm", "bun", "yarn", "go", "cargo", "test", "python", "python3"):
-                    continue
-                if "::" in tok:
-                    has_node_selector = True
-                    continue
-                norm_tok = normalize_finding_path(tok)
-                if not norm_tok:
-                    continue
-                if _classify_test_file_family(norm_tok) == fam or norm_tok.startswith(("tests/", "test/", "__tests__/")) or norm_tok in ("tests", "test", "__tests__"):
+
+                explicit_paths: list[str] = []
+                has_node_selector = False
+                skip_next = False
+                _RUNNER_NON_PATH_TOKS = {
+                    "uv", "run", "pytest", "vitest", "jest", "mocha", "npm", "pnpm", "bun", "yarn",
+                    "npx", "go", "cargo", "test", "python", "python3", "exec", "watch", "ci", "unittest",
+                }
+                for tok in toks:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if tok in ("-k", "-m", "-t", "-c", "-o", "--extra", "--group", "--config", "--rootdir", "--ignore"):
+                        skip_next = True
+                        continue
+                    if tok.startswith("-") or tok.lower() in _RUNNER_NON_PATH_TOKS or "=" in tok:
+                        continue
+                    if "::" in tok:
+                        has_node_selector = True
+                        continue
+                    if tok in (".", "./", "./...", "..."):
+                        continue
+                    norm_tok = normalize_finding_path(tok)
+                    if not norm_tok:
+                        continue
+                    # Recognize ANY non-flag positional path/directory/filter token (including `./src` -> `src`)!
                     full_arg = f"{cmd_cwd}/{norm_tok}" if cmd_cwd else norm_tok
                     explicit_paths.append(normalize_finding_path(full_arg))
 
-            if not explicit_paths and not has_node_selector and not has_filter_flag:
-                # Broad runner covers every changed test in this family under cmd_cwd
-                for tf in files:
-                    if not cmd_cwd or tf.startswith(cmd_cwd + "/"):
-                        covered_set.add(tf)
-                continue
-
-            if not has_filter_flag:
-                for tf in files:
-                    for ep in explicit_paths:
-                        if tf == ep or tf.startswith(ep.rstrip("/") + "/"):
+                if not explicit_paths and not has_node_selector and not has_filter_flag:
+                    full_suite_families.add(fam)
+                    for tf in files:
+                        if not cmd_cwd or tf.startswith(cmd_cwd + "/"):
                             covered_set.add(tf)
-                            break
+                    continue
 
-        for tf in sorted(set(files)):
+                if not has_filter_flag:
+                    for tf in files:
+                        for ep in explicit_paths:
+                            if tf == ep or tf.startswith(ep.rstrip("/") + "/"):
+                                covered_set.add(tf)
+                                break
+
+        for tf in files:
             if tf not in covered_set:
                 uncovered.append(tf)
-    return sorted(set(uncovered))
+
+    return {
+        "uncovered_changed_tests": sorted(set(uncovered)),
+        "missing_runner_families": missing_runner_families,
+        "full_suite_families": sorted(full_suite_families),
+    }
+
+
+def detect_uncovered_changed_tests(
+    changed_files: list[str],
+    verify_commands: list[str],
+    *,
+    command_cwds: list[str] | None = None,
+) -> list[str]:
+    """Return collectible changed/added test files excluded by narrowed test commands, computed per runner family."""
+    return list(
+        detect_test_coverage_gaps(changed_files, verify_commands, command_cwds=command_cwds)["uncovered_changed_tests"]
+    )
 
 
 def extract_remediation_context(
@@ -296,10 +369,25 @@ def extract_remediation_context(
     if not prior_findings:
         return None
 
+    # Enrich remediation scope with 1-hop reverse callers of remediation-changed files so
+    # regressions in untouched caller files are NEVER silently deferred!
+    remediation_caller_files: set[str] = set()
+    if remediation_changed_files:
+        from . import impact_map as _impact_map
+
+        rem_imp = _impact_map.build_impact_map(
+            repo_root,
+            prev_sha,
+            candidate_sha,
+            changed_files=sorted(remediation_changed_files),
+        )
+        remediation_caller_files = set(rem_imp.get("caller_files") or ())
+
     return {
         "prev_rejected_attempt_id": str(prev_rejected.get("attempt_id") or ""),
         "prev_rejected_sha": prev_sha,
         "remediation_changed_files": remediation_changed_files,
+        "remediation_caller_files": remediation_caller_files,
         "prior_finding_files": prior_files,
         "prior_findings": prior_findings[:24],
         "remediation_diff_stat": remediation_diff_stat,

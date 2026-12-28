@@ -2,27 +2,26 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.5
+# Kapi v3.0
 
-**Stop replacing your coding agent. Stand above all of them — closed-loop at native velocity.**
+**The Zero-Trust Verification & Convergence Kernel — mathematically above any standalone agent or manual dual-review.**
 
-Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while owning the outer engineering quality plane: one-shot Fast-Track verification (`kapi gate`), cumulative final review & host-native `kapi task finalize` remediation loops, monorepo `[deps]` workspaces + `[[prepare]]` codegen, non-hijacking Layer-5 Advisor queue (`kapi goal advise` + `kapi mcp --readonly` + Orca Bot integration), blind-rubric specs, serial merge queues, bidirectional IDE discovery, and a 0-token check ratchet.
+Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while compounding outer engineering truth: a 0-token deterministic attack-surface `impact_map`, risk-gated heterogeneous cross-model review panels (`codex` + `claude` / `agy`) with `E0–E4` evidence adjudication, L2 empirical probe verification, non-mutating `--preflight` + stateful `kapi gate` sessions, explicit bounded `kapi converge --max-rounds 2`, opt-in `kapi mcp --gate`, and a compounding Defect-to-Ratchet flywheel (`kapi checks draft`).
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.5.0"><img src="https://img.shields.io/badge/version-2.5.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/version-3.0.0-2563eb" alt="Version"></a>
+  <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel"><img src="https://img.shields.io/badge/Verification-E0--E4%20Heterogeneous%20Panel-dc2626" alt="E0-E4 Panel"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
-  <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--42.1%25%20LOC-7c3aed" alt="-42.1% LOC"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a" alt="License"></a>
 </p>
 
 <p>
+  <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel">v3.0 Verification Kernel</a> &nbsp;&nbsp;
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex">Agent Collaboration</a> &nbsp;&nbsp;
-  <a href="#whats-new-in-v25-convergence-parity--surpass-verifier-release">v2.5 Convergence & Surpass</a> &nbsp;&nbsp;
-  <a href="#whats-new-in-v24-closed-loop--layer-5-advisor-release">v2.4 Closed-Loop</a> &nbsp;&nbsp;
-  <a href="#whats-new-in-v23-the-velocity-release">v2.3 Velocity</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v25-convergence-parity--surpass-verifier-release">v2.5 Convergence</a> &nbsp;&nbsp;
   <a href="#whats-new-in-v20-the-meta-harness-pivot">v2.0 Architecture</a> &nbsp;&nbsp;
   <a href="#try-it-in-60-seconds">60s Demo</a> &nbsp;&nbsp;
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane">Dual-Mode &amp; Hub</a> &nbsp;&nbsp;
@@ -123,6 +122,45 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor*
 | --- | :---: | --- |
 | **Multi-file features, refactors, parallel DAG waves, multi-repo changes, overnight delivery** | **Strong `1 + 1 > 2`** | Combines your native agent's full coding speed with zero-trust clean-checkout grading, conflict-free worktree parallelism, cross-vendor bug catches, crash recovery, and 0-token permanent regression checks. |
 | **5-minute one-off script, quick typo fix, or purely subjective UI sketching** | **Use bare agent directly** | Worktree isolation + clean-checkout Oracle adds unnecessary overhead when there is no real merge risk or automatable acceptance contract. |
+
+---
+
+## What's new in v3.0: The Zero-Trust Verification & Convergence Kernel
+
+**Kapi v3.0.0** ships all 5 structural pillars designed to surpass any standalone manual `Orca + Buro` or `AGY + Codex` workflow — combining deterministic static analysis, empirical L2 verification, risk-gated heterogeneous model panels, bounded convergence, and a compounding Defect-to-Ratchet flywheel (with zero new runtime dependencies and `DDL_31` untouched):
+
+1. **Pillar 1 · 0-Token Attack-Surface Impact Map, Intent Brief & Anti-Tamper Parity (`impact_map.py`, `intent.py`, `gate.py`)**:
+   - Sub-second AST + bounded `git grep` computes `changed_symbols`, 1-hop `caller_files`, `sibling_implementations`, and `fail_open_hazards` before any LLM spends a token — feeding both reviewer prompts AND caller-aware remediation scope (`remediation_caller_files`).
+   - Authoritative `--intent` / `--intent-file` / `--spec` (loaded strictly from trusted `base_sha`) cleanly fenced from untrusted candidate commit messages.
+   - Multi-language `auto-changed-tests` (Python `pytest`, JS/TS `vitest`/`jest`, Go `go test`), JS/TS & Go test-weakening detection (`.skip`/`.only`/`t.Skip`), `check_tampering` (`# noqa`/`eslint-disable`/manifest weakening), post-run `HEAD` immutability check, and truthful `coverage_receipt` (`planned` vs `executed` vs `skipped`).
+2. **Pillar 2 · Shared Read-Only L2 Runtime & E0–E4 Evidence Adjudicator (`verification_runtime.py`, `adjudicator.py`)**:
+   - `--empirical` wires read-only `.venv` `PYTHONPATH` / `node_modules` `NODE_PATH` into the isolated L2 verifier scratchpad (scrubbing secrets & isolating `$HOME`) with allow-listed `run_controlled_probe` (`CONFIRMED` `E3` vs `REFUTED` vs `INCONCLUSIVE`).
+   - Structured `E0–E4` adjudicator prevents naive union-veto storms in multi-model panels: `REFUTED` probes override false-positive model blocks, cross-vendor proximity corroboration achieves `E2` consensus even when two models phrase the same bug differently, and uncorroborated single-model `E1` `high` claims downgrade cleanly while anchored `critical` findings always block.
+3. **Pillar 3 · Stateful Gate Sessions, Non-Mutating `--preflight`, Opt-In `kapi mcp --gate`, Explicit `kapi converge` (`gate_session.py`, `convergence.py`)**:
+   - Out-of-repo `~/.kapi/gate_sessions.db` tracks ancestry-verified finding lineage across commits (never dirties `git status`, strictly read-only `?mode=ro` queries), powering automatic remediation-aware delta review on repeat `kapi gate` runs.
+   - `kapi gate --preflight` evaluates dirty trees via ephemeral isolated-index snapshots without touching `.git/index` or working tree — permanently stamped `merge_eligible=false`.
+   - `kapi mcp --gate` adds opt-in `kapi_gate_run` (zero untrusted `test_cmd`) & `kapi_gate_status` while keeping the default MCP server at strictly 5 tools.
+   - `kapi converge --fixer-cmd "..." --max-rounds 2` runs an explicit bounded verify → fix → re-verify loop in an isolated branch/worktree (never auto-merges, never mutates your current branch).
+4. **Pillar 4 · Compounding Defect-to-Ratchet Flywheel (`ratchet.py`, `kapi checks draft`)**:
+   - `kapi gate` automatically executes active `.kapi/checks/manifest.toml` invariants from trusted `base_sha` (even under custom `--test-cmd`) and locks `.kapi/checks/sgconfig.yml`.
+   - `kapi checks draft` scaffolds Red-Before-Green provable invariant tests or `ast-grep` rules + fixtures directly from confirmed `(rejected_sha, fixed_sha)` gate lineage; `promote_check` enforces verdict, zero blocking/escalation, immutability, and `>= 12`-char commit binding.
+5. **Pillar 5 · Risk-Gated Heterogeneous Cross-Model Review Panel & `AgyEngine` (`review_panel.py`, `engines.py`)**:
+   - First-class read-only `AgyEngine` (`agy --mode plan --sandbox --json-schema --print`) joins `CodexEngine` and `ClaudeEngine` for 3-vendor orthogonality (`openai`, `anthropic`, `google`).
+   - `kapi gate --review codex --panel auto` stays fast with 1 verifier on low/medium diffs and automatically escalates to 2 orthogonal upstream model families in parallel on high-risk diffs (`--panel heterogeneous` forces 2-vendor review fail-closed).
+
+```bash
+# One-shot Zero-Trust Gate with impact map, risk-gated heterogeneous panel & L2 empirical scratchpad
+kapi gate --review codex --panel auto --empirical --author-vendor google
+
+# Non-mutating advisory check on uncommitted work (never merge-eligible)
+kapi gate --preflight --review codex
+
+# Explicit bounded verify -> fix -> re-verify convergence in an isolated branch
+kapi converge --fixer-cmd "./scripts/fix_from_packet.sh" --max-rounds 2 --review codex --panel auto
+
+# Turn any caught gate defect into a permanent 0-token Red-Before-Green check
+kapi checks draft --write
+```
 
 ---
 

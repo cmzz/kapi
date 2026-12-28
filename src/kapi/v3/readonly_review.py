@@ -68,6 +68,22 @@ READONLY_REVIEW_SCHEMA: dict[str, Any] = {
                     "line": {"type": "integer"},
                     "issue": {"type": "string"},
                     "fix": {"type": "string"},
+                    "check_proposal": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["layer", "engine", "title", "rule_hint"],
+                                "properties": {
+                                    "layer": {"type": "string", "enum": ["L1", "L2", "L3"]},
+                                    "engine": {"type": "string", "enum": ["ast-grep", "invariant-test", "ruff", "semgrep"]},
+                                    "title": {"type": "string"},
+                                    "rule_hint": {"type": "string"},
+                                },
+                            },
+                            {"type": "null"},
+                        ],
+                    },
                 },
             },
         },
@@ -112,6 +128,10 @@ class ReadonlyReviewResult:
     reasoning_effort: str = "medium"
     high_risk_files: list[str] = field(default_factory=list)
     lenses_run: list[str] = field(default_factory=list)
+    disputed_downgraded_count: int = 0
+    refuted_count: int = 0
+    empirical_runtime: dict[str, Any] | None = None
+    has_unexplained_reject: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +150,10 @@ class ReadonlyReviewResult:
             "reasoning_effort": self.reasoning_effort,
             "high_risk_files": list(self.high_risk_files),
             "lenses_run": list(self.lenses_run),
+            "disputed_downgraded_count": self.disputed_downgraded_count,
+            "refuted_count": self.refuted_count,
+            "has_unexplained_reject": self.has_unexplained_reject,
+            **({"empirical_runtime": self.empirical_runtime} if self.empirical_runtime else {}),
         }
 
 
@@ -224,12 +248,19 @@ def is_cheap_or_mimo_verifier(verifier_profile: _router.ModelProfile) -> bool:
 
 
 def supports_readonly_review(verifier_profile: _router.ModelProfile) -> bool:
-    """Return True if a non-cheap CLI profile can run read-only sandboxed review (Codex/Claude)."""
+    """Return True if a non-cheap CLI profile can run read-only sandboxed review (Codex/Claude/Agy)."""
     if verifier_profile.adapter != "cli" or is_cheap_or_mimo_verifier(verifier_profile):
         return False
     vendor_l = verifier_profile.vendor.lower()
     bin_l = (verifier_profile.cli_bin or "").lower()
-    return ("codex" in vendor_l or "codex" in bin_l or "anthropic" in vendor_l or "claude" in bin_l)
+    return (
+        "codex" in vendor_l
+        or "codex" in bin_l
+        or "anthropic" in vendor_l
+        or "claude" in bin_l
+        or "google" in vendor_l
+        or "agy" in bin_l
+    )
 
 
 def is_reviewer_eligible(
@@ -338,6 +369,13 @@ def _resolve_finding_anchor_detail(
     except ValueError:
         return False, repo_key, ""
     if candidate.is_file():
+        # Verify cited 1-based line number is actually within the file's line count (prevents hallucinated lines)
+        try:
+            line_count = len(candidate.read_bytes().splitlines())
+            if line_count > 0 and raw_line > line_count:
+                return False, repo_key, _review_plan.normalize_finding_path(rel_resolved)
+        except OSError:
+            pass
         return True, repo_key, _review_plan.normalize_finding_path(rel_resolved)
     if dtype == "missing-requirement" and frozen_spec_dirs and repo_key in frozen_spec_dirs:
         froot = frozen_spec_dirs[repo_key].resolve()
@@ -376,6 +414,7 @@ def filter_readonly_findings(
     frozen_spec_dirs: dict[str, Path] | None = None,
     scenario_ids: set[str] | None = None,
     remediation_changed_files: set[str] | None = None,
+    remediation_caller_files: set[str] | None = None,
     prior_finding_files: set[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Deterministically classify findings into blocking, non_blocking, noise, and escalation_findings.
@@ -396,6 +435,7 @@ def filter_readonly_findings(
     deferred_untouched = 0
     valid_rows = 0
     prior_files = {_review_plan.normalize_finding_path(f) for f in (prior_finding_files or set()) if f}
+    caller_files = {_review_plan.normalize_finding_path(f) for f in (remediation_caller_files or set()) if f}
     rem_files = (
         {_review_plan.normalize_finding_path(f) for f in remediation_changed_files if f}
         if remediation_changed_files is not None
@@ -434,6 +474,7 @@ def filter_readonly_findings(
                 in_rem_scope = (
                     rem_files is None
                     or rel_norm in rem_files
+                    or rel_norm in caller_files
                     or rel_norm in prior_files
                     or dtype == "missing-requirement"
                 )
@@ -480,6 +521,8 @@ def _build_review_prompt(
     frozen_spec_dirs: dict[str, Path] | None = None,
     remediation_context: dict[str, Any] | None = None,
     lens_focus: str = "",
+    impact_brief: str = "",
+    intent_brief_text: str = "",
 ) -> str:
     multi = len(candidates) > 1
     lines = [
@@ -522,6 +565,12 @@ def _build_review_prompt(
             lines.append(f"- Diff Stat (`{cand.base_sha[:12]}..{cand.candidate_sha[:12]}`):\n```\n{stat_txt[:2000]}\n```")
         lines.append("")
 
+    if intent_brief_text:
+        lines.append(intent_brief_text)
+        lines.append("")
+    if impact_brief:
+        lines.append(impact_brief)
+        lines.append("")
     if remediation_context:
         prev_sha = str(remediation_context.get("prev_rejected_sha") or "")
         rem_stat = str(remediation_context.get("remediation_diff_stat") or "").strip()
@@ -603,6 +652,7 @@ def _default_engine_runner(
     portable_timeout: Path | None = None,
     empirical_scratch: Path | None = None,
     reasoning_effort: str = "medium",
+    readonly_runtime: dict[str, Any] | None = None,
 ) -> str:
     """Invoke the REAL CodexEngine or ClaudeEngine (L1 strict read-only, or L2 empirical scratch)."""
     vendor_l = verifier_profile.vendor.lower()
@@ -625,6 +675,12 @@ def _default_engine_runner(
         if not resolved_bin:
             raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
         engine = _engines.ClaudeEngine(resolved_bin, model=verifier_profile.model or None)
+    elif "google" in vendor_l or "agy" in bin_l:
+        raw_bin = verifier_profile.cli_bin or "agy"
+        resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
+        if not resolved_bin:
+            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
+        engine = _engines.AgyEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort=eff_effort)
     else:
         raise ReadonlyReviewError(f"readonly_review_unsupported_engine:{verifier_profile.name}")
 
@@ -639,6 +695,7 @@ def _default_engine_runner(
         extra_dirs=extra_checkouts,
         readonly=True,
         empirical_scratch=empirical_scratch,
+        readonly_runtime=readonly_runtime,
     )
     rc = engine.run(inputs)
     if rc != 0:
@@ -665,6 +722,10 @@ def run_readonly_review(
     remediation_context: dict[str, Any] | None = None,
     reasoning_effort: str = "auto",
     deep_review: bool = False,
+    impact_map: dict[str, Any] | None = None,
+    intent_brief: dict[str, Any] | None = None,
+    probe_results: dict[str, dict[str, Any]] | None = None,
+    require_corroboration_for_high: bool = False,
 ) -> ReadonlyReviewResult:
     """Mount 1..N clean detached candidate checkouts read-only and run cross-vendor review."""
     t0 = time.monotonic()
@@ -732,7 +793,9 @@ def run_readonly_review(
                 stat_proc = _git(dest, "diff", "--no-ext-diff", "--stat", f"{cand.base_sha}..{cand.candidate_sha}")
                 diff_stats[cand.repo_key] = _oracle._redact(stat_proc.stdout or "") if stat_proc.returncode == 0 else ""
 
-            # Risk-adaptive reasoning effort: auto-escalate to "high" when high-risk security/storage/auth files change
+            # Risk-adaptive reasoning effort + 0-token deterministic attack-surface impact map
+            from . import impact_map as _impact_map_mod
+            from . import intent as _intent_mod
             from . import review_plan as _review_plan
 
             all_changed_files: list[str] = []
@@ -744,13 +807,29 @@ def run_readonly_review(
             req_effort = str(reasoning_effort or "auto").strip().lower()
             eff_effort = risk_level if req_effort == "auto" else (req_effort if req_effort in ("low", "medium", "high") else "medium")
 
+            eff_impact = impact_map
+            if eff_impact is None and len(candidates) == 1:
+                c0 = candidates[0]
+                if c0.base_sha and c0.candidate_sha and c0.base_sha != c0.candidate_sha:
+                    eff_impact = _impact_map_mod.build_impact_map(
+                        mounted[c0.repo_key], c0.base_sha, c0.candidate_sha, changed_files=all_changed_files
+                    )
+            impact_brief_str = _impact_map_mod.format_impact_map_for_prompt(eff_impact)
+            intent_brief_str = _intent_mod.format_intent_for_prompt(intent_brief)
+
             verifier_scratch: Path | None = None
+            runtime_info: dict[str, Any] | None = None
             _ver_vendor_l = verifier_profile.vendor.lower()
             _ver_bin_l = (verifier_profile.cli_bin or verifier_profile.name).lower()
             engine_supports_l2 = "codex" in _ver_vendor_l or "codex" in _ver_bin_l
             if empirical and engine_supports_l2:
+                from . import verification_runtime as _vr_rt
+
                 verifier_scratch = (tmp_root / "verifier-scratch").resolve()
                 verifier_scratch.mkdir(parents=True, exist_ok=True)
+                runtime_info = _vr_rt.prepare_shared_readonly_runtime(
+                    candidates[0].repo_root, mounted[primary_key], verifier_scratch
+                )
 
             def _make_prompt(lens: str) -> str:
                 p_txt = _build_review_prompt(
@@ -762,13 +841,22 @@ def run_readonly_review(
                     frozen_spec_dirs=frozen_spec_dirs,
                     remediation_context=remediation_context,
                     lens_focus=lens,
+                    impact_brief=impact_brief_str,
+                    intent_brief_text=intent_brief_str,
                 )
                 if verifier_scratch is not None:
+                    rt_lines = ""
+                    if runtime_info:
+                        if runtime_info.get("python_bin"):
+                            rt_lines += f"- Shared read-only Python runtime: `{runtime_info['python_bin']}` (PYTHONPATH pre-wired to checkout + read-only site-packages)\n"
+                        if runtime_info.get("node_path"):
+                            rt_lines += f"- Shared read-only Node runtime: `NODE_PATH={runtime_info['node_path']}`\n"
                     p_txt = (
                         p_txt
                         + "\n## L2 Empirical Verification Scratchpad\n"
                         + "- Candidate checkout(s) are strictly read-only (`a-w`, SHA-256 verified).\n"
                         + f"- Isolated writable scratchpad: `{verifier_scratch}` (`$KAPI_VERIFIER_SCRATCH_DIR` / `$TMPDIR`).\n"
+                        + rt_lines
                         + "- You may write and execute temporary repro probes, dry-run checks, or localhost tests inside "
                         + "the scratchpad to empirically confirm suspected defects without mutating any candidate checkout.\n"
                     )
@@ -819,6 +907,7 @@ def run_readonly_review(
                     timeout_sec=timeout_sec,
                     empirical_scratch=lens_scratch,
                     reasoning_effort=eff_effort,
+                    readonly_runtime=runtime_info,
                 )
 
             if len(lenses) == 1:
@@ -852,9 +941,16 @@ def run_readonly_review(
                     lenses_run=lenses,
                 )
 
-            # Parse, validate, filter, and merge all lens results strictly fail-closed
+            # Parse, validate, filter, and adjudicate all lens results via structured E0-E4 adjudicator
+            from . import adjudicator as _adjudicator
+
             rem_changed = (
                 remediation_context.get("remediation_changed_files")
+                if isinstance(remediation_context, dict)
+                else None
+            )
+            rem_callers = (
+                remediation_context.get("remediation_caller_files")
                 if isinstance(remediation_context, dict)
                 else None
             )
@@ -863,33 +959,10 @@ def run_readonly_review(
                 if isinstance(remediation_context, dict)
                 else None
             )
-            merged_blocking: list[dict[str, Any]] = []
-            merged_non_blocking: list[dict[str, Any]] = []
-            merged_noise: list[dict[str, Any]] = []
-            merged_escalation: list[dict[str, Any]] = []
-            seen_ids: dict[str, set[str]] = {"blocking": set(), "non_blocking": set(), "noise": set(), "escalation": set()}
+            reviewer_buckets: list[dict[str, Any]] = []
             summaries: list[str] = []
             any_raw_reject = False
-            any_filtered_reject = False
-            first_rej_reason: str | None = None
-
-            _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-
-            def _add_unique(bucket_name: str, target: list[dict[str, Any]], items: list[dict[str, Any]], lens_tag: str) -> None:
-                for it in items:
-                    fid = str(it.get("finding_id") or "")
-                    tagged = {**it, **({"lens": lens_tag} if len(lenses) > 1 else {})}
-                    if fid and fid in seen_ids[bucket_name]:
-                        # Upgrade severity in-place if a second lens found a strictly higher severity
-                        for idx_e, prev_it in enumerate(target):
-                            if str(prev_it.get("finding_id") or "") == fid:
-                                if _SEV_RANK.get(str(tagged.get("severity") or ""), 0) > _SEV_RANK.get(str(prev_it.get("severity") or ""), 0):
-                                    target[idx_e] = tagged
-                                break
-                        continue
-                    if fid:
-                        seen_ids[bucket_name].add(fid)
-                    target.append(tagged)
+            unexplained_reject_reason: str | None = None
 
             for lens_name, raw_text in lens_raw_outputs:
                 parsed = _extract_json_object(raw_text)
@@ -910,35 +983,47 @@ def run_readonly_review(
                     frozen_spec_dirs=frozen_spec_dirs,
                     scenario_ids=set(scenario_ids or ()),
                     remediation_changed_files=rem_changed,
+                    remediation_caller_files=rem_callers,
                     prior_finding_files=rem_prior,
                 )
-                _add_unique("blocking", merged_blocking, lb, lens_name)
-                _add_unique("non_blocking", merged_non_blocking, lnb, lens_name)
-                _add_unique("noise", merged_noise, ln, lens_name)
-                _add_unique("escalation", merged_escalation, le, lens_name)
-                if lv != "approve":
-                    any_filtered_reject = True
-                    if first_rej_reason is None:
-                        first_rej_reason = lrej
+                if len(lenses) > 1:
+                    lb = [{**it, "lens": lens_name} for it in lb]
+                    lnb = [{**it, "lens": lens_name} for it in lnb]
+                    ln = [{**it, "lens": lens_name} for it in ln]
+                    le = [{**it, "lens": lens_name} for it in le]
+                reviewer_buckets.append(
+                    {
+                        "reviewer": f"{verifier_profile.name}:{lens_name}" if len(lenses) > 1 else verifier_profile.name,
+                        "vendor": _router.canonical_profile_identity(verifier_profile),
+                        "blocking": lb,
+                        "non_blocking": lnb,
+                        "noise": ln,
+                        "escalation": le,
+                    }
+                )
+                if lv != "approve" and not lb and not le and unexplained_reject_reason is None:
+                    unexplained_reject_reason = lrej or "readonly_review_rejected"
 
-            # Remove redundant lower-bucket duplicates already captured in `blocking`
-            if seen_ids["blocking"]:
-                merged_non_blocking = [
-                    it for it in merged_non_blocking if str(it.get("finding_id") or "") not in seen_ids["blocking"]
-                ]
-            final_verdict = "reject" if (merged_blocking or merged_escalation or any_filtered_reject) else "approve"
-            final_rej = (
-                "readonly_review_blocking_findings"
-                if merged_blocking
-                else ("unanchored_critical_escalation" if merged_escalation else (first_rej_reason if final_verdict != "approve" else None))
+            adj = _adjudicator.adjudicate_findings(
+                reviewer_buckets,
+                impact_map=eff_impact,
+                probe_results=probe_results,
+                require_corroboration_for_high=require_corroboration_for_high,
             )
+            final_verdict = str(adj["verdict"])
+            final_rej = adj["rejection_reason"]
+            has_unexplained = unexplained_reject_reason is not None
+            if final_verdict == "approve" and has_unexplained:
+                final_verdict = "reject"
+                final_rej = unexplained_reject_reason
+
             return ReadonlyReviewResult(
                 verdict=final_verdict,
                 summary=" | ".join(summaries),
-                blocking=merged_blocking,
-                non_blocking=merged_non_blocking,
-                noise=merged_noise,
-                escalation_findings=merged_escalation,
+                blocking=adj["blocking"],
+                non_blocking=adj["non_blocking"],
+                noise=adj["noise"],
+                escalation_findings=adj["escalation_findings"],
                 mutated_repos=[],
                 rejection_reason=final_rej,
                 verifier_profile=verifier_profile.name,
@@ -949,6 +1034,10 @@ def run_readonly_review(
                 reasoning_effort=eff_effort,
                 high_risk_files=high_risk_files,
                 lenses_run=lenses,
+                disputed_downgraded_count=int(adj.get("disputed_downgraded_count") or 0),
+                refuted_count=int(adj.get("refuted_count") or 0),
+                empirical_runtime=runtime_info,
+                has_unexplained_reject=has_unexplained,
             )
         finally:
             for wt in mounted.values():

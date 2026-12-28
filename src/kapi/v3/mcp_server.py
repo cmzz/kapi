@@ -159,6 +159,49 @@ READONLY_TOOLS: list[dict[str, Any]] = [t for t in TOOLS if t["name"] != "kapi_t
 _READONLY_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in READONLY_TOOLS)
 ADVISOR_TOOLS: list[dict[str, Any]] = [t for t in TOOLS if t["name"] != "kapi_task_submit"] + [_ADVISORY_TOOL]
 _ADVISOR_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in ADVISOR_TOOLS)
+GATE_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "kapi_gate_run",
+        "description": (
+            "Run Kapi zero-trust verification gate (clean-checkout Oracle, anti-tamper, impact map, "
+            "optional cross-vendor/panel review, or non-mutating --preflight advisory). Never mutates repo or signs approvals."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_root": {"type": "string"},
+                "base_ref": {"type": "string"},
+                "verify_config": {"type": "string"},
+                "auto_deps": {"type": "boolean", "default": False},
+                "review_engine": {"type": "string", "enum": ["off", "codex", "claude", "agy"], "default": "off"},
+                "panel": {"type": "string", "enum": ["off", "auto", "heterogeneous"], "default": "off"},
+                "author_vendor": {"type": "string"},
+                "preflight": {"type": "boolean", "default": False},
+                "deep_review": {"type": "boolean", "default": False},
+                "empirical": {"type": "boolean", "default": False},
+                "intent_text": {"type": "string"},
+                "spec_change": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kapi_gate_status",
+        "description": (
+            "Read latest stateful `kapi gate` session history, finding lineage, and pass/fail receipts. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_root": {"type": "string"},
+                "base_sha": {"type": "string"},
+                "session_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "default": 5},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
 MAX_OPEN_ADVISORIES_PER_GOAL = 50
 
 
@@ -811,6 +854,62 @@ def _tool_goal_advise(
         return _tool_json_result({"ok": False, "error": err_str}, is_error=True)
 
 
+def _tool_gate_run(arguments: dict[str, Any]) -> dict[str, Any]:
+    from . import gate as _gate
+
+    # P0-1: MCP gate NEVER accepts untrusted caller `test_cmd` (strictly uses base_sha `.kapi/verify.toml` or auto-detect)
+    _check_extra_keys(
+        arguments,
+        {
+            "repo_root",
+            "base_ref",
+            "verify_config",
+            "auto_deps",
+            "review_engine",
+            "panel",
+            "author_vendor",
+            "preflight",
+            "deep_review",
+            "empirical",
+            "intent_text",
+            "spec_change",
+        },
+    )
+    repo_root = Path(_optional_str(arguments, "repo_root") or str(Path.cwd())).expanduser().resolve()
+    try:
+        res = _gate.run_gate(
+            repo_root,
+            base_ref=_optional_str(arguments, "base_ref"),
+            verify_config_rel=_optional_str(arguments, "verify_config"),
+            auto_deps=_optional_bool(arguments, "auto_deps", False),
+            review_engine=_optional_str(arguments, "review_engine") or "off",
+            panel_mode=_optional_str(arguments, "panel") or "off",
+            author_vendor=_optional_str(arguments, "author_vendor"),
+            preflight=_optional_bool(arguments, "preflight", False),
+            deep_review=_optional_bool(arguments, "deep_review", False),
+            empirical=_optional_bool(arguments, "empirical", False),
+            intent_text=_optional_str(arguments, "intent_text"),
+            spec_change=_optional_str(arguments, "spec_change"),
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return _tool_json_result({"ok": False, "passed": False, "error": str(exc)}, is_error=True)
+    return _tool_json_result(res, is_error=False)
+
+
+def _tool_gate_status(arguments: dict[str, Any]) -> dict[str, Any]:
+    from . import gate_session as _gate_session
+
+    _check_extra_keys(arguments, {"repo_root", "base_sha", "session_id", "limit"})
+    repo_raw = _optional_str(arguments, "repo_root")
+    res = _gate_session.get_latest_gate_status(
+        repo_root=Path(repo_raw).expanduser().resolve() if repo_raw else None,
+        base_sha=_optional_str(arguments, "base_sha"),
+        session_id=_optional_str(arguments, "session_id"),
+        limit=_optional_pos_int(arguments, "limit") or 5,
+    )
+    return _tool_json_result(res, is_error=False)
+
+
 def handle_jsonrpc_message(
     msg: dict[str, Any],
     *,
@@ -821,6 +920,7 @@ def handle_jsonrpc_message(
     readonly: bool = False,
     advisor: bool = False,
     advisor_source: str | None = None,
+    include_gate: bool = False,
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a response dict or ``None`` for notifications."""
     if readonly and advisor:
@@ -847,17 +947,20 @@ def handle_jsonrpc_message(
         return None
 
     if advisor:
-        active_tools = ADVISOR_TOOLS
-        active_names = _ADVISOR_TOOL_NAMES
+        active_tools = list(ADVISOR_TOOLS)
         mode_desc = "Scoped Kapi Layer-5 advisor MCP bridge (read + advisory-only writes; no submit/approval mutations). "
     elif readonly:
-        active_tools = READONLY_TOOLS
-        active_names = _READONLY_TOOL_NAMES
+        active_tools = list(READONLY_TOOLS)
         mode_desc = "Strictly read-only Kapi MCP bridge (zero SQLite writes; no advisory/submit/approval mutations). "
     else:
-        active_tools = TOOLS
-        active_names = _ALLOWED_TOOL_NAMES
+        active_tools = list(TOOLS)
         mode_desc = "Ultra-thin Kapi read/propose MCP bridge (5 tools). "
+    if include_gate:
+        if readonly or advisor:
+            active_tools.extend([t for t in GATE_TOOLS if t["name"] == "kapi_gate_status"])
+        else:
+            active_tools.extend(GATE_TOOLS)
+    active_names = frozenset(t["name"] for t in active_tools)
 
     if method == "initialize":
         return _jsonrpc_result(
@@ -951,6 +1054,10 @@ def handle_jsonrpc_message(
                     lock_db_path=lock_db,
                     pinned_source=eff_pinned_source,
                 )
+            elif tool_name == "kapi_gate_run":
+                res = _tool_gate_run(arguments)
+            elif tool_name == "kapi_gate_status":
+                res = _tool_gate_status(arguments)
             else:  # pragma: no cover - guarded by active_names
                 return _jsonrpc_error(req_id, _ERR_METHOD_NOT_FOUND, f"tool_not_found_or_forbidden: {tool_name}")
         except _InvalidParamsError as exc:
@@ -1075,6 +1182,7 @@ def serve_stdio(
     readonly: bool = False,
     advisor: bool = False,
     advisor_source: str | None = None,
+    include_gate: bool = False,
 ) -> int:
     """Run the JSON-RPC 2.0 MCP server loop on stdio, exiting ``0`` cleanly on EOF."""
     if readonly and advisor:
@@ -1108,6 +1216,7 @@ def serve_stdio(
                 readonly=readonly,
                 advisor=advisor,
                 advisor_source=advisor_source,
+                include_gate=include_gate,
             )
         except Exception as exc:  # pragma: no cover - defensive boundary
             print(f"[kapi-mcp] unhandled server error: {exc}", file=sys.stderr)

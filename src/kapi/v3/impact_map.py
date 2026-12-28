@@ -1,0 +1,379 @@
+"""0-Token Deterministic Change Impact & Sibling Attack-Surface Graph (`impact_map.py`).
+
+Pre-computes structured semantic context from `base_sha..candidate_sha` in sub-second time
+before any LLM reviewer spends a token:
+1. Changed symbols (Python AST exact hunk overlap + TS/JS/Go/Rust deterministic extractors).
+2. 1-hop reverse callers across the repo (bounded `git grep` — also fed into remediation scope
+   so regressions in untouched caller files are never silently deferred).
+3. Sibling implementations (same-file & same-module peer classes/handlers/tools).
+4. Fail-open & silent-fallback hazard radar on added/modified diff lines.
+5. Explicit `analysis_gaps` documenting where only heuristic/text matching applied.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from .review_plan import normalize_finding_path
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+_TS_JS_SYMBOL_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+    r"(?:function\s+([A-Za-z_$][A-Za-z0-9_$]*)"
+    r"|class\s+([A-Za-z_$][A-Za-z0-9_$]*)"
+    r"|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>)"
+)
+_GO_SYMBOL_RE = re.compile(
+    r"^\s*(?:func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(|type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b)"
+)
+_RS_SYMBOL_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+_FAIL_OPEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("nullable_guard_branch", re.compile(r"\bif\s+[A-Za-z_][A-Za-z0-9_.]*\s+is\s+not\s+None\b")),
+    ("getattr_none_default", re.compile(r"\bgetattr\([^,]+,\s*[^,]+,\s*None\s*\)")),
+    ("broad_except_pass", re.compile(r"\bexcept(?:\s+Exception)?\s*:\s*(?:pass|return\b)")),
+    ("inline_lint_disable", re.compile(r"(?:#\s*noqa\b|eslint-disable|ast-grep-ignore|nosemgrep|@ts-ignore|@ts-expect-error)", re.IGNORECASE)),
+    ("js_optional_fallback", re.compile(r"\?\?\s*(?:true|['\"]allow|['\"]ok|\[\]|\{\})")),
+)
+
+_MAX_SYMBOLS = 40
+_MAX_CALLERS = 30
+_MAX_SIBLINGS = 24
+_MAX_HAZARDS = 24
+
+
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
+def _git_show_file(repo_root: Path, ref: str, rel_path: str) -> str | None:
+    proc = _git(repo_root, "show", f"{ref}:{rel_path}")
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _changed_line_ranges_and_added(
+    repo_root: Path, base_sha: str, candidate_sha: str, rel_path: str
+) -> tuple[list[tuple[int, int]], list[tuple[int, str]]]:
+    """Return `(hunk_ranges_1based, added_lines_with_lineno)` for one file in `base..cand`."""
+    proc = _git(repo_root, "diff", "--no-ext-diff", "--no-renames", "-U0", f"{base_sha}..{candidate_sha}", "--", rel_path)
+    if proc.returncode != 0:
+        return [], []
+    ranges: list[tuple[int, int]] = []
+    added: list[tuple[int, str]] = []
+    cur_line = 0
+    for ln in (proc.stdout or "").splitlines():
+        m = _HUNK_HEADER_RE.match(ln)
+        if m:
+            start = int(m.group(1))
+            count = int(m.group(2)) if m.group(2) is not None else 1
+            end = start + max(1, count) - 1
+            ranges.append((start, end))
+            cur_line = start
+            continue
+        if ln.startswith("+") and not ln.startswith("+++"):
+            added.append((cur_line, ln[1:]))
+            cur_line += 1
+    return ranges, added
+
+
+def _overlaps(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:
+    for r_start, r_end in ranges:
+        if start <= r_end and r_start <= end:
+            return True
+    return False
+
+
+def _extract_python_symbols(
+    rel_path: str, source: str, ranges: list[tuple[int, int]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return `(changed_symbols, sibling_symbols)` for a Python source file using `ast`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return [], []
+    changed: list[dict[str, Any]] = []
+    siblings: list[dict[str, Any]] = []
+    changed_classes: set[str] = set()
+    all_top: list[tuple[str, str, int, int]] = []
+    class_methods: dict[str, list[tuple[str, int, int]]] = {}
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            s_ln = int(node.lineno)
+            e_ln = int(getattr(node, "end_lineno", s_ln) or s_ln)
+            all_top.append((node.name, "function", s_ln, e_ln))
+            if _overlaps(s_ln, e_ln, ranges):
+                changed.append({"file": rel_path, "symbol": node.name, "kind": "function", "line": s_ln})
+        elif isinstance(node, ast.ClassDef):
+            c_start = int(node.lineno)
+            c_end = int(getattr(node, "end_lineno", c_start) or c_start)
+            all_top.append((node.name, "class", c_start, c_end))
+            methods: list[tuple[str, int, int]] = []
+            class_hit = False
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    ms = int(sub.lineno)
+                    me = int(getattr(sub, "end_lineno", ms) or ms)
+                    methods.append((sub.name, ms, me))
+                    if _overlaps(ms, me, ranges):
+                        class_hit = True
+                        changed.append({
+                            "file": rel_path,
+                            "symbol": f"{node.name}.{sub.name}",
+                            "kind": "method",
+                            "line": ms,
+                        })
+            class_methods[node.name] = methods
+            if class_hit or _overlaps(c_start, c_end, ranges):
+                changed_classes.add(node.name)
+                if not class_hit:
+                    changed.append({"file": rel_path, "symbol": node.name, "kind": "class", "line": c_start})
+
+    # Siblings: (a) untouched peer classes in the SAME file (e.g. KbListDocsTool -> KbGetOutlineTool!)
+    #           (b) untouched peer methods inside changed classes
+    changed_sym_names = {c["symbol"] for c in changed}
+    if changed_classes:
+        for name, kind, s_ln, _ in all_top:
+            if kind == "class" and name not in changed_classes:
+                siblings.append({
+                    "file": rel_path,
+                    "symbol": name,
+                    "kind": "sibling_class",
+                    "line": s_ln,
+                    "relation": f"peer_class_of:{','.join(sorted(changed_classes)[:3])}",
+                })
+        for cname in sorted(changed_classes):
+            for mname, ms, _ in class_methods.get(cname, ()):
+                fq = f"{cname}.{mname}"
+                if fq not in changed_sym_names and not mname.startswith("__"):
+                    siblings.append({
+                        "file": rel_path,
+                        "symbol": fq,
+                        "kind": "sibling_method",
+                        "line": ms,
+                        "relation": f"peer_method_in:{cname}",
+                    })
+    elif changed:
+        # Top-level function changed -> list untouched peer functions in same module with shared prefix
+        prefixes = {c["symbol"].split("_", 1)[0] for c in changed if "_" in c["symbol"]}
+        for name, kind, s_ln, _ in all_top:
+            if kind == "function" and name not in changed_sym_names:
+                if not prefixes or name.split("_", 1)[0] in prefixes:
+                    siblings.append({
+                        "file": rel_path,
+                        "symbol": name,
+                        "kind": "sibling_function",
+                        "line": s_ln,
+                        "relation": "same_module_peer",
+                    })
+    return changed, siblings
+
+
+def _extract_regex_symbols(
+    rel_path: str, source: str, ranges: list[tuple[int, int]], pat: re.Pattern[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    defs: list[tuple[str, int]] = []
+    for idx, ln in enumerate(source.splitlines(), start=1):
+        m = pat.match(ln)
+        if m:
+            sym = next((g for g in m.groups() if g), "")
+            if sym:
+                defs.append((sym, idx))
+    changed: list[dict[str, Any]] = []
+    siblings: list[dict[str, Any]] = []
+    for i, (sym, start) in enumerate(defs):
+        end = (defs[i + 1][1] - 1) if (i + 1 < len(defs)) else (start + 80)
+        if _overlaps(start, end, ranges):
+            changed.append({"file": rel_path, "symbol": sym, "kind": "symbol", "line": start})
+        else:
+            siblings.append({"file": rel_path, "symbol": sym, "kind": "sibling_symbol", "line": start, "relation": "same_file_peer"})
+    return changed, siblings if changed else []
+
+
+def _find_reverse_callers(
+    repo_root: Path,
+    candidate_sha: str,
+    changed_symbols: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Find 1-hop reverse callers across `candidate_sha` via fast bounded `git grep`."""
+    callers: list[dict[str, Any]] = []
+    caller_files: set[str] = set()
+    seen_sym_names: set[str] = set()
+
+    for sym_info in changed_symbols:
+        raw_sym = str(sym_info.get("symbol") or "")
+        leaf = raw_sym.split(".")[-1]
+        if not leaf or len(leaf) < 4 or leaf.startswith("__") or leaf in seen_sym_names:
+            continue
+        if leaf in ("main", "run", "get", "set", "init", "test", "load", "save", "close", "open", "read", "write"):
+            continue
+        seen_sym_names.add(leaf)
+        src_file = str(sym_info.get("file") or "")
+        # Search committed tree at candidate_sha (works even without checkout mutation!)
+        proc = _git(repo_root, "grep", "-n", "-I", "-F", f"{leaf}(", candidate_sha)
+        if proc.returncode != 0:
+            continue
+        per_sym = 0
+        for ln in (proc.stdout or "").splitlines():
+            # Format: <sha>:<path>:<lineno>:<snippet>
+            parts = ln.split(":", 3)
+            if len(parts) < 4:
+                continue
+            c_file = normalize_finding_path(parts[1])
+            if not c_file or c_file == src_file:
+                continue
+            if c_file.startswith(("docs/", "openspec/")):
+                continue
+            try:
+                c_line = int(parts[2])
+            except ValueError:
+                continue
+            snippet = parts[3].strip()[:120]
+            # Ignore definition lines (`def foo(`, `function foo(`)
+            if re.match(rf"^(?:async\s+)?(?:def|function|func|fn)\s+{re.escape(leaf)}\s*\(", snippet):
+                continue
+            callers.append({
+                "symbol": raw_sym,
+                "caller_file": c_file,
+                "caller_line": c_line,
+                "snippet": snippet,
+                "confidence": "text_callsite",
+            })
+            caller_files.add(c_file)
+            per_sym += 1
+            if per_sym >= 6 or len(callers) >= _MAX_CALLERS:
+                break
+        if len(callers) >= _MAX_CALLERS:
+            break
+    return callers, sorted(caller_files)
+
+
+def build_impact_map(
+    repo_root: Path,
+    base_sha: str,
+    candidate_sha: str,
+    *,
+    changed_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compute a deterministic, bounded 0-token attack-surface & impact graph for `base_sha..candidate_sha`."""
+    root = Path(repo_root).resolve()
+    files = list(changed_files or [])
+    if not files and base_sha and candidate_sha and base_sha != candidate_sha:
+        nf = _git(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", f"{base_sha}..{candidate_sha}")
+        if nf.returncode == 0:
+            files = [normalize_finding_path(p) for p in (nf.stdout or "").split("\0") if p.strip()]
+    else:
+        files = [normalize_finding_path(p) for p in files if normalize_finding_path(p)]
+
+    changed_symbols: list[dict[str, Any]] = []
+    siblings: list[dict[str, Any]] = []
+    hazards: list[dict[str, Any]] = []
+    analysis_gaps: list[str] = []
+
+    for rel in files[:40]:
+        if rel.startswith(("docs/", "openspec/", ".kapi/")) or rel.endswith((".md", ".lock", ".json", ".toml", ".yaml", ".yml")):
+            continue
+        ranges, added_lines = _changed_line_ranges_and_added(root, base_sha, candidate_sha, rel)
+        if not ranges and not added_lines:
+            continue
+
+        # Fail-open / silent-fallback hazard radar on newly added/modified lines
+        for lineno, text in added_lines:
+            for h_kind, h_pat in _FAIL_OPEN_PATTERNS:
+                if h_pat.search(text):
+                    hazards.append({
+                        "kind": h_kind,
+                        "file": rel,
+                        "line": lineno,
+                        "snippet": text.strip()[:120],
+                    })
+                    if len(hazards) >= _MAX_HAZARDS:
+                        break
+            if len(hazards) >= _MAX_HAZARDS:
+                break
+
+        source = _git_show_file(root, candidate_sha, rel)
+        if source is None:
+            continue
+        if rel.endswith(".py"):
+            cs, sibs = _extract_python_symbols(rel, source, ranges)
+            changed_symbols.extend(cs)
+            siblings.extend(sibs)
+        elif rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+            cs, sibs = _extract_regex_symbols(rel, source, ranges, _TS_JS_SYMBOL_RE)
+            changed_symbols.extend(cs)
+            siblings.extend(sibs)
+            analysis_gaps.append(f"regex_symbol_extraction:{rel}")
+        elif rel.endswith(".go"):
+            cs, sibs = _extract_regex_symbols(rel, source, ranges, _GO_SYMBOL_RE)
+            changed_symbols.extend(cs)
+            siblings.extend(sibs)
+            analysis_gaps.append(f"regex_symbol_extraction:{rel}")
+        elif rel.endswith(".rs"):
+            cs, sibs = _extract_regex_symbols(rel, source, ranges, _RS_SYMBOL_RE)
+            changed_symbols.extend(cs)
+            siblings.extend(sibs)
+            analysis_gaps.append(f"regex_symbol_extraction:{rel}")
+
+    changed_symbols = changed_symbols[:_MAX_SYMBOLS]
+    siblings = siblings[:_MAX_SIBLINGS]
+    hazards = hazards[:_MAX_HAZARDS]
+    direct_callers, caller_files = _find_reverse_callers(root, candidate_sha, changed_symbols)
+
+    return {
+        "changed_files_count": len(files),
+        "changed_symbols": changed_symbols,
+        "direct_callers": direct_callers,
+        "caller_files": caller_files,
+        "sibling_implementations": siblings,
+        "fail_open_hazards": hazards,
+        "analysis_gaps": sorted(set(analysis_gaps))[:12],
+    }
+
+
+def format_impact_map_for_prompt(impact: dict[str, Any] | None) -> str:
+    """Format an impact map into a compact, bounded reviewer briefing block."""
+    if not isinstance(impact, dict):
+        return ""
+    syms = impact.get("changed_symbols") or []
+    callers = impact.get("direct_callers") or []
+    sibs = impact.get("sibling_implementations") or []
+    hazards = impact.get("fail_open_hazards") or []
+    if not (syms or callers or sibs or hazards):
+        return ""
+
+    lines = ["## Pre-Computed Attack-Surface & Impact Map (0-Token Deterministic Analysis)"]
+    if syms:
+        lines.append("- **Changed Symbols**:")
+        for s in syms[:16]:
+            lines.append(f"  - `{s['file']}:{s['line']}` `{s['symbol']}` ({s['kind']})")
+    if callers:
+        lines.append("- **1-Hop Direct Callers (Check Contract & Regression Parity)**:")
+        for c in callers[:14]:
+            lines.append(f"  - `{c['caller_file']}:{c['caller_line']}` calls `{c['symbol']}` — `{c['snippet']}`")
+    if sibs:
+        lines.append("- **Sibling Implementations Checklist (MANDATORY Same-Invariant Sweep Targets)**:")
+        for sb in sibs[:14]:
+            lines.append(f"  - `{sb['file']}:{sb['line']}` `{sb['symbol']}` ({sb['relation']})")
+    if hazards:
+        lines.append("- **Fail-Open / Silent-Fallback Radar (Audit Every Branch Below)**:")
+        for hz in hazards[:12]:
+            lines.append(f"  - `{hz['file']}:{hz['line']}` [{hz['kind']}] `{hz['snippet']}`")
+    gaps = impact.get("analysis_gaps") or []
+    if gaps:
+        lines.append(f"- **Static Analysis Limits**: {', '.join(gaps[:6])} (dynamic/reflection dispatch requires manual inspection)")
+    return "\n".join(lines)[:3200]

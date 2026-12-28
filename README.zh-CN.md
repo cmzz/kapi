@@ -2,27 +2,26 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.5
+# Kapi v3.0
 
-**不要替代你的编程 Agent，站在所有 Agent 之上的零信任高速闭环工程控制面。**
+**零信任验证与收敛内核 —— 从结构上全面超越单客户端与手工双审。**
 
-Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层由 Kapi 提供：**一键零信任快车道门禁（`kapi gate`）**、**全量累计终审与 Host-Native 终验修复闭环（`kapi task finalize`）**、**Monorepo 子包依赖缓存与确定性 `[[prepare]]` 代码生成**、**不劫持主流程的 Layer-5 参谋队列（`kapi goal advise` + `kapi mcp --readonly` + Orca Bot 接入）**、盲评规格、干净检出独立验收、串行合并队列与 0-Token 确定性检查棘轮。
+Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收敛内核**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层由 Kapi 提供五位一体的工程真值平面：**0-Token 静态攻击面与调用图（`impact_map`）**、**风险分级跨模型异构复审面板（`codex` + `claude` / `agy`）与 `E0–E4` 证据裁决器**、**L2 实证探针沙箱**、**零污染 `--preflight` + 跨提交有状态 `kapi gate` + 显式有界 `kapi converge --max-rounds 2`**、**按需开启的 `kapi mcp --gate`**，以及**缺陷自动棘轮化复利飞轮（`kapi checks draft`）**。
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.5.0"><img src="https://img.shields.io/badge/version-2.5.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/version-3.0.0-2563eb" alt="Version"></a>
+  <a href="#v30-零信任验证与收敛内核五大支柱"><img src="https://img.shields.io/badge/验证内核-E0--E4%20异构面板-dc2626" alt="E0-E4 异构面板"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
-  <a href="#v20-架构大变革核心瘦身与-meta-harness-升级"><img src="https://img.shields.io/badge/核心源码瘦身--42.1%25%20LOC-7c3aed" alt="-42.1% LOC"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a" alt="License"></a>
 </p>
 
 <p>
+  <a href="#v30-零信任验证与收敛内核五大支柱">v3.0 验证收敛内核</a> &nbsp;&nbsp;
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作">协作分工与 1+1&gt;2</a> &nbsp;&nbsp;
   <a href="#v25-收敛策略统一与全面超越审稿版核心升级">v2.5 收敛与超越</a> &nbsp;&nbsp;
-  <a href="#v24-闭环与-layer-5-参谋版核心升级">v2.4 闭环与参谋</a> &nbsp;&nbsp;
-  <a href="#v23-极速版the-velocity-release核心升级">v2.3 极速提速</a> &nbsp;&nbsp;
   <a href="#v20-架构大变革核心瘦身与-meta-harness-升级">v2.0 架构瘦身</a> &nbsp;&nbsp;
   <a href="#60-秒零密钥体验">60 秒演示</a> &nbsp;&nbsp;
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面">双模式与决策中心</a> &nbsp;&nbsp;
@@ -123,6 +122,45 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 | --- | :---: | --- |
 | **中大型功能、多文件/多仓重构、多路并行开发、强质量红线或无人值守过夜交付** | **显著 `1 + 1 > 2`** | 既完整吃到 Claude/AGY/Codex 原生编码速度与 UI，又叠加了它们天生缺失的「零信任独立验收、隔离并行无冲突合入、跨厂商抓真 Bug、抗重启续跑、统一决策中心与 0-Token 永久防回归」。 |
 | **5 分钟一次性小脚本、单文件改文案、纯主观探索性草图** | **直接裸用原客户端更快** | 没有合入冲突风险或可自动化验收契约时，隔离 Worktree + 干净检出 Oracle 反而是额外摩擦。 |
+
+---
+
+## v3.0 零信任验证与收敛内核（五大支柱）
+
+**Kapi v3.0.0** 完整落地五大结构性支柱，让 `kapi gate` / `kapi converge` 从工程真值、实证证据、跨模型异构审查到长期复利全面超越手工 `Orca + Buro` / `AGY + Codex`（零新增运行时依赖、`DDL_31` 零破坏）：
+
+1. **支柱一 · 0-Token 攻击面调用图、轻量意图包与全语言防篡改对齐（`impact_map.py`、`intent.py`、`gate.py`）**：
+   - 在任何 LLM 花掉第一个 Token 前，亚秒级通过 Python AST + 有界 `git grep` 算出 `changed_symbols`、1 跳 `caller_files`、`sibling_implementations` 与 `fail_open_hazards`，同步喂给审稿 Prompt 与调用方感知整改范围（`remediation_caller_files`），杜绝改签名改坏未触及调用方被漏放。
+   - 支持 `--intent` / `--intent-file` / `--spec`（严格从受信任 `base_sha` 读取，防止候选提交提示词注入），并与非信任 commit 上下文硬隔离。
+   - 补齐多语言 `auto-changed-tests`（Python `pytest` / JS·TS `vitest`·`jest` / Go `go test`）、JS/TS & Go 删弱/跳过测试拦截（含 `.only`/`.skip`/`t.Skip`）、`check_tampering`（`# noqa`/`eslint-disable`/manifest 弱化）、跑后 `HEAD` 不可变校验与如实区分已执行/已跳过的 `coverage_receipt`。
+2. **支柱二 · 共享只读 L2 实证运行时与 `E0–E4` 证据裁决器（`verification_runtime.py`、`adjudicator.py`）**：
+   - `--empirical` 为只读审稿沙箱挂载只读 `.venv` `PYTHONPATH` 与 `node_modules` `NODE_PATH`（清洗密钥并隔离 `$HOME`），支持白名单受控复现探针 `run_controlled_probe`（严格区分真实断言复现 `CONFIRMED/E3`、反证 `REFUTED` 与环境依赖错误 `INCONCLUSIVE`）。
+   - `E0–E4` 裁决器终结多模型简单取并集误杀风暴：探针 `REFUTED` 可直接否决模型误报；两家不同厂商模型在同文件 ±5 行内独立锚定同一缺陷即便措辞不同也达成 `E2` 共识；无佐证的单模型 `E1` `high` 自动降级为待复核，而有锚点的 `critical` 永远阻断。
+3. **支柱三 · 跨提交有状态 Gate 会话、零污染 `--preflight`、按需 `kapi mcp --gate` 与显式 `kapi converge`（`gate_session.py`、`convergence.py`）**：
+   - 仓外 `~/.kapi/gate_sessions.db` 按 Git 血缘追踪跨提交 finding 谱系（绝不污染目标仓 `git status`，只读查询严格 `?mode=ro`），连续跑 `kapi gate` 自动开启整改感知增量复审。
+   - `kapi gate --preflight` 基于隔离临时索引快照校验脏工作区（不碰 `.git/index` 与工作区），永久标死 `merge_eligible=false`。
+   - `kapi mcp --gate` 按需暴露 `kapi_gate_run`（禁止传入任意 `test_cmd`）与 `kapi_gate_status`，同时保持默认 `kapi mcp` 严格 5 工具低上下文税。
+   - `kapi converge --fixer-cmd "..." --max-rounds 2` 在独立隔离分支/worktree 中执行显式有界「验证 → 修复 → 复证」收敛闭环，绝不自动合入或污染当前分支。
+4. **支柱四 · 缺陷自动棘轮化复利飞轮（`ratchet.py`、`kapi checks draft`）**：
+   - `kapi gate` 自动从受信任 `base_sha` 挂载并执行 `.kapi/checks/manifest.toml` 中所有 active 棘轮检查，并锁定 `.kapi/checks/sgconfig.yml`。
+   - `kapi checks draft` 可直接基于 Gate 会话抓到的 `(rejected_sha, fixed_sha)` 血缘一键起草 Red-Before-Green 不变量测试或 `ast-grep` 规则+对照用例；`promote_check` 全面锁死 verdict、零阻断/升级、不可变性与 `>= 12` 位 commit 绑定。
+5. **支柱五 · 风险分级跨模型异构审查面板与 `AgyEngine` 一等只读审稿（`review_panel.py`、`engines.py`）**：
+   - 新增 `AgyEngine`（`agy --mode plan --sandbox --json-schema --print`），与 `CodexEngine`、`ClaudeEngine` 共同构成 `openai` / `anthropic` / `google` 三厂商正交审稿矩阵。
+   - `kapi gate --review codex --panel auto` 在中低风险改动保持单审极速，命中高风险面自动升级为两家真正正交的底层模型家族并行复审（`--panel heterogeneous` 强制双厂商 Fail-Closed）。
+
+```bash
+# 一键零信任验证：0-Token 攻击面图谱 + 高风险自动升级双厂商异构面板 + L2 实证沙箱
+kapi gate --review codex --panel auto --empirical --author-vendor google
+
+# 未提交草稿的零污染预检（不改工作区/索引，永久标记 merge_eligible=false）
+kapi gate --preflight --review codex
+
+# 独立分支显式有界收敛闭环（最多 2 轮，绝不自动合并主分支）
+kapi converge --fixer-cmd "./scripts/fix_from_packet.sh" --max-rounds 2 --review codex --panel auto
+
+# 把 Gate 刚抓到的真实缺陷沉淀为 0-Token 永久机械防线
+kapi checks draft --write
+```
 
 ---
 

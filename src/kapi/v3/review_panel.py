@@ -1,0 +1,357 @@
+"""Risk-Gated Heterogeneous Cross-Model Review Panel (`review_panel.py`).
+
+Beats any single-vendor manual review (`AGY + Codex` or `Orca + Buro`) by combining:
+1. Tier-A Fast Path (`panel_mode="auto"` on `low`/`medium` risk diffs):
+   1 cross-vendor read-only verifier + 0-token `impact_map` (zero extra latency/cost).
+2. Tier-B Heterogeneous Panel (`panel_mode="auto"` on `high` risk diffs, or explicit `panel_mode="heterogeneous"`):
+   2 genuinely orthogonal upstream model families (verified via `router.identities_conflict`,
+   e.g. `codex` [openai] + `claude` [anthropic], or `codex` [openai] + `agy` [google])
+   running in parallel over identical immutable detached checkouts.
+3. Evidence-Adjudicated Synthesis (`adjudicator.adjudicate_findings` with `require_corroboration_for_high=True`):
+   - Anchored `critical` findings ALWAYS block.
+   - `high` findings backed by multi-model consensus (`E2`), `impact_map` corroboration (`E2`),
+     or empirical L2 probe (`E3`) BLOCK.
+   - Single-reviewer uncorroborated `E1` `high` findings are downgraded to non-blocking
+     (`INCONCLUSIVE_SINGLE_REVIEWER`) instead of causing false union-veto storms!
+4. Transparent Degradation: If no second orthogonal verifier binary is available locally,
+   explicitly reports `panel_degraded_reason` and falls back to dual-lens (`deep_review=True`)
+   on the primary verifier instead of silently pretending heterogeneity.
+"""
+
+from __future__ import annotations
+
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+from . import adjudicator as _adjudicator
+from . import readonly_review as _ro_review
+from . import router as _router
+
+
+def _is_profile_runnable(profile: _router.ModelProfile, which_fn: Callable[[str], str | None]) -> bool:
+    if not _ro_review.supports_readonly_review(profile):
+        return False
+    raw_bin = (profile.cli_bin or profile.name).strip()
+    if not raw_bin:
+        return False
+    if "/" in raw_bin:
+        return Path(raw_bin).is_file()
+    return which_fn(raw_bin) is not None
+
+
+def select_panel_verifiers(
+    profiles: dict[str, _router.ModelProfile],
+    *,
+    primary_profile: _router.ModelProfile,
+    generator_identities: list[str] | None = None,
+    panel_mode: str = "auto",
+    risk_level: str = "medium",
+    which_fn: Callable[[str], str | None] = shutil.which,
+    allow_unavailable_for_custom_runner: bool = False,
+) -> dict[str, Any]:
+    """Select 1 (Tier-A) or 2 orthogonal (Tier-B) cross-vendor read-only verifiers."""
+    mode = str(panel_mode or "off").strip().lower()
+    if mode not in ("off", "auto", "heterogeneous"):
+        raise ValueError(f"invalid_panel_mode:{mode!r}")
+
+    want_panel = mode == "heterogeneous" or (mode == "auto" and str(risk_level).lower() == "high")
+    if not want_panel:
+        return {
+            "verifiers": [primary_profile],
+            "panel_mode": mode,
+            "panel_tier": "tier_a_single",
+            "degraded_reason": None,
+            "fallback_deep": False,
+        }
+
+    prim_ident = _router.canonical_profile_identity(primary_profile)
+    # Preferred deterministic order for selecting a second orthogonal premium verifier
+    preferred_order = ("claude", "codex", "agy")
+    ordered_names = [n for n in preferred_order if n in profiles] + [n for n in sorted(profiles) if n not in preferred_order]
+
+    secondary: _router.ModelProfile | None = None
+    for name in ordered_names:
+        cand = profiles[name]
+        if cand.name == primary_profile.name:
+            continue
+        if not _ro_review.supports_readonly_review(cand):
+            continue
+        if _router.identities_conflict(prim_ident, cand):
+            continue
+        if any(_router.identities_conflict(gi, cand) for gi in (generator_identities or ()) if str(gi or "").strip()):
+            continue
+        if not allow_unavailable_for_custom_runner and not _is_profile_runnable(cand, which_fn):
+            continue
+        secondary = cand
+        break
+
+    if secondary is not None:
+        return {
+            "verifiers": [primary_profile, secondary],
+            "panel_mode": mode,
+            "panel_tier": "tier_b_heterogeneous",
+            "degraded_reason": None,
+            "fallback_deep": False,
+        }
+
+    if mode == "heterogeneous":
+        return {
+            "verifiers": [primary_profile],
+            "panel_mode": mode,
+            "panel_tier": "tier_b_unavailable",
+            "degraded_reason": "no_orthogonal_secondary_verifier_available",
+            "fallback_deep": False,
+            "missing_required_panel": True,
+        }
+
+    return {
+        "verifiers": [primary_profile],
+        "panel_mode": mode,
+        "panel_tier": "tier_a_dual_lens_fallback",
+        "degraded_reason": "no_orthogonal_secondary_verifier_available",
+        "fallback_deep": True,
+        "missing_required_panel": False,
+    }
+
+
+def run_review_panel(
+    *,
+    title: str,
+    objective: str,
+    candidates: list[_ro_review.RepoCandidate],
+    profiles: dict[str, _router.ModelProfile],
+    primary_profile: _router.ModelProfile,
+    generator_identities: list[str] | None = None,
+    panel_mode: str = "auto",
+    risk_level: str = "medium",
+    timeout_sec: int = 300,
+    review_runner: Callable[..., str] | None = None,
+    empirical: bool = False,
+    scenario_ids: list[str] | None = None,
+    remediation_context: dict[str, Any] | None = None,
+    reasoning_effort: str = "auto",
+    deep_review: bool = False,
+    impact_map: dict[str, Any] | None = None,
+    intent_brief: dict[str, Any] | None = None,
+    probe_results: dict[str, dict[str, Any]] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> dict[str, Any]:
+    """Execute 1-verifier Tier-A or 2-vendor parallel Tier-B review panel with E0-E4 adjudication."""
+    t0 = time.monotonic()
+    plan = select_panel_verifiers(
+        profiles,
+        primary_profile=primary_profile,
+        generator_identities=generator_identities,
+        panel_mode=panel_mode,
+        risk_level=risk_level,
+        which_fn=which_fn,
+        allow_unavailable_for_custom_runner=review_runner is not None,
+    )
+    verifiers: list[_router.ModelProfile] = list(plan["verifiers"])
+    if plan.get("missing_required_panel"):
+        return {
+            "verdict": "reject",
+            "infra_blocked": True,
+            "summary": "Explicit heterogeneous panel requires 2 orthogonal model families, but no secondary verifier is available.",
+            "blocking": [],
+            "non_blocking": [],
+            "noise": [],
+            "escalation_findings": [],
+            "mutated_repos": [],
+            "rejection_reason": "review_panel_missing_orthogonal_verifier",
+            "verifier_profile": primary_profile.name,
+            "verifier_vendor": primary_profile.vendor,
+            "panel_mode": plan["panel_mode"],
+            "panel_tier": plan["panel_tier"],
+            "panel_verifiers": [primary_profile.name],
+            "panel_vendors": [_router.canonical_profile_identity(primary_profile)],
+            "panel_degraded_reason": plan["degraded_reason"],
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "candidate_commits": {c.repo_key: c.candidate_sha for c in candidates},
+        }
+    eff_deep = bool(deep_review or plan["fallback_deep"])
+
+    if len(verifiers) == 1:
+        rr = _ro_review.run_readonly_review(
+            title=title,
+            objective=objective,
+            candidates=candidates,
+            verifier_profile=verifiers[0],
+            generator_identities=generator_identities,
+            timeout_sec=timeout_sec,
+            review_runner=review_runner,
+            empirical=empirical,
+            scenario_ids=scenario_ids,
+            remediation_context=remediation_context,
+            reasoning_effort=reasoning_effort,
+            deep_review=eff_deep,
+            impact_map=impact_map,
+            intent_brief=intent_brief,
+            probe_results=probe_results,
+            require_corroboration_for_high=False,
+        )
+        out = rr.to_dict()
+        out.update(
+            {
+                "panel_mode": plan["panel_mode"],
+                "panel_tier": plan["panel_tier"],
+                "panel_verifiers": [verifiers[0].name],
+                "panel_vendors": [_router.canonical_profile_identity(verifiers[0])],
+                "panel_degraded_reason": plan["degraded_reason"],
+            }
+        )
+        return out
+
+    # Parallel Tier-B heterogeneous execution across 2 genuinely orthogonal model families
+    def _run_member(vp: _router.ModelProfile) -> _ro_review.ReadonlyReviewResult:
+        return _ro_review.run_readonly_review(
+            title=title,
+            objective=objective,
+            candidates=candidates,
+            verifier_profile=vp,
+            generator_identities=generator_identities,
+            timeout_sec=timeout_sec,
+            review_runner=review_runner,
+            empirical=empirical,
+            scenario_ids=scenario_ids,
+            remediation_context=remediation_context,
+            reasoning_effort=reasoning_effort,
+            deep_review=deep_review,
+            impact_map=impact_map,
+            intent_brief=intent_brief,
+            probe_results=None,
+            require_corroboration_for_high=False,
+        )
+
+    results: list[_ro_review.ReadonlyReviewResult] = []
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=len(verifiers)) as pool:
+        futs = [(vp, pool.submit(_run_member, vp)) for vp in verifiers]
+        for vp, fut in futs:
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                errors.append(f"{vp.name}:{exc}")
+
+    if not results:
+        raise _ro_review.ReadonlyReviewError(f"review_panel_all_verifiers_failed:{'; '.join(errors)}")
+
+    # P1-03 & Buro P1-6: On ANY escalated Tier-B panel (`heterogeneous` OR `auto` high-risk),
+    # a partial verifier failure MUST fail closed rather than silently approving below the dual-lens floor!
+    if errors:
+        rej_code = (
+            "review_panel_incomplete_heterogeneous"
+            if plan["panel_mode"] == "heterogeneous"
+            else "review_panel_partial_failure"
+        )
+        return {
+            "verdict": "reject",
+            "infra_blocked": True,
+            "summary": f"Tier-B heterogeneous panel incomplete ({len(results)}/{len(verifiers)} completed): {'; '.join(errors)}",
+            "blocking": [b for r in results for b in r.blocking],
+            "non_blocking": [nb for r in results for nb in r.non_blocking],
+            "noise": [n for r in results for n in r.noise],
+            "escalation_findings": [e for r in results for e in r.escalation_findings],
+            "mutated_repos": sorted({m for r in results for m in r.mutated_repos}),
+            "rejection_reason": rej_code,
+            "verifier_profile": "+".join(r.verifier_profile for r in results),
+            "verifier_vendor": "+".join(r.verifier_vendor for r in results),
+            "panel_mode": plan["panel_mode"],
+            "panel_tier": "tier_b_incomplete_failed_closed",
+            "panel_verifiers": [r.verifier_profile for r in results],
+            "panel_vendors": sorted({r.verifier_vendor for r in results}),
+            "panel_degraded_reason": "; ".join(errors),
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "candidate_commits": results[0].candidate_commits,
+        }
+
+    # Fail closed immediately if ANY verifier mutated a checkout
+    mutated = sorted({m for r in results for m in r.mutated_repos})
+    if mutated:
+        return {
+            "verdict": "reject",
+            "summary": f"Panel checkout mutated: {', '.join(mutated)}",
+            "blocking": [],
+            "non_blocking": [],
+            "noise": [],
+            "escalation_findings": [],
+            "mutated_repos": mutated,
+            "rejection_reason": "readonly_review_checkout_mutated",
+            "verifier_profile": "+".join(r.verifier_profile for r in results),
+            "verifier_vendor": "+".join(r.verifier_vendor for r in results),
+            "panel_mode": plan["panel_mode"],
+            "panel_tier": plan["panel_tier"],
+            "panel_verifiers": [r.verifier_profile for r in results],
+            "panel_vendors": sorted({_router.canonical_profile_identity(vp) for vp in verifiers}),
+            "panel_degraded_reason": "; ".join(errors) if errors else None,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "candidate_commits": results[0].candidate_commits,
+        }
+
+    reviewer_buckets = [
+        {
+            "reviewer": r.verifier_profile,
+            "vendor": r.verifier_vendor,
+            "blocking": r.blocking,
+            "non_blocking": r.non_blocking,
+            "noise": r.noise,
+            "escalation": r.escalation_findings,
+        }
+        for r in results
+    ]
+    adj = _adjudicator.adjudicate_findings(
+        reviewer_buckets,
+        impact_map=impact_map,
+        probe_results=probe_results,
+        require_corroboration_for_high=(len(results) >= 2),
+    )
+
+    final_verdict = str(adj["verdict"])
+    final_rej = adj["rejection_reason"]
+    # P1-02: Preserve explicit unexplained rejection across BOTH lens and panel aggregation stages!
+    has_any_unexplained = any(
+        bool(getattr(r, "has_unexplained_reject", False))
+        or (r.verdict != "approve" and not r.blocking and not r.escalation_findings)
+        for r in results
+    )
+    if final_verdict == "approve" and has_any_unexplained:
+        final_verdict = "reject"
+        final_rej = "readonly_review_rejected"
+
+    return {
+        "verdict": final_verdict,
+        "summary": " | ".join(f"[{r.verifier_profile}] {r.summary}" for r in results),
+        "blocking": adj["blocking"],
+        "non_blocking": adj["non_blocking"],
+        "noise": adj["noise"],
+        "escalation_findings": adj["escalation_findings"],
+        "mutated_repos": [],
+        "rejection_reason": final_rej,
+        "verifier_profile": "+".join(r.verifier_profile for r in results),
+        "verifier_vendor": "+".join(r.verifier_vendor for r in results),
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+        "candidate_commits": results[0].candidate_commits,
+        "reasoning_effort": results[0].reasoning_effort,
+        "high_risk_files": results[0].high_risk_files,
+        "lenses_run": sorted({ln for r in results for ln in r.lenses_run}),
+        "disputed_downgraded_count": int(adj.get("disputed_downgraded_count") or 0),
+        "refuted_count": int(adj.get("refuted_count") or 0),
+        "panel_mode": plan["panel_mode"],
+        "panel_tier": plan["panel_tier"] if not errors else "tier_a_partial_panel_fallback",
+        "panel_verifiers": [r.verifier_profile for r in results],
+        "panel_vendors": sorted({r.verifier_vendor for r in results}),
+        "panel_degraded_reason": "; ".join(errors) if errors else plan["degraded_reason"],
+        "per_verifier": [
+            {
+                "verifier_profile": r.verifier_profile,
+                "verifier_vendor": r.verifier_vendor,
+                "verdict": r.verdict,
+                "blocking_count": len(r.blocking),
+                "duration_ms": r.duration_ms,
+            }
+            for r in results
+        ],
+    }

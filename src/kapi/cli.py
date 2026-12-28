@@ -349,6 +349,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chk_audit.add_argument("--repo", default=None)
     p_chk_audit.set_defaults(handler=_make_handler("ratchet", "cli_audit"), _cmd_path="checks audit")
 
+    p_chk_draft = sub_checks.add_parser("draft", help="从已证实的 Gate 阻塞缺陷自动起草 Red-Before-Green 棘轮检查")
+    p_chk_draft.add_argument("--repo", default=None)
+    p_chk_draft.add_argument("--session-id", dest="session_id", default=None, help="Gate session ID（默认取当前仓库最新会话）")
+    p_chk_draft.add_argument("--finding-id", dest="finding_id", default=None, help="指定要棘轮化的 finding_id")
+    p_chk_draft.add_argument("--finding-json", dest="finding_json", default=None, help="可选外部 finding JSON 文件路径")
+    p_chk_draft.add_argument("--base", default=None, help="失败 commit SHA（默认取 Gate 会话 rejected_sha）")
+    p_chk_draft.add_argument("--head", default=None, help="修复 commit SHA（默认取 Gate 会话 fixed_sha）")
+    p_chk_draft.add_argument("--id", dest="check_id", default=None, help="自定义 check_id")
+    p_chk_draft.add_argument("--write", action="store_true", help="将脚手架文件写入磁盘（默认仅预览）")
+    p_chk_draft.add_argument("--overwrite", action="store_true", help="允许覆盖已有草稿文件")
+    p_chk_draft.set_defaults(handler=_make_handler("ratchet", "cli_draft"), _cmd_path="checks draft")
+
     # ===== Kapi 3.0 =====
     from .v3.cli_v3 import register_v3_parsers
 

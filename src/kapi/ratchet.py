@@ -683,6 +683,51 @@ def promote_check(
             raise RatchetError("prove_receipt_digest_mismatch")
 
         review_data = json.loads(Path(review_path).read_text(encoding="utf-8"))
+        if not isinstance(review_data, dict):
+            raise RatchetError("review_invalid_object")
+        if review_data.get("mutated_repos"):
+            raise RatchetError("review_checkout_mutated")
+        raw_verdict = str(review_data.get("verdict") or "").strip().lower()
+        # P1-12: Accept both "approve" and documented advisory-only "passed-with-advisory" (src/kapi/review.py:135)
+        if raw_verdict not in ("approve", "passed-with-advisory"):
+            raise RatchetError(f"review_verdict_not_approve:{raw_verdict or 'missing'}")
+        cand_commits = review_data.get("candidate_commits")
+        if isinstance(cand_commits, dict) and cand_commits:
+            receipt_head = str(receipt.get("head_sha") or "").strip().lower()
+            if receipt_head:
+                matched_commit = False
+                for sha in cand_commits.values():
+                    sha_s = str(sha or "").strip().lower()
+                    # Require >=12 hex chars AND compare entire shorter SHA against longer SHA!
+                    if (
+                        len(sha_s) >= 12
+                        and len(receipt_head) >= 12
+                        and all(c in "0123456789abcdef" for c in sha_s)
+                        and all(c in "0123456789abcdef" for c in receipt_head)
+                    ):
+                        shorter, longer = (sha_s, receipt_head) if len(sha_s) <= len(receipt_head) else (receipt_head, sha_s)
+                        if longer.startswith(shorter):
+                            matched_commit = True
+                            break
+                if not matched_commit:
+                    raise RatchetError("review_commit_mismatch")
+        if review_data.get("escalation_findings"):
+            raise RatchetError("review_has_escalation_findings")
+        # Catch ReadonlyReviewResult.to_dict()["blocking"] AND any high/critical finding unless explicitly `in_scope is False`
+        raw_blocking = review_data.get("blocking")
+        if (isinstance(raw_blocking, list) and len(raw_blocking) > 0) or (
+            isinstance(raw_blocking, int) and not isinstance(raw_blocking, bool) and raw_blocking > 0
+        ):
+            raise RatchetError("review_not_approved:readonly_blocking_present")
+        for f_item in review_data.get("findings") or ():
+            if isinstance(f_item, dict):
+                scope_val = f_item.get("in_scope")
+                if scope_val is False:
+                    continue
+                f_sev = str(f_item.get("severity") or "").strip().lower()
+                f_dt = str(f_item.get("defect_type") or "").strip().lower()
+                if f_sev in ("critical", "high") and f_dt not in ("style", "noise"):
+                    raise RatchetError(f"review_not_approved:unscoped_{f_sev}_finding")
         parsed_review = _review.parse_review(review_data)
         if parsed_review["blocking"] != 0:
             raise RatchetError(f"review_not_approved:blocking={parsed_review['blocking']}")
@@ -1072,6 +1117,174 @@ def cli_retire(args) -> None:
         })
     except Exception as exc:
         _io.emit_error("checks_retire_failed", str(exc), exit_code=1)
+        return
+    _io.emit(out)
+
+
+def _slugify_check_id(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (raw or "").lower()).strip("-")
+    slug = slug[:48].strip("-") or "defect-invariant"
+    if not slug[0].isalnum():
+        slug = f"r-{slug}"
+    return slug
+
+
+def draft_check_from_finding(
+    repo_root: Path,
+    *,
+    finding: dict[str, Any],
+    rejected_sha: str,
+    fixed_sha: str,
+    check_id: str | None = None,
+    write: bool = False,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Scaffold a Red-Before-Green provable Ratchet check from a confirmed blocking finding.
+
+    Uses `(rejected_sha, fixed_sha)` so `kapi checks prove` can mechanically verify:
+    1. RED on `rejected_sha` (fails with `AssertionError` / rule hit),
+    2. GREEN 3x consecutively on `fixed_sha`.
+    """
+    repo = Path(repo_root).resolve()
+    proposal = finding.get("check_proposal") if isinstance(finding.get("check_proposal"), dict) else {}
+    engine_raw = str(proposal.get("engine") or "invariant-test").strip().lower()
+    engine = engine_raw if engine_raw in VALID_ENGINES else "invariant-test"
+    layer_raw = str(proposal.get("layer") or "L3").strip().upper()
+    layer = layer_raw if layer_raw in VALID_LAYERS else "L3"
+
+    raw_title = str(proposal.get("title") or finding.get("defect_type") or "defect-invariant")
+    cid = _validate_check_id(check_id or _slugify_check_id(f"ratchet-{raw_title}"))
+    py_slug = cid.replace("-", "_")
+    target_file = str(finding.get("file") or "")
+    target_line = int(finding.get("line") or 1)
+    issue_txt = str(finding.get("issue") or "Regression invariant from confirmed finding").strip()
+    fix_txt = str(finding.get("fix") or "").strip()
+    rule_hint = str(proposal.get("rule_hint") or issue_txt).strip()
+
+    extra_files: list[tuple[str, str]] = []
+    if engine == "ast-grep":
+        rel_path = f".kapi/checks/rules/{cid}.yml"
+        content = (
+            f"id: {cid}\n"
+            f"language: Python\n"
+            f"severity: error\n"
+            f"message: {json.dumps(issue_txt, ensure_ascii=False)}\n"
+            f"# Origin: {target_file}:{target_line}\n"
+            f"# Hint: {rule_hint}\n"
+            f"rule:\n"
+            f"  pattern: $TODO_PATTERN\n"
+        )
+        # P1-11: Always pair ast-grep rules with mandatory valid/invalid test fixture!
+        fixture_rel = f".kapi/checks/tests/{cid}-test.yml"
+        fixture_content = (
+            f"id: {cid}\n"
+            "valid:\n"
+            "  - \"# Replace with compliant code sample\"\n"
+            "invalid:\n"
+            "  - \"# Replace with violating code sample from rejected_sha\"\n"
+        )
+        extra_files.append((fixture_rel, fixture_content))
+        prove_cmd = ["sg", "scan", "-c", SGCONFIG_REL, "--rule", rel_path, "--json"]
+    else:
+        rel_path = f"tests/invariants/test_{py_slug}.py"
+        content = (
+            f'"""Auto-drafted Kapi Ratchet Invariant: {cid}.\n\n'
+            f"Origin Finding: {finding.get('finding_id', '')} ({target_file}:{target_line})\n"
+            f"Issue: {issue_txt}\n"
+            f"Fix: {fix_txt}\n"
+            f"Hint: {rule_hint}\n"
+            f"Proven Pair: rejected={rejected_sha[:12]} -> fixed={fixed_sha[:12]}\n"
+            '"""\n\n'
+            "from __future__ import annotations\n\n"
+            "from pathlib import Path\n\n\n"
+            f"def test_{py_slug}_invariant() -> None:\n"
+            f"    target = Path({json.dumps(target_file)})\n"
+            f"    assert target.is_file(), f'Expected target file {{target}} to exist'\n"
+            "    # Replace this assertion with the minimal invariant that FAILS on rejected_sha\n"
+            "    # and PASSES on fixed_sha, then commit this file and run `kapi checks prove`.\n"
+            "    raise AssertionError('Replace placeholder with failing-on-rejected_sha invariant')\n"
+        )
+        prove_cmd = ["uv", "run", "pytest", "-q", rel_path]
+
+    all_draft_files: list[tuple[str, str]] = [(_clean_check_rel_path(rel_path), content)]
+    for ef_rel, ef_body in extra_files:
+        all_draft_files.append((_clean_check_rel_path(ef_rel), ef_body))
+    norm_rel = all_draft_files[0][0]
+    drafted_paths = [p for p, _ in all_draft_files]
+    written = False
+    if write:
+        for fp, _ in all_draft_files:
+            out_p = _ensure_no_symlink_under(repo, fp)
+            if out_p.exists() and not overwrite:
+                raise RatchetError(f"draft_file_already_exists:{fp}")
+        for fp, body in all_draft_files:
+            out_p = _ensure_no_symlink_under(repo, fp)
+            _atomic_write_text(out_p, body)
+        written = True
+
+    # P1-11: Point `--head` at `HEAD` (commit containing the completed check file),
+    # while keeping `origin_fixed_sha` as provenance!
+    prove_cli = (
+        f"kapi checks prove --base {rejected_sha} --head HEAD "
+        f"--id {cid} --files {','.join(drafted_paths)} --engine {engine} --layer {layer} "
+        f"--command-json {json.dumps(json.dumps(prove_cmd))} "
+        f"--receipt-out .kapi/checks/{cid}.prove-receipt.json"
+    )
+    return {
+        "ok": True,
+        "check_id": cid,
+        "layer": layer,
+        "engine": engine,
+        "file": norm_rel,
+        "files": drafted_paths,
+        "written": written,
+        "rejected_sha": rejected_sha,
+        "fixed_sha": fixed_sha,
+        "origin_fixed_sha": fixed_sha,
+        "origin_finding": str(finding.get("finding_id") or ""),
+        "command": prove_cmd,
+        "prove_cli": prove_cli,
+        "content": content,
+        **({"extra_files": {fp: body for fp, body in all_draft_files[1:]}} if len(all_draft_files) > 1 else {}),
+    }
+
+
+def cli_draft(args) -> None:
+    from . import _io
+    from .v3 import gate_session as _gate_session
+
+    try:
+        repo = _resolve_repo_for_cli(args)
+        finding: dict[str, Any]
+        rejected_sha = str(getattr(args, "base", None) or "").strip()
+        fixed_sha = str(getattr(args, "head", None) or "").strip()
+        if getattr(args, "finding_json", None):
+            finding = json.loads(Path(args.finding_json).read_text(encoding="utf-8"))
+            if not rejected_sha or not fixed_sha:
+                raise RatchetError("draft_requires_base_and_head_with_finding_json")
+        else:
+            pair = _gate_session.find_ratchet_candidate_pair(
+                repo_root=repo,
+                session_id=getattr(args, "session_id", None),
+                finding_id=getattr(args, "finding_id", None),
+            )
+            if pair is None:
+                raise RatchetError("no_gate_rejected_to_fixed_pair_found")
+            finding = dict(pair["finding"])
+            rejected_sha = rejected_sha or str(pair["rejected_sha"])
+            fixed_sha = fixed_sha or str(pair["fixed_sha"])
+
+        out = draft_check_from_finding(
+            repo,
+            finding=finding,
+            rejected_sha=rejected_sha,
+            fixed_sha=fixed_sha,
+            check_id=getattr(args, "check_id", None),
+            write=bool(getattr(args, "write", False)),
+            overwrite=bool(getattr(args, "overwrite", False)),
+        )
+    except Exception as exc:
+        _io.emit_error("checks_draft_failed", str(exc), exit_code=1)
         return
     _io.emit(out)
 

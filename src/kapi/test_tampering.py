@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -143,9 +144,66 @@ def _git_show(repo_root: Path, ref: str, path: str) -> str:
 # ============================================================
 
 
+_NON_PY_JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$", re.IGNORECASE)
+_NON_PY_GO_TEST_RE = re.compile(r"_test\.go$", re.IGNORECASE)
+_JS_TEST_DEF_RE = re.compile(r"""(?m)^\s*(?:it|test)\s*(?:\.(?:only|skip|todo))?\s*\(\s*(['"`])(.+?)\1""")
+_JS_SKIP_RE = re.compile(r"""\b(?:(?:it|test|describe)\.skip|xit|xtest|xdescribe)\s*\(""")
+_JS_ONLY_RE = re.compile(r"""\b(?:(?:it|test|describe)\.only|fit|fdescribe)\s*\(""")
+_JS_ASSERT_RE = re.compile(r"""\b(?:expect|assert)\s*[.(]""")
+_GO_TEST_DEF_RE = re.compile(r"(?m)^\s*func\s+(Test[A-Za-z0-9_]+)\s*\(")
+_GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
+_GO_ASSERT_RE = re.compile(r"\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|require\.|assert\.)")
+
+
 def is_scanned_path(path: str) -> bool:
     """(a) 命中 ``_TEST_PATH_RE`` 且 (b) 扩展名为 ``.py``，二者同时满足。"""
     return bool(_TEST_PATH_RE.search(path)) and path.endswith(".py")
+
+
+def is_non_python_test_path(path: str) -> bool:
+    """Detect JS/TS (`*.test|spec.{ts,tsx,js,jsx}`) and Go (`*_test.go`) test files."""
+    return bool(_NON_PY_JS_TEST_RE.search(path) or _NON_PY_GO_TEST_RE.search(path))
+
+
+def _detect_non_python_signals(
+    path: str, status: str, old_text: str, new_text: str | None
+) -> list[tuple[str, str]]:
+    """Deterministic test-weakening signals for JS/TS and Go test files."""
+    out: list[tuple[str, str]] = []
+    is_go = bool(_NON_PY_GO_TEST_RE.search(path))
+    if is_go:
+        old_names = _GO_TEST_DEF_RE.findall(old_text)
+        if status == "D" or new_text is None:
+            for name in old_names or ["<file>"]:
+                out.append((name, SIGNAL_IDENTIFIER_VANISHED))
+            return out
+        new_names = set(_GO_TEST_DEF_RE.findall(new_text))
+        for name in old_names:
+            if name not in new_names:
+                out.append((name, SIGNAL_IDENTIFIER_VANISHED))
+        if len(_GO_SKIP_RE.findall(new_text)) > len(_GO_SKIP_RE.findall(old_text)):
+            out.append(("<file>", SIGNAL_SKIP_ADDED))
+        if len(_GO_ASSERT_RE.findall(new_text)) < len(_GO_ASSERT_RE.findall(old_text)):
+            out.append(("<file>", SIGNAL_ASSERT_DECREASED))
+        return out
+
+    # JS / TS
+    old_names = [m[1].strip() for m in _JS_TEST_DEF_RE.findall(old_text)]
+    if status == "D" or new_text is None:
+        for name in old_names or ["<file>"]:
+            out.append((name, SIGNAL_IDENTIFIER_VANISHED))
+        return out
+    new_names = {m[1].strip() for m in _JS_TEST_DEF_RE.findall(new_text)}
+    for name in old_names:
+        if name not in new_names:
+            out.append((name, SIGNAL_IDENTIFIER_VANISHED))
+    if len(_JS_SKIP_RE.findall(new_text)) > len(_JS_SKIP_RE.findall(old_text)):
+        out.append(("<file>", SIGNAL_SKIP_ADDED))
+    if len(_JS_ONLY_RE.findall(new_text)) > len(_JS_ONLY_RE.findall(old_text)):
+        out.append(("<file>", SIGNAL_SKIP_ADDED))
+    if len(_JS_ASSERT_RE.findall(new_text)) < len(_JS_ASSERT_RE.findall(old_text)):
+        out.append(("<file>", SIGNAL_ASSERT_DECREASED))
+    return out
 
 
 # ============================================================
@@ -298,6 +356,13 @@ def detect_candidates(repo_root: Path, base_ref: str, commit_ref: str) -> list[d
         agg.setdefault((path, qid), set()).add(signal)
 
     for status, path in changed:
+        if is_non_python_test_path(path):
+            old_text = "" if status == "A" else _git_show(repo_root, base_ref, path)
+            new_text = None if status == "D" else _git_show(repo_root, commit_ref, path)
+            for qid, sig in _detect_non_python_signals(path, status, old_text, new_text):
+                add(path, qid, sig)
+            continue
+
         if not is_scanned_path(path):
             continue
 

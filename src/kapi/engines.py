@@ -53,6 +53,7 @@ class ReviewRunInputs:
     extra_dirs: tuple[Path, ...] = ()
     readonly: bool = False
     empirical_scratch: Path | None = None
+    readonly_runtime: dict[str, object] | None = None
 
 
 class ReviewEngine(ABC):
@@ -138,6 +139,7 @@ def _scrubbed_review_env(
     engine_name: str,
     *,
     empirical_scratch: Path | None = None,
+    readonly_runtime: dict[str, object] | None = None,
 ) -> dict[str, str]:
     """Minimal scrubbed env for review/verifier engines (no KAPI_* or unrelated host secrets)."""
     safe_keys = (
@@ -163,17 +165,35 @@ def _scrubbed_review_env(
         "GOMODCACHE",
         "XDG_CACHE_HOME",
     )
-    engine_keys = (
-        ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME")
-        if engine_name == "codex"
-        else ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR")
-    )
+    if engine_name == "codex":
+        engine_keys: tuple[str, ...] = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME")
+    elif engine_name == "agy":
+        engine_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_HOME")
+    else:
+        engine_keys = ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR")
     env = {k: os.environ[k] for k in (*safe_keys, *engine_keys) if k in os.environ}
     env["KAPI_INTERNAL_SUBPROCESS"] = "verifier"
     if empirical_scratch is not None:
         es = str(empirical_scratch.resolve())
         env["KAPI_VERIFIER_SCRATCH_DIR"] = es
         env["TMPDIR"] = es
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if isinstance(readonly_runtime, dict):
+            py_parts: list[str] = []
+            co = str(readonly_runtime.get("checkout_dir") or "").strip()
+            if co:
+                src_d = Path(co) / "src"
+                if src_d.is_dir():
+                    py_parts.append(str(src_d))
+                py_parts.append(co)
+            sp = str(readonly_runtime.get("python_site_packages") or "").strip()
+            if sp:
+                py_parts.append(sp)
+            if py_parts:
+                env["PYTHONPATH"] = os.pathsep.join(py_parts)
+            np = str(readonly_runtime.get("node_path") or "").strip()
+            if np:
+                env["NODE_PATH"] = np
     return env
 
 
@@ -234,7 +254,11 @@ class CodexEngine(ReviewEngine):
         inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
         inputs.events_out.parent.mkdir(parents=True, exist_ok=True)
         stdin_text = inputs.focus_text + _CODEX_LOOP_GUARD
-        run_env = _scrubbed_review_env("codex", empirical_scratch=empirical_scratch)
+        run_env = _scrubbed_review_env(
+            "codex",
+            empirical_scratch=empirical_scratch,
+            readonly_runtime=inputs.readonly_runtime,
+        )
         with inputs.events_out.open("wb") as ev:
             proc = subprocess.run(
                 cmd,
@@ -375,6 +399,98 @@ class ClaudeEngine(ReviewEngine):
                 "```\n" + schema_text.strip() + "\n```\n"
             )
         return focus_text + schema_block + _CLAUDE_OUTPUT_HINT
+
+
+# ============================================================
+# Antigravity (agy) Read-Only Verifier Engine
+# ============================================================
+
+
+class AgyEngine(ReviewEngine):
+    """``agy --mode plan --sandbox --print`` read-only verifier engine (Google Gemini family)."""
+
+    name = "agy"
+
+    def __init__(
+        self,
+        agy_bin: str,
+        *,
+        model: str | None = None,
+        reasoning_effort: str = "medium",
+    ):
+        self.agy_bin = agy_bin
+        self.model = model
+        self.reasoning_effort = reasoning_effort
+
+    def run(self, inputs: ReviewRunInputs) -> int:
+        prompt = ClaudeEngine._compose_prompt(inputs.focus_text, inputs.schema_path)
+        effort = self.reasoning_effort if self.reasoning_effort in ("low", "medium", "high") else "medium"
+        cmd: list[str] = [
+            str(inputs.portable_timeout),
+            str(inputs.timeout_sec),
+            self.agy_bin,
+            "--mode",
+            "plan",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--effort",
+            effort,
+            "--output-format",
+            "text",
+            "--json-schema",
+            str(inputs.schema_path),
+        ]
+        if self.model:
+            cmd += ["--model", self.model]
+        for extra_dir in inputs.extra_dirs:
+            cmd += ["--add-dir", str(extra_dir)]
+        cmd.append("--print")
+
+        inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
+        inputs.events_out.parent.mkdir(parents=True, exist_ok=True)
+        empirical_scratch = inputs.empirical_scratch.resolve() if inputs.empirical_scratch is not None else None
+        run_env = _scrubbed_review_env(
+            "agy",
+            empirical_scratch=empirical_scratch,
+            readonly_runtime=inputs.readonly_runtime,
+        )
+
+        with inputs.events_out.open("wb") as ev:
+            ev.write(b"# agy --mode plan --print invocation\n")
+            ev.write(("# cmd: " + " ".join(cmd) + "\n").encode("utf-8"))
+            ev.flush()
+            proc = subprocess.run(
+                cmd,
+                cwd=str(inputs.repo_root),
+                input=prompt.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=ev,
+                env=run_env,
+                check=False,
+            )
+            stdout_bytes = proc.stdout or b""
+            ev.write(stdout_bytes)
+
+        if proc.returncode != 0:
+            return proc.returncode
+
+        text = stdout_bytes.decode("utf-8", errors="replace")
+        block = extract_json_object(text)
+        if block is None:
+            with inputs.events_out.open("ab") as ev:
+                ev.write(b"\n# ERROR: failed to extract JSON object from agy stdout\n")
+            return CLAUDE_JSON_EXTRACT_FAILED_RC
+        try:
+            parsed = json.loads(block)
+        except json.JSONDecodeError as exc:
+            with inputs.events_out.open("ab") as ev:
+                ev.write(f"\n# ERROR: json.loads failed on agy block: {exc}\n".encode("utf-8"))
+            return CLAUDE_JSON_EXTRACT_FAILED_RC
+        inputs.review_out.write_text(
+            json.dumps(parsed, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return 0
 
 
 # ============================================================

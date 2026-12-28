@@ -625,25 +625,57 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_tr.add_argument("--request-id", default=None)
     p_tr.set_defaults(handler=cmd_task_add_remediation, _cmd_path="task add-remediation")
 
-    # ===== gate (One-Shot Zero-Trust Fast-Track Gate, v2.3.0) =====
-    p_gate = sub.add_parser("gate", help="One-shot zero-trust verification on current branch (clean checkout Oracle + anti-tamper + optional cross-vendor review)")
+    # ===== gate (One-Shot Zero-Trust Fast-Track Gate, v2.3.0 → v3.0.0) =====
+    p_gate = sub.add_parser("gate", help="One-shot zero-trust verification on current branch (clean checkout Oracle + anti-tamper + impact map + optional cross-vendor/panel review)")
     p_gate.add_argument("--repo", default=".", help="Repository path (default: cwd)")
     p_gate.add_argument("--base", dest="base_ref", default=None, help="Base commit/branch for diff & anti-tamper check (default: merge-base with main)")
     p_gate.add_argument("--verify-config", default=None, help="Repo-relative path to `.kapi/verify.toml`")
     p_gate.add_argument("--test-cmd", default=None, help="Fallback verification command")
     p_gate.add_argument("--auto-deps", action="store_true", help="Auto-enable isolated CoW dep cache for JS/TS lockfiles")
-    p_gate.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude"], default="off",
-                        help="Optional cross-vendor read-only review on clean checkout (off|codex|claude)")
+    p_gate.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude", "agy"], default="off",
+                        help="Optional cross-vendor read-only review on clean checkout (off|codex|claude|agy)")
+    p_gate.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default="off",
+                        help="Risk-gated heterogeneous cross-model review panel (off|auto|heterogeneous; auto escalates to 2 orthogonal model families on high-risk diffs)")
     p_gate.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto",
                         help="Reasoning effort for cross-vendor reviewer (auto escalates to high on high-risk security/storage/auth diffs)")
     p_gate.add_argument("--deep", dest="deep_review", action="store_true",
                         help="Run parallel dual-lens read-only review (correctness + adversarial security/fail-open/sibling sweep)")
+    p_gate.add_argument("--empirical", action="store_true",
+                        help="Enable L2 empirical verification scratchpad with shared read-only runtime for Codex reviewer")
+    p_gate.add_argument("--preflight", action="store_true",
+                        help="Non-mutating advisory verification on dirty working tree (ephemeral snapshot; permanently stamped merge_eligible=false)")
+    p_gate.add_argument("--intent", dest="intent_text", default=None, help="Short authoritative acceptance intent brief")
+    p_gate.add_argument("--intent-file", dest="intent_file", default=None, help="Path to markdown/text intent or acceptance brief file")
+    p_gate.add_argument("--spec", dest="spec_change", default=None, help="OpenSpec change ID under openspec/changes/<id>/")
     p_gate.add_argument("--no-auto-changed-tests", dest="no_auto_changed_tests", action="store_true",
-                        help="Disable automatic clean-checkout execution of newly added/modified pytest files omitted from narrowed verify.toml")
+                        help="Disable automatic clean-checkout execution of newly added/modified test files omitted from narrowed verify.toml")
     p_gate.add_argument("--author-vendor", default=None, help="Author vendor name (enforces cross-vendor orthogonality when --review is enabled)")
     p_gate.add_argument("--protected-path", action="append", default=[], help="Extra protected path(s) that must not be modified in base..HEAD")
     p_gate.add_argument("--allow-kapi-source-edits", action="store_true", help="Allow edits to src/kapi/**")
     p_gate.set_defaults(handler=cmd_gate, _cmd_path="gate")
+
+    # ===== converge (Explicit Bounded Verify -> Fix -> Re-Verify Loop, v3.0.0) =====
+    p_conv = sub.add_parser("converge", help="Explicit bounded verify -> fix -> re-verify convergence loop in an isolated branch/worktree (never auto-merges)")
+    p_conv.add_argument("--repo", default=".", help="Repository path (default: cwd)")
+    p_conv.add_argument("--base", dest="base_ref", default=None, help="Base commit/branch for verification")
+    p_conv.add_argument("--fixer-cmd", dest="fixer_cmd", required=True, help="Shell command invoked on each remediation round with KAPI_REMEDIATION_FILE env var")
+    p_conv.add_argument("--max-rounds", dest="max_rounds", type=int, default=2, help="Maximum bounded remediation rounds (default: 2, hard cap: 3)")
+    p_conv.add_argument("--verify-config", default=None, help="Repo-relative path to `.kapi/verify.toml`")
+    p_conv.add_argument("--test-cmd", default=None, help="Fallback verification command")
+    p_conv.add_argument("--auto-deps", action="store_true")
+    p_conv.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude", "agy"], default="off")
+    p_conv.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default="off")
+    p_conv.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto")
+    p_conv.add_argument("--deep", dest="deep_review", action="store_true")
+    p_conv.add_argument("--empirical", action="store_true")
+    p_conv.add_argument("--intent", dest="intent_text", default=None)
+    p_conv.add_argument("--intent-file", dest="intent_file", default=None)
+    p_conv.add_argument("--spec", dest="spec_change", default=None)
+    p_conv.add_argument("--author-vendor", default=None)
+    p_conv.add_argument("--protected-path", action="append", default=[])
+    p_conv.add_argument("--allow-kapi-source-edits", action="store_true")
+    p_conv.add_argument("--keep-worktree", action="store_true", help="Keep isolated convergence worktree on disk after completion")
+    p_conv.set_defaults(handler=cmd_converge, _cmd_path="converge")
 
     # ===== gc (Safe Systemic Garbage Collection, v2.2.0) =====
     p_gc_cmd = sub.add_parser("gc", help="Safely inspect or reclaim stale Kapi worktrees, scratch files, and tmp DBs (dry-run by default)")
@@ -809,6 +841,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_mcp.add_argument("--readonly", action="store_true", help="Strict zero-write read-only MCP mode (lists advisories only; forbids all SQLite writes)")
     p_mcp.add_argument("--advisor", action="store_true", help="Scoped Layer-5 advisor MCP mode (read + kapi_goal_advise write with pinned source; forbids kapi_task_submit)")
     p_mcp.add_argument("--advisor-source", default=None, help="Pinned advisory source identity in --advisor mode (default: advisor-mcp)")
+    p_mcp.add_argument("--gate", action="store_true", help="Opt-in expose `kapi_gate_run` and `kapi_gate_status` MCP tools (default server stays at 5 core tools)")
     p_mcp.set_defaults(handler=cmd_mcp, _cmd_path="mcp")
 
 
@@ -2052,18 +2085,57 @@ def cmd_gate(args: argparse.Namespace) -> None:
             test_cmd=args.test_cmd,
             auto_deps=bool(args.auto_deps),
             review_engine=str(args.review_engine or "off"),
+            panel_mode=str(getattr(args, "panel_mode", "off") or "off"),
             author_vendor=args.author_vendor,
             protected_paths=list(args.protected_path or []),
             allow_kapi_source_edits=bool(args.allow_kapi_source_edits),
             review_effort=str(getattr(args, "review_effort", "auto") or "auto"),
             deep_review=bool(getattr(args, "deep_review", False)),
             auto_changed_tests=not bool(getattr(args, "no_auto_changed_tests", False)),
+            intent_text=getattr(args, "intent_text", None),
+            intent_file=getattr(args, "intent_file", None),
+            spec_change=getattr(args, "spec_change", None),
+            empirical=bool(getattr(args, "empirical", False)),
+            preflight=bool(getattr(args, "preflight", False)),
         )
         _io.emit(res)
         if not res.get("passed"):
             sys.exit(1)
     except Exception as exc:
         _io.emit_error("gate_failed", str(exc), exit_code=1)
+
+
+def cmd_converge(args: argparse.Namespace) -> None:
+    from . import convergence as _convergence
+
+    try:
+        raw_max_rounds = getattr(args, "max_rounds", None)
+        res = _convergence.run_convergence(
+            args.repo,
+            fixer_cmd=args.fixer_cmd,
+            max_rounds=2 if raw_max_rounds is None else int(raw_max_rounds),
+            base_ref=args.base_ref,
+            verify_config_rel=args.verify_config,
+            test_cmd=args.test_cmd,
+            auto_deps=bool(args.auto_deps),
+            review_engine=str(args.review_engine or "off"),
+            panel_mode=str(getattr(args, "panel_mode", "off") or "off"),
+            author_vendor=args.author_vendor,
+            protected_paths=list(args.protected_path or []),
+            allow_kapi_source_edits=bool(args.allow_kapi_source_edits),
+            review_effort=str(getattr(args, "review_effort", "auto") or "auto"),
+            deep_review=bool(getattr(args, "deep_review", False)),
+            empirical=bool(getattr(args, "empirical", False)),
+            intent_text=getattr(args, "intent_text", None),
+            intent_file=getattr(args, "intent_file", None),
+            spec_change=getattr(args, "spec_change", None),
+            keep_worktree=bool(getattr(args, "keep_worktree", False)),
+        )
+        _io.emit(res)
+        if not res.get("converged"):
+            sys.exit(1)
+    except Exception as exc:
+        _io.emit_error("converge_failed", str(exc), exit_code=1)
 
 
 def cmd_gc(args: argparse.Namespace) -> None:
@@ -2542,6 +2614,7 @@ def cmd_mcp(args: argparse.Namespace) -> None:
         readonly=ro_flag,
         advisor=adv_flag,
         advisor_source=getattr(args, "advisor_source", None),
+        include_gate=bool(getattr(args, "gate", False)),
     )
     if rc:
         raise SystemExit(rc)

@@ -29,7 +29,7 @@ SIGNAL_MANIFEST_TAMPERED = "check-manifest-tampered"
 SIGNAL_VERIFY_WEAKENED = "verify-recipe-weakened"
 
 _INLINE_IGNORE_RE = re.compile(
-    r"(?:ast-grep-ignore|nosemgrep|semgrep-ignore|eslint-disable|#\s*noqa\b)",
+    r"(?:(?:#|//|/\*)\s*(?:ast-grep-ignore|nosemgrep|semgrep-ignore|eslint-disable)\b|#\s*noqa\b)",
     re.IGNORECASE,
 )
 _SEVERITY_RE = re.compile(r"(?m)^\s*severity\s*:\s*([A-Za-z0-9_-]+)\s*$")
@@ -302,8 +302,13 @@ def detect_weakening(repo_root: Path, base_ref: str, head_ref: str) -> list[dict
                 })
             continue
 
-        # 业务代码行内豁免注释检测（仅当仓库已启用 ratchet/protected_paths 且非 check 自身目录）
-        if has_active_ratchet and status in ("A", "M") and not path.startswith((".kapi/", "tests/", "docs/", "openspec/")):
+        # 业务代码行内豁免注释检测（仅当仓库已启用 ratchet/protected_paths 且非 check/文档目录）
+        if (
+            has_active_ratchet
+            and status in ("A", "M")
+            and not path.startswith((".kapi/", "tests/", "docs/", "openspec/"))
+            and not path.lower().endswith((".md", ".markdown", ".rst", ".txt"))
+        ):
             added_lines = _git_added_lines(repo, base_ref, head_ref, path)
             for line in added_lines:
                 if _INLINE_IGNORE_RE.search(line):

@@ -474,7 +474,7 @@ _MODEL_VENDOR_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("anthropic", "claude", "sonnet", "opus", "haiku"), "anthropic"),
     (("xiaomi", "mimo"), "xiaomi"),
     (("zhipu", "glm", "bigmodel", "zai", "z.ai"), "zhipu"),
-    (("google", "gemini"), "google"),
+    (("google", "gemini", "agy", "antigravity"), "google"),
     (("moonshot", "kimi"), "moonshot"),
     (("minimax",), "minimax"),
     (("ollama", "local-ollama"), "local-ollama"),
