@@ -33,6 +33,11 @@ from . import contracts, host, oracle_adapter, router, verify_recipes
 from .store import default_db_path
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_SECTION_NUM_RE = re.compile(r"^(\d+)\b")
+_SECTION_DEPENDS_RE = re.compile(r"(?i)\bdepends\s+on\s*:\s*([^);\n]+)")
+_SECTION_CLAUSE_RE = re.compile(
+    r"(?i)^sections?\s+\d+(?:\s*(?:,\s*and\b|,|&|\+|\band\b)\s*(?:sections?\s+)?\d+)*$"
+)
 _TASK_LINE_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*(.*)$")
 _DEPENDS_RE = re.compile(r"(?i)\bdepends[_-]on\s*:\s*(.+?)(?=\s*\bwrite[_-]scopes?\s*:|$)")
 _SCOPE_RE = re.compile(r"(?i)\bwrite[_-]scopes?\s*:\s*([^)\n]+?)(?=\s*\bdepends[_-]on\s*:|\)|$)")
@@ -42,6 +47,68 @@ _NO_DEPS_TOKENS = frozenset({"none", "null", "empty", "-"})
 
 DEFAULT_EFFECTIVENESS_TOTAL_USD = 200.0
 DEFAULT_EFFECTIVENESS_DAILY_USD = 100.0
+
+
+def _parse_section_heading_deps(
+    section_order: list[str], *, done_section_nums: set[str] | None = None
+) -> dict[str, list[str] | None]:
+    """Parse explicit section-level ``Depends on: Section N`` / ``Sections 4 & 5`` hints.
+
+    Fails closed on unresolved, ambiguous, self-referential, or partially-parsed explicit
+    section clauses. Returns ``None`` only for headings without an explicit ``Depends on:``
+    hint so legacy ``tasks.md`` files keep the default sequential wave barrier.
+    """
+    num_counts: dict[str, int] = {}
+    num_to_sec: dict[str, str] = {}
+    sec_to_num: dict[str, str] = {}
+    for sec in section_order:
+        m_num = _SECTION_NUM_RE.match(sec.strip())
+        if m_num:
+            num = m_num.group(1)
+            num_counts[num] = num_counts.get(num, 0) + 1
+            num_to_sec[num] = sec
+            sec_to_num[sec] = num
+    done_nums = done_section_nums or set()
+
+    out: dict[str, list[str] | None] = {}
+    for sec in section_order:
+        dep_matches = list(_SECTION_DEPENDS_RE.finditer(sec))
+        if not dep_matches:
+            out[sec] = None
+            continue
+        deps: list[str] = []
+        saw_explicit = False
+        saw_none = False
+        own_num = sec_to_num.get(sec)
+        for m_dep in dep_matches:
+            body = re.split(
+                r"(?i),\s*(?:parallelizable|can\s+run\s+in\s+parallel)\b", m_dep.group(1).strip(), maxsplit=1
+            )[0].strip()
+            if re.fullmatch(r"(?i)(?:none|null|empty|-)", body):
+                saw_none = True
+                saw_explicit = True
+                continue
+            if not re.search(r"(?i)\bsections?\b", body):
+                continue
+            if not _SECTION_CLAUSE_RE.fullmatch(body):
+                raise ValueError(f"from_spec_invalid_section_dependency:{sec}:{body}")
+            saw_explicit = True
+            for n in dict.fromkeys(re.findall(r"\d+", body)):
+                if own_num is not None and n == own_num:
+                    raise ValueError(f"from_spec_self_section_dependency:{sec}->{n}")
+                if num_counts.get(n, 0) > 1:
+                    raise ValueError(f"from_spec_ambiguous_section_dependency:{sec}->{n}")
+                if n in num_to_sec:
+                    if num_to_sec[n] not in deps:
+                        deps.append(num_to_sec[n])
+                elif n in done_nums:
+                    continue
+                else:
+                    raise ValueError(f"from_spec_unresolved_section_dependency:{sec}->{n}")
+        if saw_none and deps:
+            raise ValueError(f"from_spec_invalid_section_dependency:{sec}:conflicting_none_and_sections")
+        out[sec] = deps if saw_explicit else None
+    return out
 
 
 def parse_spec_tasks_dag(
@@ -63,6 +130,7 @@ def parse_spec_tasks_dag(
     seen_keys: set[str] = set()
     alias_to_key: dict[str, str] = {}
     done_aliases: set[str] = set()
+    done_section_nums: set[str] = set()
     idx = 0
 
     # Pass 1: collect all pending tasks, section groupings, and source-ID aliases
@@ -87,6 +155,9 @@ def parse_spec_tasks_dag(
         if done:
             if source_id:
                 done_aliases.add(source_id.lower())
+            m_sec_num = _SECTION_NUM_RE.match(current_section.strip()) if current_section else None
+            if m_sec_num:
+                done_section_nums.add(m_sec_num.group(1))
             continue
 
         idx += 1
@@ -163,6 +234,7 @@ def parse_spec_tasks_dag(
     prev_section_for: dict[str, str | None] = {}
     for i, sec in enumerate(section_order):
         prev_section_for[sec] = section_order[i - 1] if i > 0 else None
+    section_heading_deps = _parse_section_heading_deps(section_order, done_section_nums=done_section_nums)
 
     tasks: list[dict[str, Any]] = []
     graph: dict[str, list[str]] = {}
@@ -182,10 +254,17 @@ def parse_spec_tasks_dag(
                 if target not in resolved_deps:
                     resolved_deps.append(target)
         elif section_barriers and not item.get("explicit_no_deps"):
-            prev_sec = prev_section_for.get(item["section"])
-            if prev_sec is not None:
-                # Full wave barrier: tasks in wave N wait for all tasks in wave N-1
-                resolved_deps = list(section_keys[prev_sec])
+            explicit_sec_deps = section_heading_deps.get(item["section"])
+            if explicit_sec_deps is not None:
+                for dep_sec in explicit_sec_deps:
+                    for dk in section_keys.get(dep_sec, []):
+                        if dk not in resolved_deps:
+                            resolved_deps.append(dk)
+            else:
+                prev_sec = prev_section_for.get(item["section"])
+                if prev_sec is not None:
+                    # Full wave barrier: tasks in wave N wait for all tasks in wave N-1
+                    resolved_deps = list(section_keys[prev_sec])
 
         graph[tk] = resolved_deps
         tasks.append(

@@ -156,6 +156,7 @@ class ExecutionResult:
     pre_inference_auth_failure: bool = False
     usage_limit_event: dict[str, Any] | None = None
     actual_retry_strategy: str = ""
+    diagnostic_tail: str = ""
     _usage_source_explicit_empty: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1417,6 +1418,14 @@ def _dispatch_cli(
         and min_known_cost == 0.0
         and (exact_cost is None or exact_cost == 0.0)
     )
+    diag_tail = ""
+    if not ok:
+        from . import oracle as _oracle
+
+        raw_diag = (proc.stderr or "").strip() or out
+        if raw_diag:
+            redacted_diag = _oracle._redact(raw_diag)
+            diag_tail = " ".join(ln.strip() for ln in redacted_diag.splitlines()[-2:] if ln.strip())[:180]
     return ExecutionResult(
         ok=ok,
         output=decoded.output,
@@ -1439,6 +1448,7 @@ def _dispatch_cli(
         provider_failure_code=cli_auth_code,
         pre_inference_auth_failure=pre_inf_auth,
         usage_limit_event=decoded.usage_limit_event,
+        diagnostic_tail=diag_tail,
         error="" if ok else (budget_err or safe_failure or decoded.failure or f"exit_code={proc.returncode}"),
     )
 

@@ -1,6 +1,6 @@
 [project]
 name = "kapi"
-version = "2.4.2"
+version = "2.4.3"
 description = "The zero-trust Meta-Harness for AI coding agents — clean-checkout oracles, 7 native client integrations (AGY, Codex, Claude, Cursor, Orca, T3Code, MiniMax Code), bidirectional IDE discovery, federated human decision hub, and deterministic check ratchet."
 requires-python = ">=3.11"
 authors = [{ name = "Kapi Contributors" }]
@@ -87,6 +87,7 @@ include = [
     "tests/invariants",
     "tests/test_v241_orca_mcp_hardening.py",
     "tests/test_v242_hygiene_and_receipt_guards.py",
+    "tests/test_v243_log_review_fixes.py",
 ]
 
 [tool.pytest.ini_options]

@@ -2682,9 +2682,10 @@ def _try_autonomous_replan(
     if _role_changed(goal,"planner",profile):
         return {"ok":False,"goal_id":goal["goal_id"],"action":"config_error","error":"planner_profile_changed"}
     if goal.get("contract") and not _router.supports_tool_free(profile):
+        all_atts = list(reversed(store.list_attempts(goal["goal_id"])))
         rejected_final = next(
             (
-                a for a in reversed(store.list_attempts(goal["goal_id"]))
+                a for a in all_atts
                 if a.get("status") in ("rejected", "failed")
                 and (
                     (a.get("evidence_review") or {}).get("status") == "reject"
@@ -2695,6 +2696,36 @@ def _try_autonomous_replan(
         )
         if rejected_final is not None:
             aid = rejected_final["attempt_id"]
+            used_rems = store.count_events(goal["goal_id"], "remediation.added")
+            if used_rems >= 3:
+                bcode = "remediation_limit_reached"
+                bmsg = (
+                    f"Independent review rejected {aid} after {used_rems} remediation round(s); "
+                    "review findings in kapi inbox/hub to take over or clear approval before adding more remediation."
+                )
+                prior_esc = store.has_remediation_escalation(goal["goal_id"], attempt_id=aid, used_rems=used_rems)
+                has_pending = bool(store.list_approvals(goal["goal_id"], status="pending"))
+                try:
+                    if prior_esc == "approved" or has_pending:
+                        store.update_goal_phase(
+                            goal["goal_id"], expected_revision=int(goal["revision"]), phase="needs_human",
+                            blocked_code=bcode, blocked_message=bmsg,
+                        )
+                    else:
+                        store.pause_with_approval(
+                            goal_id=goal["goal_id"],
+                            expected_revision=int(goal["revision"]),
+                            phase="needs_human",
+                            blocked_code=bcode,
+                            blocked_message=bmsg,
+                            approval_kind="blocked_escalation",
+                            approval_title=bmsg,
+                            details={"reason": "remediation_limit_reached", "attempt_id": aid, "used_remediations": used_rems, "max_remediations": 3},
+                            require_no_ready_tasks=True,
+                        )
+                except ConflictError:
+                    return {"ok": True, "goal_id": goal["goal_id"], "action": "replan_superseded"}
+                return {"ok": True, "goal_id": goal["goal_id"], "action": "needs_human", "reason": bcode}
             bcode = "final_review_remediation_required"
             bmsg = (
                 f"Independent review rejected {aid}; attach a remediation task via "
@@ -2702,11 +2733,24 @@ def _try_autonomous_replan(
             )
         else:
             bcode = "planner_unavailable"
-            bmsg = "No authorized tool-free planner"
-        store.update_goal_phase(
-            goal["goal_id"], expected_revision=goal["revision"], phase="needs_human",
-            blocked_code=bcode, blocked_message=bmsg,
-        )
+            last_fail = next(
+                (a for a in all_atts if a.get("status") in ("failed", "rejected") and a.get("rejection_reason")),
+                None,
+            )
+            safe_reason = _oracle._redact(str(last_fail["rejection_reason"]))[:200] if last_fail is not None else ""
+            bmsg = (
+                f"Task {last_fail['task_id']} exhausted retries ({last_fail['attempt_id']}: "
+                f"{safe_reason}); no authorized tool-free planner"
+                if last_fail is not None
+                else "No authorized tool-free planner"
+            )
+        try:
+            store.update_goal_phase(
+                goal["goal_id"], expected_revision=goal["revision"], phase="needs_human",
+                blocked_code=bcode, blocked_message=bmsg,
+            )
+        except ConflictError:
+            return {"ok": True, "goal_id": goal["goal_id"], "action": "replan_superseded"}
         return {"ok": True, "goal_id": goal["goal_id"], "action": "needs_human", "reason": bcode}
     goal_id = goal["goal_id"]
     pre_revision = int(goal["revision"])
@@ -4633,9 +4677,29 @@ def run_tick(
                     "goal_phase": att_res.get("goal_phase"),
                     "error": fail_reason,
                 }
+            redacted_fail = _oracle._redact(fail_reason)
+            redacted_diag = _oracle._redact(str(getattr(exec_res, "diagnostic_tail", "") or ""))[:180]
+            stored_fail = f"{redacted_fail}: {redacted_diag}" if (redacted_diag and redacted_diag not in redacted_fail) else redacted_fail
+            redacted_out_tail = _oracle._redact(exec_res.output or "")[-300:]
+            try:
+                store.add_evidence(
+                    goal_id=goal_id,
+                    task_id=task["task_id"],
+                    attempt_id=aid,
+                    kind="worker_failure",
+                    summary=f"{gen_profile.name} exit={exec_res.exit_code}: {stored_fail[:240]}",
+                    payload={
+                        "provider": gen_profile.name,
+                        "exit_code": int(exec_res.exit_code or 0),
+                        "error": stored_fail[:400],
+                        "output_tail": redacted_out_tail,
+                    },
+                )
+            except Exception:
+                pass
             store.fail_attempt(
                 attempt_id=aid,
-                reason=fail_reason,
+                reason=stored_fail[:400],
                 actual_usd=settle_actual,
                 budget_violation=False,
                 usage_source=exec_usage_src,

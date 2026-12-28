@@ -643,9 +643,11 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gc_cmd = sub.add_parser("gc", help="Safely inspect or reclaim stale Kapi worktrees, scratch files, and tmp DBs (dry-run by default)")
     p_gc_cmd.add_argument("--apply", action="store_true", help="Actually delete eligible stale resources (default: dry-run preview)")
     p_gc_cmd.add_argument("--include-paused", action="store_true", help="Also reclaim worktrees belonging to paused goals")
+    p_gc_cmd.add_argument("--include-stale-active", action="store_true", help="Also reclaim unlocked zombie worktrees/scratch of active goals whose leases expired past --stale-lease-hours")
     p_gc_cmd.add_argument("--include-orphans", action="store_true", help="Also reclaim orphan worktree dirs missing from all DBs")
     p_gc_cmd.add_argument("--include-tmp-dbs", action="store_true", help="Also reclaim pytest/tmp leftover DB dirs under ~/.kapi/v3/")
     p_gc_cmd.add_argument("--older-than-hours", type=float, default=0.0, help="Only reclaim paused/orphan items older than N hours")
+    p_gc_cmd.add_argument("--stale-lease-hours", type=float, default=24.0, help="Lease expiry age threshold (hours) for --include-stale-active (default: 24)")
     p_gc_cmd.set_defaults(handler=cmd_gc, _cmd_path="gc")
 
     # ===== node (Cross-Node Remote Registry & Probe, v1.4.0) =====
@@ -2039,9 +2041,11 @@ def cmd_gc(args: argparse.Namespace) -> None:
         res = _gc.run_gc(
             apply=bool(args.apply),
             include_paused=bool(args.include_paused),
+            include_stale_active=bool(args.include_stale_active),
             include_orphans=bool(args.include_orphans),
             include_tmp_dbs=bool(args.include_tmp_dbs),
             older_than_hours=float(args.older_than_hours),
+            stale_lease_hours=float(args.stale_lease_hours),
         )
         _io.emit(res)
     except Exception as exc:

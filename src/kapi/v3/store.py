@@ -1103,6 +1103,38 @@ class KapiStore:
                 )
         return self.get_goal(goal_id)
 
+    @staticmethod
+    def _remediation_escalation_status(
+        conn: sqlite3.Connection,
+        goal_id: str,
+        *,
+        attempt_id: str | None = None,
+        used_rems: int | None = None,
+    ) -> str | None:
+        rows = conn.execute(
+            "SELECT status, details_json FROM human_approvals WHERE goal_id = ? AND kind = 'blocked_escalation' ORDER BY rowid DESC",
+            (goal_id,),
+        ).fetchall()
+        for r in rows:
+            try:
+                det = json.loads(r["details_json"] or "{}")
+            except Exception:
+                continue
+            if not isinstance(det, dict):
+                continue
+            if det.get("reason") != "remediation_limit_reached" and det.get("used_remediations") is None:
+                continue
+            if attempt_id is not None and det.get("attempt_id") != attempt_id and det.get("source_attempt_id") != attempt_id:
+                continue
+            if used_rems is not None and det.get("used_remediations") != used_rems:
+                continue
+            return str(r["status"])
+        return None
+
+    def has_remediation_escalation(self, goal_id: str, *, attempt_id: str, used_rems: int) -> str | None:
+        with self._ro() as conn:
+            return self._remediation_escalation_status(conn, goal_id, attempt_id=attempt_id, used_rems=used_rems)
+
     def add_remediation_tasks(
         self,
         goal_id: str,
@@ -1143,6 +1175,7 @@ class KapiStore:
                 "planner_unavailable",
                 "final_review_remediation_required",
                 "final_rejected",
+                "remediation_limit_reached",
             )
             if grow["phase"] in ("needs_human", "paused"):
                 if grow["blocked_code"] not in allowed_blocked:
@@ -1174,6 +1207,15 @@ class KapiStore:
                             "task_ids": pe.get("task_ids", []),
                             "source_attempt_id": source_attempt_id,
                         }
+
+            # Expanding past the default 3-remediation cap (or while blocked on remediation_limit_reached)
+            # ALWAYS requires affirmative human approval, even after manual goal resume.
+            if grow["blocked_code"] == "remediation_limit_reached" or (len(prior_events) >= 3 and len(prior_events) < max_remediations):
+                esc_status = self._remediation_escalation_status(conn, goal_id)
+                if esc_status != "approved":
+                    raise ConflictError(
+                        f"remediation_expansion_not_approved (latest escalation status={esc_status!r})"
+                    )
 
             inflight = conn.execute(
                 "SELECT attempt_id FROM attempts WHERE goal_id = ? AND status IN ('reserved','running','committed','verifying') LIMIT 1",
@@ -1207,10 +1249,38 @@ class KapiStore:
                 json.dumps(ev_rev or {"reason": srow["rejection_reason"]}, sort_keys=True, ensure_ascii=True).encode("utf-8")
             ).hexdigest()[:16]
             if len(prior_events) >= max_remediations:
+                lim_msg = f"Remediation limit ({max_remediations}) reached; human decision required"
                 conn.execute(
-                    "UPDATE goals SET phase='needs_human', blocked_code='remediation_limit_reached', blocked_message=?, updated_at=? WHERE goal_id=?",
-                    (f"Remediation limit ({max_remediations}) reached; human decision required", now, goal_id),
+                    "UPDATE goals SET phase='needs_human', blocked_code='remediation_limit_reached', blocked_message=?, revision=revision+1, updated_at=? WHERE goal_id=?",
+                    (lim_msg, now, goal_id),
                 )
+                prior_esc = self._remediation_escalation_status(
+                    conn, goal_id, attempt_id=source_attempt_id, used_rems=len(prior_events)
+                )
+                if not self._pending_approval(conn, goal_id) and prior_esc != "approved":
+                    conn.execute(
+                        """
+                        INSERT INTO human_approvals (
+                            approval_id, goal_id, kind, title, details_json, status, created_at
+                        ) VALUES (?, ?, 'blocked_escalation', ?, ?, 'pending', ?)
+                        """,
+                        (
+                            f"apr-{uuid.uuid4().hex[:8]}",
+                            goal_id,
+                            lim_msg,
+                            json.dumps(
+                                {
+                                    "reason": "remediation_limit_reached",
+                                    "source_attempt_id": source_attempt_id,
+                                    "attempt_id": source_attempt_id,
+                                    "used_remediations": len(prior_events),
+                                    "max_remediations": max_remediations,
+                                },
+                                ensure_ascii=True,
+                            ),
+                            now,
+                        ),
+                    )
                 limit_exceeded = True
             elif any(pe.get("findings_digest") == findings_digest for pe in prior_events):
                 raise ConflictError("duplicate_remediation_findings: same findings already remediated")
@@ -3188,6 +3258,7 @@ class KapiStore:
                     blocked_code = grow["blocked_code"]
                     blocked_msg = grow["blocked_message"]
                     create_escalation_approval = False
+                    escalation_details: dict[str, Any] = {"reason": reason, "no_progress_streak": new_streak}
                     if new_streak >= int(grow["max_no_progress_rounds"]):
                         new_phase = "needs_human"
                         rev_bump = 1
@@ -3213,16 +3284,40 @@ class KapiStore:
                         ).fetchone()
                         is not None
                     ):
-                        # Host-native final rejection must immediately enter actionable remediation
-                        # state (without inserting a generic blocking approval that forbids add-remediation).
+                        used_rems = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM events WHERE goal_id = ? AND kind = 'remediation.added'",
+                                (goal_id,),
+                            ).fetchone()[0]
+                        )
                         new_phase = "needs_human"
                         rev_bump = 1
-                        blocked_code = "final_review_remediation_required"
-                        blocked_msg = (
-                            f"Final verification rejected ({reason}); attach remediation via "
-                            f"`kapi task add-remediation --goal-id {goal_id} --from-attempt {attempt_id} "
-                            f"--subject '<fix>' --description '<plan>'`"
-                        )
+                        if used_rems >= 3:
+                            blocked_code = "remediation_limit_reached"
+                            blocked_msg = (
+                                f"Final verification rejected ({reason}) after {used_rems} remediation round(s); "
+                                f"review findings for {attempt_id} in kapi inbox/hub to take over or clear approval before adding more remediation."
+                            )
+                            prior_esc = self._remediation_escalation_status(
+                                conn, goal_id, attempt_id=attempt_id, used_rems=used_rems
+                            )
+                            create_escalation_approval = (not self._pending_approval(conn, goal_id)) and prior_esc != "approved"
+                            escalation_details = {
+                                "reason": "remediation_limit_reached",
+                                "rejection_reason": reason,
+                                "attempt_id": attempt_id,
+                                "used_remediations": used_rems,
+                                "max_remediations": 3,
+                            }
+                        else:
+                            # Host-native final rejection enters actionable remediation state
+                            # (without inserting a generic blocking approval that forbids add-remediation).
+                            blocked_code = "final_review_remediation_required"
+                            blocked_msg = (
+                                f"Final verification rejected ({reason}); attach remediation via "
+                                f"`kapi task add-remediation --goal-id {goal_id} --from-attempt {attempt_id} "
+                                f"--subject '<fix>' --description '<plan>'`"
+                            )
 
                     conn.execute(
                         """
@@ -3245,7 +3340,7 @@ class KapiStore:
                                 f"apr-{uuid.uuid4().hex[:8]}",
                                 goal_id,
                                 blocked_msg or "Stagnation limit reached — human decision required",
-                                json.dumps({"reason": reason, "no_progress_streak": new_streak}, ensure_ascii=True),
+                                json.dumps(escalation_details, ensure_ascii=True),
                                 now,
                             ),
                         )

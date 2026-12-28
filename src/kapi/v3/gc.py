@@ -13,6 +13,7 @@ Enforces three non-negotiable safety invariants:
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -190,16 +191,25 @@ def _scan_all_goal_states(
                     "updated_at": float(g["updated_at"] or 0.0),
                     "db_path": db_file,
                 }
+            locked_aids: set[str] = set()
+            if "external_dispatches" in tables:
+                locked_aids = {
+                    str(r[0]) for r in con.execute("SELECT attempt_id FROM external_dispatches WHERE worktree_locked != 0")
+                }
             for a in con.execute(
                 "SELECT attempt_id, goal_id, task_id, status, lease_expires_at, worktree_path, attempt_branch, candidate_commit, oracle_receipt_json, updated_at FROM attempts"
             ):
                 active_lease = (a["status"] in _ACTIVE_STATUSES) and (float(a["lease_expires_at"] or 0.0) > now)
+                g_rec = goals_idx.get(a["goal_id"])
                 atts_idx[a["attempt_id"]] = {
                     "attempt_id": a["attempt_id"],
                     "goal_id": a["goal_id"],
+                    "goal_phase": g_rec["phase"] if g_rec else "",
                     "task_id": a["task_id"],
                     "status": a["status"],
                     "active_lease": active_lease,
+                    "lease_expires_at": float(a["lease_expires_at"] or 0.0),
+                    "worktree_locked": a["attempt_id"] in locked_aids,
                     "has_receipt": a["oracle_receipt_json"] is not None,
                     "has_candidate": bool(a["candidate_commit"]),
                     "worktree_path": a["worktree_path"],
@@ -228,25 +238,89 @@ def _safe_remove_managed_dir(target: Path, managed_root: Path) -> bool:
     return _daemon._destroy_scratch_dir(res)
 
 
+def _is_stale_active_attempt(m: dict[str, Any], *, now: float, stale_sec: float) -> bool:
+    """Return True iff an unlocked active-status attempt has a long-expired lease and zero candidate/receipt."""
+    exp = float(m.get("lease_expires_at") or 0.0)
+    return (
+        m.get("status") in _ACTIVE_STATUSES
+        and not m.get("active_lease")
+        and not m.get("worktree_locked")
+        and exp > 0.0
+        and (now - exp) >= stale_sec
+        and not m.get("has_receipt")
+        and not m.get("has_candidate")
+    )
+
+
+def _claim_stale_attempts_for_gc(store: KapiStore, attempt_ids: list[str], *, cutoff_ts: float) -> bool:
+    """Atomically expire stale attempts, release budget reservations, and release task ownership."""
+    if not attempt_ids:
+        return True
+    now = time.time()
+    with store._tx() as conn:
+        has_orca = store._has_orca_tables_in_conn(conn)
+        for aid in attempt_ids:
+            if has_orca:
+                lrow = conn.execute("SELECT worktree_locked FROM external_dispatches WHERE attempt_id = ?", (aid,)).fetchone()
+                if lrow is not None and int(lrow["worktree_locked"] or 0) != 0:
+                    raise RuntimeError("worktree_locked")
+            arow = conn.execute(
+                """
+                SELECT a.* FROM attempts a
+                JOIN goals g ON g.goal_id = a.goal_id
+                WHERE a.attempt_id = ? AND a.status IN ('reserved', 'running')
+                  AND g.phase IN ('active', 'needs_human')
+                  AND a.lease_expires_at IS NOT NULL AND a.lease_expires_at > 0 AND a.lease_expires_at <= ?
+                  AND a.candidate_commit IS NULL AND a.oracle_receipt_json IS NULL
+                """,
+                (aid, cutoff_ts),
+            ).fetchone()
+            if arow is None:
+                raise RuntimeError("lease_reclaimed_race")
+            store._release_reservation_in_conn(conn, arow, "released on gc_stale_lease_reclaimed")
+            conn.execute(
+                "UPDATE attempts SET status = 'timed_out', rejection_reason = 'gc_stale_lease_reclaimed', updated_at = ? WHERE attempt_id = ?",
+                (now, aid),
+            )
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = CASE WHEN retry_count + 1 < max_retries THEN 'pending' ELSE 'failed' END,
+                    retry_count = retry_count + 1, owner_attempt_id = NULL,
+                    last_error = 'gc_stale_lease_reclaimed', revision = revision + 1, updated_at = ?
+                WHERE task_id = ? AND owner_attempt_id = ?
+                """,
+                (now, arow["task_id"], aid),
+            )
+    return True
+
+
 def run_gc(
     *,
     kapi_home: Path | None = None,
     apply: bool = False,
     include_paused: bool = False,
+    include_stale_active: bool = False,
     include_orphans: bool = False,
     include_tmp_dbs: bool = False,
     older_than_hours: float = 0.0,
+    stale_lease_hours: float = 24.0,
 ) -> dict[str, Any]:
     """Unified safe garbage collection across Kapi worktrees, scratch sidecars, and tmp DBs.
 
     Defaults strictly to dry-run (`apply=False`). Re-validates every candidate right before
     deletion when `apply=True` so active leases are never disturbed.
     """
+    if isinstance(older_than_hours, bool) or not math.isfinite(float(older_than_hours)) or float(older_than_hours) < 0.0:
+        raise ValueError(f"older_than_hours must be finite and >= 0, got {older_than_hours!r}")
+    if isinstance(stale_lease_hours, bool) or not math.isfinite(float(stale_lease_hours)) or float(stale_lease_hours) <= 0.0:
+        raise ValueError(f"stale_lease_hours must be finite and > 0, got {stale_lease_hours!r}")
     home = Path(kapi_home).expanduser().resolve() if kapi_home is not None else _legacy.home_dir().resolve()
     v3_root = home / "v3"
     wt_root = home / "v3-worktrees"
     now = time.time()
-    min_age_sec = max(0.0, float(older_than_hours)) * 3600.0
+    min_age_sec = float(older_than_hours) * 3600.0
+    stale_sec = max(min_age_sec, float(stale_lease_hours) * 3600.0)
     goals_idx, atts_idx, unreadable_dbs = _scan_all_goal_states(v3_root, now)
     inventory_complete = len(unreadable_dbs) == 0
     # Index attempts by canonical resolved worktree_path too (protects warm-retry `task-<id>` worktrees!)
@@ -316,11 +390,22 @@ def run_gc(
                 if any(m["active_lease"] for m in matched_atts):
                     kept.append({"path": str(child), "kind": "worktree_attempt", "goal_id": gid, "attempt_id": aid, "reason": "active_lease"})
                     continue
-                if phase in ("active", "needs_human") and any(m["status"] in _ACTIVE_STATUSES for m in matched_atts):
-                    kept.append({"path": str(child), "kind": "worktree_attempt", "goal_id": gid, "attempt_id": aid, "reason": f"goal_{phase}_inflight"})
+                if any(m.get("worktree_locked") for m in matched_atts):
+                    kept.append({"path": str(child), "kind": "worktree_attempt", "goal_id": gid, "attempt_id": aid, "reason": "worktree_locked"})
                     continue
+                active_matches = [m for m in matched_atts if m["status"] in _ACTIVE_STATUSES]
                 eligible_reason: str | None = None
-                if phase in _TERMINAL_GOAL_PHASES:
+                if phase in ("active", "needs_human") and active_matches:
+                    all_stale = all(_is_stale_active_attempt(m, now=now, stale_sec=stale_sec) for m in active_matches)
+                    if all_stale and include_stale_active:
+                        eligible_reason = f"goal_{phase}_stale_lease"
+                    else:
+                        reason_tag = f"goal_{phase}_stale_lease_requires_flag" if all_stale else f"goal_{phase}_inflight"
+                        kept.append({"path": str(child), "kind": "worktree_attempt", "goal_id": gid, "attempt_id": aid, "reason": reason_tag})
+                        continue
+                if eligible_reason is not None:
+                    pass
+                elif phase in _TERMINAL_GOAL_PHASES:
                     eligible_reason = f"goal_{phase}"
                 elif matched_atts and all(m["status"] in _TERMINAL_ATTEMPT_STATUSES for m in matched_atts):
                     eligible_reason = f"attempt_{ainfo['status']}"
@@ -355,6 +440,7 @@ def run_gc(
                         continue
                     with _daemon._goal_git_lock(store, gid):
                         try:
+                            live_phase = store.get_goal(gid)["phase"]
                             live_goal_atts = store.list_attempts(gid)
                         except Exception:
                             kept.append({**item, "reason": "recheck_attempt_read_error"})
@@ -371,23 +457,44 @@ def run_gc(
                             if same_path or la["attempt_id"] == aid:
                                 live_matches.append(la)
                         blocked_reason: str | None = None
+                        stale_claim_ids: list[str] = []
+                        live_now = time.time()
                         for lm in live_matches:
                             if store.is_worktree_locked(lm["attempt_id"]):
                                 blocked_reason = "recheck_worktree_locked"
                                 break
-                            if lm["status"] in _ACTIVE_STATUSES and float(lm.get("lease_expires_at") or 0.0) > time.time():
+                            if lm["status"] in _ACTIVE_STATUSES and float(lm.get("lease_expires_at") or 0.0) > live_now:
                                 blocked_reason = "recheck_active_lease"
                                 break
-                            if phase in ("active", "needs_human") and lm["status"] in _ACTIVE_STATUSES:
-                                blocked_reason = f"recheck_goal_{phase}_inflight"
+                            if live_phase in ("active", "needs_human") and lm["status"] in _ACTIVE_STATUSES:
+                                lm_exp = float(lm.get("lease_expires_at") or 0.0)
+                                is_live_stale = (
+                                    include_stale_active
+                                    and lm["status"] in ("reserved", "running")
+                                    and lm_exp > 0.0
+                                    and (live_now - lm_exp) >= stale_sec
+                                    and lm.get("oracle_receipt") is None
+                                    and not lm.get("candidate_commit")
+                                )
+                                if not is_live_stale:
+                                    blocked_reason = f"recheck_goal_{live_phase}_inflight"
+                                    break
+                                stale_claim_ids.append(str(lm["attempt_id"]))
+                            elif live_phase == "paused" and lm["status"] not in _TERMINAL_ATTEMPT_STATUSES:
+                                if not include_paused:
+                                    blocked_reason = "recheck_retained_phase_paused"
+                                    break
+                                if lm.get("oracle_receipt") is not None or lm.get("candidate_commit"):
+                                    blocked_reason = "recheck_preserved_candidate"
+                                    break
+                            elif live_phase not in _TERMINAL_GOAL_PHASES and lm["status"] not in _TERMINAL_ATTEMPT_STATUSES:
+                                blocked_reason = f"recheck_retained_phase_{live_phase}"
                                 break
-                            if (
-                                phase == "paused"
-                                and lm["status"] not in _TERMINAL_ATTEMPT_STATUSES
-                                and (lm.get("oracle_receipt") is not None or lm.get("candidate_commit"))
-                            ):
-                                blocked_reason = "recheck_preserved_candidate"
-                                break
+                        if not blocked_reason and stale_claim_ids:
+                            try:
+                                _claim_stale_attempts_for_gc(store, stale_claim_ids, cutoff_ts=live_now - stale_sec)
+                            except Exception:
+                                blocked_reason = "recheck_lease_reclaimed_race"
                         if blocked_reason:
                             kept.append({**item, "reason": blocked_reason})
                             continue
@@ -412,31 +519,68 @@ def run_gc(
             if ainfo and ainfo["active_lease"]:
                 kept.append({"path": str(sc_file), "kind": "scratch_sidecar", "attempt_id": aid, "reason": "active_lease"})
                 continue
+            if ainfo and ainfo.get("worktree_locked"):
+                kept.append({"path": str(sc_file), "kind": "scratch_sidecar", "attempt_id": aid, "reason": "worktree_locked"})
+                continue
             if ainfo is None and not inventory_complete:
                 kept.append({"path": str(sc_file), "kind": "scratch_sidecar", "attempt_id": aid, "reason": "fail_closed_unreadable_db"})
                 continue
-            if ainfo is None or ainfo["status"] in _TERMINAL_ATTEMPT_STATUSES:
-                item = {"path": str(sc_file), "kind": "scratch_sidecar", "attempt_id": aid, "bytes": sc_file.stat().st_size, "reason": "terminal_or_orphan_scratch"}
+            is_stale_sc = (
+                ainfo is not None
+                and ainfo.get("goal_phase") in ("active", "needs_human")
+                and _is_stale_active_attempt(ainfo, now=now, stale_sec=stale_sec)
+            )
+            if ainfo is None or ainfo["status"] in _TERMINAL_ATTEMPT_STATUSES or (is_stale_sc and include_stale_active):
+                sc_reason = "stale_active_scratch" if is_stale_sc else "terminal_or_orphan_scratch"
+                item = {"path": str(sc_file), "kind": "scratch_sidecar", "attempt_id": aid, "bytes": sc_file.stat().st_size, "reason": sc_reason}
                 candidates.append(item)
                 if apply:
-                    db_p = sc_file.parent.parent / "kapi-v3.db"
+                    db_p = Path(ainfo["db_path"]) if ainfo is not None else (sc_file.parent.parent / "kapi-v3.db")
+                    if ainfo is not None and not db_p.is_file():
+                        kept.append({**item, "reason": "recheck_scratch_db_missing"})
+                        continue
                     if db_p.is_file():
                         try:
-                            con_sc = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
-                            con_sc.row_factory = sqlite3.Row
-                            lrow = con_sc.execute(
-                                "SELECT status FROM attempts WHERE attempt_id = ?", (aid,)
-                            ).fetchone()
-                            con_sc.close()
+                            sc_ro = KapiStore(db_p, read_only=True)
+                            if sc_ro.is_worktree_locked(aid):
+                                kept.append({**item, "reason": "recheck_worktree_locked"})
+                                continue
+                            with sc_ro._ro() as con_sc:
+                                lrow = con_sc.execute(
+                                    "SELECT a.goal_id, a.status, a.lease_expires_at, a.candidate_commit, a.oracle_receipt_json, g.phase "
+                                    "FROM attempts a JOIN goals g ON g.goal_id = a.goal_id WHERE a.attempt_id = ?",
+                                    (aid,),
+                                ).fetchone()
                         except Exception:
                             kept.append({**item, "reason": "recheck_scratch_db_error"})
                             continue
                         if lrow is not None and lrow["status"] in _ACTIVE_STATUSES:
-                            kept.append({**item, "reason": "recheck_scratch_attempt_active"})
-                            continue
+                            live_now = time.time()
+                            l_exp = float(lrow["lease_expires_at"] or 0.0)
+                            live_stale_ok = (
+                                include_stale_active
+                                and lrow["phase"] in ("active", "needs_human")
+                                and lrow["status"] in ("reserved", "running")
+                                and l_exp > 0.0
+                                and (live_now - l_exp) >= stale_sec
+                                and not lrow["candidate_commit"]
+                                and lrow["oracle_receipt_json"] is None
+                            )
+                            if not live_stale_ok:
+                                kept.append({**item, "reason": "recheck_scratch_attempt_active"})
+                                continue
+                            try:
+                                sc_rw = KapiStore(db_p)
+                                with _daemon._goal_git_lock(sc_rw, str(lrow["goal_id"])):
+                                    _claim_stale_attempts_for_gc(sc_rw, [aid], cutoff_ts=live_now - stale_sec)
+                            except Exception:
+                                kept.append({**item, "reason": "recheck_lease_reclaimed_race"})
+                                continue
                     if _cleanup_attempt_scratch(db_p, aid) or not sc_file.exists():
                         deleted.append(item)
                         freed_bytes += item["bytes"]
+            elif is_stale_sc:
+                kept.append({"path": str(sc_file), "kind": "scratch_sidecar", "attempt_id": aid, "reason": "stale_active_scratch_requires_flag"})
 
     # 3. Tmp / pytest leaked DB directories under $KAPI_HOME/v3/
     if include_tmp_dbs and v3_root.is_dir():
