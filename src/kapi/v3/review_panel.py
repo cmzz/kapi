@@ -136,6 +136,7 @@ def run_review_panel(
     deep_review: bool = False,
     impact_map: dict[str, Any] | None = None,
     intent_brief: dict[str, Any] | None = None,
+    focus_checklist: str = "",
     probe_results: dict[str, dict[str, Any]] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, Any]:
@@ -190,6 +191,7 @@ def run_review_panel(
             deep_review=eff_deep,
             impact_map=impact_map,
             intent_brief=intent_brief,
+            focus_checklist=focus_checklist,
             probe_results=probe_results,
             require_corroboration_for_high=False,
         )
@@ -222,6 +224,7 @@ def run_review_panel(
             deep_review=deep_review,
             impact_map=impact_map,
             intent_brief=intent_brief,
+            focus_checklist=focus_checklist,
             probe_results=None,
             require_corroboration_for_high=False,
         )

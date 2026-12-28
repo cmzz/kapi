@@ -136,6 +136,7 @@ def record_gate_run(
         "risk_level": result.get("risk_level"),
         "changed_files_count": result.get("changed_files_count"),
         "merge_eligible": bool(result.get("merge_eligible", False)),
+        "review_only": bool(result.get("review_only", False)),
         "blocking_count": len(blocking),
         "verifier_profile": review_obj.get("verifier_profile"),
         "panel_mode": review_obj.get("panel_mode"),
@@ -208,11 +209,11 @@ def load_gate_remediation_context(
     try:
         rows = conn.execute(
             """
-            SELECT head_sha, passed, blocking_json
+            SELECT head_sha, passed, blocking_json, summary_json
             FROM gate_runs
             WHERE session_id = ? AND preflight = 0 AND head_sha != ?
             ORDER BY created_at DESC, rowid DESC
-            LIMIT 30
+            LIMIT 50
             """,
             (sid, head_sha),
         ).fetchall()
@@ -224,6 +225,13 @@ def load_gate_remediation_context(
     prev_sha = ""
     prior_findings: list[Any] = []
     for row in rows:
+        # Exclude advisory `review_only` runs so they neither overwrite nor clear authoritative full-gate lineage
+        try:
+            row_sum = json.loads(row["summary_json"] or "{}")
+        except json.JSONDecodeError:
+            row_sum = {}
+        if isinstance(row_sum, dict) and bool(row_sum.get("review_only")):
+            continue
         cand_sha = str(row["head_sha"] or "").strip()
         if not _is_ancestor(repo, cand_sha, head_sha):
             continue
@@ -381,7 +389,11 @@ def find_ratchet_candidate_pair(
         limit=30,
         db_path=db_path,
     )
-    runs = [r for r in (status.get("runs") or []) if not r.get("preflight")]
+    runs = [
+        r
+        for r in (status.get("runs") or [])
+        if not r.get("preflight") and not bool((r.get("summary") or {}).get("review_only"))
+    ]
     if len(runs) < 2:
         return None
     fixed_run = next((r for r in runs if r.get("passed")), None)

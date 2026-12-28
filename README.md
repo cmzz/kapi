@@ -2,15 +2,15 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v3.0
+# Kapi v3.1
 
-**The Zero-Trust Verification & Convergence Kernel — mathematically above any standalone agent or manual dual-review.**
+**The Zero-Trust Verification & Convergence Kernel — fast enough to be your agent's default daily driver.**
 
-Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while compounding outer engineering truth: a 0-token deterministic attack-surface `impact_map`, risk-gated heterogeneous cross-model review panels (`codex` + `claude` / `agy`) with `E0–E4` evidence adjudication, L2 empirical probe verification, non-mutating `--preflight` + stateful `kapi gate` sessions, explicit bounded `kapi converge --max-rounds 2`, opt-in `kapi mcp --gate`, and a compounding Defect-to-Ratchet flywheel (`kapi checks draft`).
+Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while compounding outer engineering truth: **parallel Oracle + cross-vendor review** (2x faster wall-clock), `--format markdown` reports, fast-track `--review-only` + `--focus` checklists, built-in `kapi converge --fixer codex|claude|agy` presets, a 0-token attack-surface `impact_map`, risk-gated heterogeneous review panels (`codex` + `claude` / `agy`) with `E0–E4` evidence adjudication, L2 empirical probes, and a compounding Defect-to-Ratchet flywheel (`kapi checks draft`).
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/version-3.0.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/version-3.1.0-2563eb" alt="Version"></a>
   <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel"><img src="https://img.shields.io/badge/Verification-E0--E4%20Heterogeneous%20Panel-dc2626" alt="E0-E4 Panel"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
@@ -122,6 +122,28 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor*
 | --- | :---: | --- |
 | **Multi-file features, refactors, parallel DAG waves, multi-repo changes, overnight delivery** | **Strong `1 + 1 > 2`** | Combines your native agent's full coding speed with zero-trust clean-checkout grading, conflict-free worktree parallelism, cross-vendor bug catches, crash recovery, and 0-token permanent regression checks. |
 | **5-minute one-off script, quick typo fix, or purely subjective UI sketching** | **Use bare agent directly** | Worktree isolation + clean-checkout Oracle adds unnecessary overhead when there is no real merge risk or automatable acceptance contract. |
+
+---
+
+## What's new in v3.1: Daily Driver Velocity & Agent Ergonomics
+
+Built directly from self-hosting `Kapi v3.0` on Kapi itself, **Kapi v3.1.0** eliminates the last 4 daily-driver friction points so both humans and hot-session coding agents reach for `kapi gate` / `kapi converge` before hand-rolling `codex exec`:
+
+- **Parallel Oracle + Cross-Vendor Review (Default ON, 2× Faster Wall-Clock)**: `kapi gate --review codex` now launches the clean-checkout Oracle (`verify_wt`) and OS-readonly cross-vendor/panel review (isolated detached clone) **concurrently**, returning both test failures and anchored P0/P1 findings in ONE wall-clock pass (`--sequential-review` to opt out).
+- **Human & Agent-Readable Markdown Reports (`--format markdown`)**: Clean scannable tables for checks, 0-token impact maps, and `E0–E4` findings on both `kapi gate` and `kapi converge` (default stays strict single-line `--format json`).
+- **Fast-Track Directed Audit (`--review-only` + `--focus` / `--focus-file`)**: Audit any repo (even without `.kapi/verify.toml`) with a targeted verification checklist while keeping anti-tamper, `impact_map`, and cross-vendor isolation active — permanently stamped `review_only=true, merge_eligible=false`.
+- **Zero-Glue Built-In Fixer Presets (`kapi converge --fixer codex|claude|agy`)**: One command runs bounded verify → fix → re-verify in an isolated branch with fail-fast cross-vendor anti-self-review (no custom glue script needed).
+
+```bash
+# Parallel Oracle + Cross-Vendor Panel with scannable Markdown report
+kapi gate --review codex --panel auto --format markdown --author-vendor google
+
+# Fast-track dirty-tree preflight audit with custom checklist (advisory_only, merge_eligible=false)
+kapi gate --preflight --review-only --review codex --focus "Verify fail-closed paths & tenant checks" --format markdown
+
+# One-command bounded convergence using built-in Claude fixer + Codex reviewer
+kapi converge --fixer claude --review codex --panel auto --max-rounds 2 --format markdown
+```
 
 ---
 

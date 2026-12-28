@@ -523,6 +523,7 @@ def _build_review_prompt(
     lens_focus: str = "",
     impact_brief: str = "",
     intent_brief_text: str = "",
+    focus_checklist: str = "",
 ) -> str:
     multi = len(candidates) > 1
     lines = [
@@ -568,6 +569,16 @@ def _build_review_prompt(
     if intent_brief_text:
         lines.append(intent_brief_text)
         lines.append("")
+    if focus_checklist:
+        clean_focus = _oracle._redact(focus_checklist.strip())[:8000]
+        if clean_focus:
+            lines.append("## Directed Verification Checklist (--focus)")
+            lines.append(
+                "Explicitly verify every item in this operator-supplied checklist against the mounted "
+                "read-only checkout, in addition to general regressions and security invariants:"
+            )
+            lines.append(clean_focus)
+            lines.append("")
     if impact_brief:
         lines.append(impact_brief)
         lines.append("")
@@ -724,6 +735,7 @@ def run_readonly_review(
     deep_review: bool = False,
     impact_map: dict[str, Any] | None = None,
     intent_brief: dict[str, Any] | None = None,
+    focus_checklist: str = "",
     probe_results: dict[str, dict[str, Any]] | None = None,
     require_corroboration_for_high: bool = False,
 ) -> ReadonlyReviewResult:
@@ -843,6 +855,7 @@ def run_readonly_review(
                     lens_focus=lens,
                     impact_brief=impact_brief_str,
                     intent_brief_text=intent_brief_str,
+                    focus_checklist=focus_checklist,
                 )
                 if verifier_scratch is not None:
                     rt_lines = ""

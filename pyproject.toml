@@ -1,6 +1,6 @@
 [project]
 name = "kapi"
-version = "3.0.0"
+version = "3.1.0"
 description = "The zero-trust Meta-Harness for AI coding agents — clean-checkout oracles, 7 native client integrations (AGY, Codex, Claude, Cursor, Orca, T3Code, MiniMax Code), bidirectional IDE discovery, federated human decision hub, and deterministic check ratchet."
 requires-python = ">=3.11"
 authors = [{ name = "Kapi Contributors" }]
@@ -93,6 +93,7 @@ include = [
     "src/kapi/v3/verification_runtime.py",
     "src/kapi/v3/adjudicator.py",
     "src/kapi/v3/gate_session.py",
+    "src/kapi/v3/gate_format.py",
     "src/kapi/v3/convergence.py",
     "src/kapi/v3/review_panel.py",
     "tests/invariants",
@@ -101,6 +102,7 @@ include = [
     "tests/test_v243_log_review_fixes.py",
     "tests/test_v250_convergence_and_parity.py",
     "tests/test_v300_supremacy_kernel.py",
+    "tests/test_v310_daily_driver_ux.py",
 ]
 
 [tool.pytest.ini_options]

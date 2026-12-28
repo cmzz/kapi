@@ -2,15 +2,15 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v3.0
+# Kapi v3.1
 
-**零信任验证与收敛内核 —— 从结构上全面超越单客户端与手工双审。**
+**零信任验证与收敛内核 —— 快到连热会话里的 AI Agent 都会第一时间主动调用。**
 
-Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收敛内核**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层由 Kapi 提供五位一体的工程真值平面：**0-Token 静态攻击面与调用图（`impact_map`）**、**风险分级跨模型异构复审面板（`codex` + `claude` / `agy`）与 `E0–E4` 证据裁决器**、**L2 实证探针沙箱**、**零污染 `--preflight` + 跨提交有状态 `kapi gate` + 显式有界 `kapi converge --max-rounds 2`**、**按需开启的 `kapi mcp --gate`**，以及**缺陷自动棘轮化复利飞轮（`kapi checks draft`）**。
+Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收敛内核**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层提供：**Oracle 与跨厂商审稿默认双路并行（墙钟耗时砍半）**、`--format markdown` 直读报告、`--review-only` + `--focus` 定向快审、开箱即用的 `kapi converge --fixer codex|claude|agy` 内置预设、0-Token 攻击面调用图（`impact_map`）、风险分级跨模型异构面板与 `E0–E4` 证据裁决器，以及缺陷自动棘轮化复利飞轮（`kapi checks draft`）。
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/version-3.0.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/version-3.1.0-2563eb" alt="Version"></a>
   <a href="#v30-零信任验证与收敛内核五大支柱"><img src="https://img.shields.io/badge/验证内核-E0--E4%20异构面板-dc2626" alt="E0-E4 异构面板"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
@@ -122,6 +122,28 @@ Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收�
 | --- | :---: | --- |
 | **中大型功能、多文件/多仓重构、多路并行开发、强质量红线或无人值守过夜交付** | **显著 `1 + 1 > 2`** | 既完整吃到 Claude/AGY/Codex 原生编码速度与 UI，又叠加了它们天生缺失的「零信任独立验收、隔离并行无冲突合入、跨厂商抓真 Bug、抗重启续跑、统一决策中心与 0-Token 永久防回归」。 |
 | **5 分钟一次性小脚本、单文件改文案、纯主观探索性草图** | **直接裸用原客户端更快** | 没有合入冲突风险或可自动化验收契约时，隔离 Worktree + 干净检出 Oracle 反而是额外摩擦。 |
+
+---
+
+## v3.1 日常主力极速与 Agent 体验升级
+
+基于本仓自举复盘，**Kapi v3.1.0** 打通热会话高频使用的最后 4 处摩擦：
+
+- **Oracle 与跨厂商审稿默认双路并行（墙钟耗时砍半）**：`kapi gate --review codex` 同时在独立检出树起跑全量 Oracle 与 OS-readonly 跨厂商审稿，一趟返回全部测试失败与 P0/P1 审稿缺陷（`--sequential-review` 可回退串行省 Token）。
+- **人类 / Agent 直读 Markdown 报告（`--format markdown`）**：`kapi gate` 与 `kapi converge` 均支持输出清晰可读的 Markdown 表格、攻击面摘要与 `E0–E4` 缺陷清单（默认仍保持机器可读单行 JSON）。
+- **定向快审模式（`--review-only` + `--focus` / `--focus-file`）**：即使仓库尚未配置 `.kapi/verify.toml`，也能直接带自定义核验清单跑防篡改 + `impact_map` + 跨厂商只读审稿——永久标记 `review_only=true, merge_eligible=false`。
+- **零胶水内置修复预设（`kapi converge --fixer codex|claude|agy`）**：无需手写 `--fixer-cmd` 胶水脚本，一条命令在独立分支完成有界收敛，并在第 0 轮前 Fail-Fast 阻断修复者与审稿者同源自审。
+
+```bash
+# Oracle + 异构面板双路并行 + Markdown 直读报告
+kapi gate --review codex --panel auto --format markdown --author-vendor google
+
+# 脏工作区定向快审（不跑重型单测，永久 merge_eligible=false）
+kapi gate --preflight --review-only --review codex --focus "重点检查 fail-closed 与租户隔离" --format markdown
+
+# 一条命令内置 Claude 修复 + Codex 复审有界收敛
+kapi converge --fixer claude --review codex --panel auto --max-rounds 2 --format markdown
+```
 
 ---
 

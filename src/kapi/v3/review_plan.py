@@ -153,8 +153,37 @@ def detect_test_coverage_gaps(
                 except ValueError:
                     toks = seg.split()
                 has_filter_flag = any(
-                    t in ("-k", "-m", "-t", "--grep", "--testNamePattern", "-run", "--run", "-skip", "--skip")
-                    or t.startswith(("-k=", "-m=", "-t=", "--grep=", "-run=", "--run=", "-skip=", "--skip="))
+                    t in (
+                        "-k",
+                        "-m",
+                        "-t",
+                        "--grep",
+                        "--testNamePattern",
+                        "-run",
+                        "--run",
+                        "-skip",
+                        "--skip",
+                        "--ignore",
+                        "--ignore-glob",
+                        "--deselect",
+                        "--collect-only",
+                        "--co",
+                        "--lf",
+                        "--last-failed",
+                    )
+                    or t.startswith((
+                        "-k=",
+                        "-m=",
+                        "-t=",
+                        "--grep=",
+                        "-run=",
+                        "--run=",
+                        "-skip=",
+                        "--skip=",
+                        "--ignore=",
+                        "--ignore-glob=",
+                        "--deselect=",
+                    ))
                     for t in toks
                 )
                 if fam == "go":

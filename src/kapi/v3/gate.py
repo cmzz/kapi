@@ -17,6 +17,7 @@ merging or shipping:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ import shlex
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -209,6 +211,39 @@ def _create_ephemeral_preflight_commit(repo: Path, head_sha: str, tmp_dir: Path)
     return p_ct.stdout.strip()
 
 
+def _has_collectible_python_tests(path: Path) -> bool:
+    """Return True if a Python file defines pytest-collectible tests (`def test_*`, `class Test*`, or `unittest.TestCase` subclass)."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return True  # fail-safe: let pytest surface syntax errors in test files!
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            return True
+        if isinstance(node, ast.ClassDef):
+            if node.name.startswith("Test"):
+                return True
+            for base in node.bases:
+                bname = base.attr if isinstance(base, ast.Attribute) else (base.id if isinstance(base, ast.Name) else "")
+                if bname in ("TestCase", "IsolatedAsyncioTestCase"):
+                    return True
+    return False
+
+
+def _load_focus_checklist(focus_text: str | None, focus_file: str | Path | None) -> str:
+    parts: list[str] = []
+    if focus_text and focus_text.strip():
+        parts.append(_oracle._redact(focus_text.strip()))
+    if focus_file is not None:
+        p = Path(focus_file).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"gate_focus_file_not_found:{p}")
+        body = p.read_text(encoding="utf-8", errors="replace").strip()
+        if body:
+            parts.append(_oracle._redact(body))
+    return "\n\n".join(parts)[:8000]
+
+
 def run_gate(
     repo_root: str | Path,
     *,
@@ -229,8 +264,12 @@ def run_gate(
     intent_text: str | None = None,
     intent_file: str | Path | None = None,
     spec_change: str | None = None,
+    focus_text: str | None = None,
+    focus_file: str | Path | None = None,
     empirical: bool = False,
     preflight: bool = False,
+    review_only: bool = False,
+    parallel_review: bool = True,
     gate_db_path: Path | None = None,
     record_session: bool = True,
     session_repo_root: Path | None = None,
@@ -246,43 +285,51 @@ def run_gate(
         raise ValueError("gate_deep_review_requires_review_engine: pass --review codex|claude|agy")
     if panel_mode != "off" and review_engine == "off":
         raise ValueError("gate_panel_requires_review_engine: pass --review codex|claude|agy")
+    if review_only and review_engine == "off":
+        raise ValueError("gate_review_only_requires_review_engine: pass --review codex|claude|agy")
+    focus_checklist = _load_focus_checklist(focus_text, focus_file)
+
+    is_advisory_mode = bool(preflight or review_only)
+
+    def _early_fail(payload: dict[str, Any]) -> dict[str, Any]:
+        out = {
+            "ok": False,
+            "passed": False,
+            "preflight": bool(preflight),
+            "review_only": bool(review_only),
+            "merge_eligible": False,
+            **({"advisory_only": True} if is_advisory_mode else {}),
+            **payload,
+        }
+        out.setdefault("duration_ms", int((time.monotonic() - t0) * 1000))
+        return out
 
     rc_top, top_out, top_err = _git_out(raw_repo, ["rev-parse", "--show-toplevel"])
     if rc_top != 0 or not top_out:
-        return {"ok": False, "passed": False, "merge_eligible": False, "preflight": bool(preflight), "rejection_reason": f"gate_not_a_git_repo:{top_err}"}
+        return _early_fail({"rejection_reason": f"gate_not_a_git_repo:{top_err}"})
     repo = Path(top_out).resolve()
 
     if allow_kapi_source_edits:
         try:
             _contracts.assert_external_kapi_install(repo)
         except ValueError as exc:
-            return {
-                "ok": False,
-                "passed": False,
-                "merge_eligible": False,
-                "preflight": bool(preflight),
-                "rejection_reason": str(exc),
-                "duration_ms": int((time.monotonic() - t0) * 1000),
-            }
+            return _early_fail({"rejection_reason": str(exc)})
 
     # 1. Fail-closed on dirty working tree (unless explicit non-mutating --preflight advisory)
     rc_st, dirty_out, dirty_err = _git_out(repo, ["status", "--porcelain"])
     if rc_st != 0:
-        return {"ok": False, "passed": False, "merge_eligible": False, "preflight": bool(preflight), "rejection_reason": f"git_status_failed:{dirty_err}"}
+        return _early_fail({"rejection_reason": f"git_status_failed:{dirty_err}"})
     if dirty_out and not preflight:
-        return {
-            "ok": False,
-            "passed": False,
-            "merge_eligible": False,
-            "preflight": False,
-            "rejection_reason": "dirty_worktree_forbidden",
-            "dirty_files": [ln for ln in dirty_out.splitlines() if ln.strip()][:20],
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-        }
+        return _early_fail(
+            {
+                "rejection_reason": "dirty_worktree_forbidden",
+                "dirty_files": [ln for ln in dirty_out.splitlines() if ln.strip()][:20],
+            }
+        )
 
     rc_h, committed_head_sha, err_h = _git_out(repo, ["rev-parse", "--verify", "HEAD^{commit}"])
     if rc_h != 0 or not committed_head_sha:
-        return {"ok": False, "passed": False, "merge_eligible": False, "preflight": bool(preflight), "rejection_reason": f"gate_invalid_head:{err_h}"}
+        return _early_fail({"rejection_reason": f"gate_invalid_head:{err_h}"})
 
     with tempfile.TemporaryDirectory(prefix="kapi-gate-") as tmpdir:
         tmp = Path(tmpdir)
@@ -398,23 +445,27 @@ def run_gate(
                             "duration_ms": int((time.monotonic() - t0) * 1000),
                         }
 
-                # Strictly resolve verify config from trusted base_sha (never fall back to candidate HEAD recipes!)
+                # Strictly resolve verify config from trusted base_sha (optional ONLY in --review-only advisory mode!)
                 try:
                     base_cfg = _resolve_gate_verify_config(
                         base_wt, verify_config_rel=verify_config_rel, test_cmd=test_cmd, auto_deps=auto_deps
                     )
                 except (_vr.VerifyRecipeError, FileNotFoundError) as exc:
-                    return {
-                        "ok": False,
-                        "passed": False,
-                        "merge_eligible": False,
-                        "preflight": bool(preflight),
-                        "infra_blocked": True,
-                        "base_sha": base_sha,
-                        "head_sha": head_sha,
-                        "rejection_reason": f"infra_blocked:gate_base_missing_verify_config:{exc}",
-                        "duration_ms": int((time.monotonic() - t0) * 1000),
-                    }
+                    if review_only:
+                        base_cfg = None
+                    else:
+                        return {
+                            "ok": False,
+                            "passed": False,
+                            "merge_eligible": False,
+                            "preflight": bool(preflight),
+                            "review_only": False,
+                            "infra_blocked": True,
+                            "base_sha": base_sha,
+                            "head_sha": head_sha,
+                            "rejection_reason": f"infra_blocked:gate_base_missing_verify_config:{exc}",
+                            "duration_ms": int((time.monotonic() - t0) * 1000),
+                        }
 
                 # Pillar 4: Always include active `.kapi/checks/manifest.toml` ratchet checks from trusted base_sha
                 # P0-4: Fail CLOSED if manifest.toml exists in base_wt and fails to parse!
@@ -428,16 +479,17 @@ def run_gate(
                             "passed": False,
                             "merge_eligible": False,
                             "preflight": bool(preflight),
+                            "review_only": bool(review_only),
                             "base_sha": base_sha,
                             "head_sha": head_sha,
                             "rejection_reason": f"gate_base_manifest_invalid:{exc}",
                             "duration_ms": int((time.monotonic() - t0) * 1000),
                         }
-                    existing_check_names = {c.name for c in base_cfg.checks}
-                    # Deduplicate ONLY against existing REQUIRED checks with matching argv AND cwd == "."
+                    base_cfg_checks = list(base_cfg.checks) if base_cfg is not None else []
+                    existing_check_names = {c.name for c in base_cfg_checks}
                     existing_required_argvs = {
                         tuple(c.argv)
-                        for c in base_cfg.checks
+                        for c in base_cfg_checks
                         if c.argv and bool(getattr(c, "required", True)) and str(getattr(c, "cwd", ".") or ".") in (".", "./")
                     }
                     has_active_ast_grep = False
@@ -447,7 +499,14 @@ def run_gate(
                         rid = str(rchk.get("id") or "").strip()
                         rcmd = tuple(str(x) for x in (rchk.get("command") or ()) if str(x))
                         if not rid or not rcmd:
-                            continue
+                            return _early_fail(
+                                {
+                                    "infra_blocked": True,
+                                    "base_sha": base_sha,
+                                    "head_sha": head_sha,
+                                    "rejection_reason": f"gate_base_manifest_invalid:active_check_missing_id_or_command:{rid or '?'}",
+                                }
+                            )
                         if str(rchk.get("engine") or "").strip().lower() == "ast-grep":
                             has_active_ast_grep = True
                         rname = f"ratchet-{rid}"
@@ -457,7 +516,7 @@ def run_gate(
                                 all_prot.append(str(rf))
                         if _ratchet.MANIFEST_REL not in all_prot:
                             all_prot.append(_ratchet.MANIFEST_REL)
-                        if rcmd not in existing_required_argvs:
+                        if not review_only and rcmd not in existing_required_argvs:
                             eff_rname = rname if rname not in existing_check_names else f"manifest-{rname}"
                             b_ms = int(rchk.get("budget_ms") or 5000)
                             ratchet_checks_extra.append(
@@ -497,7 +556,7 @@ def run_gate(
                         "duration_ms": int((time.monotonic() - t0) * 1000),
                     }
 
-                for p in base_cfg.protected_paths:
+                for p in (base_cfg.protected_paths if base_cfg is not None else ()):
                     if p not in all_prot:
                         all_prot.append(p)
                 if ".kapi/v3-router.toml" not in all_prot:
@@ -526,7 +585,7 @@ def run_gate(
                 _git_out(repo, ["worktree", "remove", "--force", str(base_wt)])
 
             cfg = base_cfg
-            if ratchet_checks_extra:
+            if cfg is not None and ratchet_checks_extra:
                 cfg = _vr.VerifyConfig(
                     version=cfg.version,
                     source_path=cfg.source_path,
@@ -560,14 +619,13 @@ def run_gate(
             try:
                 raw_tt = _test_tampering.detect_candidates(verify_wt, base_sha, head_sha)
             except _test_tampering.RangeUnreadableError as exc:
-                return {
-                    "ok": False,
-                    "passed": False,
-                    "base_sha": base_sha,
-                    "head_sha": head_sha,
-                    "rejection_reason": f"test_tampering_range_unreadable:{exc}",
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                }
+                return _early_fail(
+                    {
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "rejection_reason": f"test_tampering_range_unreadable:{exc}",
+                    }
+                )
             test_tamper = [dict(x) if isinstance(x, dict) else {"detail": str(x)} for x in raw_tt]
             if test_tamper and ver_prof is not None:
                 decl = _extract_refactor_declaration(log_text)
@@ -618,19 +676,18 @@ def run_gate(
                     if tamper_violations
                     else ("check_tampering_detected" if check_tamper else "test_tampering_detected")
                 )
-                return {
-                    "ok": False,
-                    "passed": False,
-                    "base_sha": base_sha,
-                    "head_sha": head_sha,
-                    "changed_files_count": len(changed_files),
-                    "rejection_reason": reason,
-                    "tamper_violations": tamper_violations,
-                    "test_tampering_candidates": test_tamper,
-                    "check_tampering_findings": check_tamper,
-                    **({"test_adjudication": test_adjudication} if test_adjudication else {}),
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                }
+                return _early_fail(
+                    {
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "changed_files_count": len(changed_files),
+                        "rejection_reason": reason,
+                        "tamper_violations": tamper_violations,
+                        "test_tampering_candidates": test_tamper,
+                        "check_tampering_findings": check_tamper,
+                        **({"test_adjudication": test_adjudication} if test_adjudication else {}),
+                    }
+                )
 
             # Surpass #1: Multi-Language Changed-Test Coverage Guard + Truthful Coverage Receipt
             from . import impact_map as _impact_map_mod
@@ -646,7 +703,7 @@ def run_gate(
             js_runner_cwd: str = "."
             go_runner_prefix: tuple[str, ...] | None = None
             go_runner_cwd: str = "."
-            for chk in cfg.checks:
+            for chk in (cfg.checks if cfg is not None else ()):
                 cmd_s = " ".join(chk.argv) if chk.argv else (chk.shell_cmd or "")
                 chk_cwd = str(getattr(chk, "cwd", ".") or ".")
                 if cmd_s:
@@ -683,20 +740,32 @@ def run_gate(
             cov_gaps = _review_plan.detect_test_coverage_gaps(
                 changed_files, cfg_cmd_strings, command_cwds=cfg_cmd_cwds
             )
-            uncovered_changed_tests = list(cov_gaps["uncovered_changed_tests"])
+            # Filter out non-test production Python modules whose filename starts with `test_` (e.g. `src/kapi/test_tampering.py`)
+            # while keeping genuine colocated tests (`src/pkg/parser_test.py`) AND `unittest.TestCase` subclasses!
+            uncovered_changed_tests = [
+                tf
+                for tf in cov_gaps["uncovered_changed_tests"]
+                if not (
+                    tf.endswith(".py")
+                    and (verify_wt / tf).is_file()
+                    and not _has_collectible_python_tests(verify_wt / tf)
+                )
+            ]
             missing_runner_families = dict(cov_gaps["missing_runner_families"])
             full_suite_families = list(cov_gaps["full_suite_families"])
-            auto_ran_changed_tests: list[str] = []
+            planned_auto_tests_by_recipe: dict[str, list[str]] = {}
+            planned_auto_changed_tests: list[str] = []
             extra_checks: list[_vr.VerifyCheck] = []
 
-            if auto_changed_tests and uncovered_changed_tests:
-                # Auto-run uncovered Python pytest files
+            if not review_only and auto_changed_tests and uncovered_changed_tests:
+                # Auto-run uncovered Python pytest files (verify file actually contains pytest test defs so we never hit exit 5!)
                 if pytest_prefix_argv is not None:
                     norm_cwd = _review_plan.normalize_finding_path(pytest_cwd) if pytest_cwd not in (".", "./", "") else ""
                     py_repo: list[str] = []
                     py_rel: list[str] = []
                     for tf in uncovered_changed_tests:
-                        if not tf.endswith(".py") or not (verify_wt / tf).is_file():
+                        tpath = verify_wt / tf
+                        if not tf.endswith(".py") or not tpath.is_file() or not _has_collectible_python_tests(tpath):
                             continue
                         if norm_cwd:
                             if tf.startswith(norm_cwd + "/"):
@@ -716,7 +785,8 @@ def run_gate(
                                 timeout_sec=300,
                             )
                         )
-                        auto_ran_changed_tests.extend(py_repo)
+                        planned_auto_tests_by_recipe["recipe:auto-changed-tests"] = list(py_repo)
+                        planned_auto_changed_tests.extend(py_repo)
 
                 # Auto-run uncovered JS/TS vitest/jest files
                 if js_runner_prefix is not None:
@@ -744,7 +814,8 @@ def run_gate(
                                 timeout_sec=300,
                             )
                         )
-                        auto_ran_changed_tests.extend(js_repo)
+                        planned_auto_tests_by_recipe["recipe:auto-changed-tests-js"] = list(js_repo)
+                        planned_auto_changed_tests.extend(js_repo)
 
                 # Auto-run uncovered Go test packages
                 if go_runner_prefix is not None:
@@ -770,9 +841,10 @@ def run_gate(
                                 timeout_sec=300,
                             )
                         )
-                        auto_ran_changed_tests.extend(go_repo)
+                        planned_auto_tests_by_recipe["recipe:auto-changed-tests-go"] = list(go_repo)
+                        planned_auto_changed_tests.extend(go_repo)
 
-                if extra_checks:
+                if extra_checks and cfg is not None:
                     cfg = _vr.VerifyConfig(
                         version=cfg.version,
                         source_path=cfg.source_path,
@@ -784,55 +856,16 @@ def run_gate(
                         detected_stack=cfg.detected_stack,
                         deps=cfg.deps,
                     )
-                    ran_set = set(auto_ran_changed_tests)
+                    ran_set = set(planned_auto_changed_tests)
                     uncovered_changed_tests = [tf for tf in uncovered_changed_tests if tf not in ran_set]
 
-            # Execute full final-tier verification recipes on clean checkout
-            oracle_res = _vr.run_verify_recipes(cfg, verify_wt, art_dir, scope="final")
-            # Post-run checkout HEAD immutability parity with oracle.py:641-649
-            rc_post_head, post_head_sha, _ = _git_out(verify_wt, ["rev-parse", "--verify", "HEAD^{commit}"])
-            if rc_post_head != 0 or post_head_sha != head_sha:
-                return {
-                    "ok": False,
-                    "passed": False,
-                    "base_sha": base_sha,
-                    "head_sha": head_sha,
-                    "rejection_reason": "post_run_head_mutated",
-                    "tamper_violations": [f"checkout_head_changed:{head_sha[:12]}->{post_head_sha[:12]}"],
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                }
-            post_tamper = _oracle.verify_protected_hashes(
-                verify_wt,
-                prot_hashes,
-                protected_paths=existing_prot,
-                changed_files=changed_files,
-                allow_kapi_source_edits=allow_kapi_source_edits,
-            )
-            for ap in absent_prot:
-                if (verify_wt / ap).exists() or (verify_wt / ap).is_symlink():
-                    post_tamper.append(f"protected_file_added:{ap}")
-            if post_tamper:
-                return {
-                    "ok": False,
-                    "passed": False,
-                    "base_sha": base_sha,
-                    "head_sha": head_sha,
-                    "rejection_reason": "post_run_protected_tampered",
-                    "tamper_violations": post_tamper,
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                }
-
-            passed = bool(oracle_res.get("passed")) and not bool(oracle_res.get("infra_blocked"))
-            rej_reason = oracle_res.get("rejection_reason")
-            review_out: dict[str, Any] | None = None
-
-            # Optional independent OS-readonly cross-vendor review (or risk-gated heterogeneous panel)
+            # Prepare remediation lineage + review callable BEFORE launching Oracle so both can run IN PARALLEL!
             from . import gate_session as _gate_session
             from . import review_panel as _review_panel
 
             sess_repo = Path(session_repo_root).resolve() if session_repo_root is not None else repo
             rem_ctx: dict[str, Any] | None = None
-            if passed and ver_prof is not None and record_session and not preflight:
+            if ver_prof is not None and record_session and not preflight:
                 try:
                     rem_ctx = _gate_session.load_gate_remediation_context(
                         repo_root=sess_repo,
@@ -843,14 +876,19 @@ def run_gate(
                 except Exception:
                     rem_ctx = None
 
-            if passed and ver_prof is not None:
-                oracle_note = f"final-tier checks passed ({len(oracle_res.get('checks') or [])} checks)"
-                if auto_ran_changed_tests:
-                    oracle_note += f"; auto-executed {len(auto_ran_changed_tests)} changed test file(s): {', '.join(auto_ran_changed_tests[:6])}"
+            def _build_oracle_note(prefix: str, *, concurrent: bool = False) -> str:
+                note = prefix
+                if planned_auto_changed_tests:
+                    verb = "planned for concurrent execution" if concurrent else "auto-executed"
+                    note += f"; {verb} {len(planned_auto_changed_tests)} changed test file(s): {', '.join(planned_auto_changed_tests[:6])}"
                 if uncovered_changed_tests:
-                    oracle_note += f"; WARNING: uncovered changed test file(s) NOT run by Oracle: {', '.join(uncovered_changed_tests[:6])}"
+                    note += f"; WARNING: uncovered changed test file(s) NOT run by Oracle: {', '.join(uncovered_changed_tests[:6])}"
                 if missing_runner_families:
-                    oracle_note += f"; WARNING: changed test file(s) have NO configured runner: {json.dumps(missing_runner_families, ensure_ascii=False)[:240]}"
+                    note += f"; WARNING: changed test file(s) have NO configured runner: {json.dumps(missing_runner_families, ensure_ascii=False)[:240]}"
+                return note
+
+            def _execute_review(oracle_note: str) -> tuple[bool, str | None, dict[str, Any]]:
+                assert ver_prof is not None
                 cand_list = [
                     _ro_review.RepoCandidate(
                         repo_key=repo.name,
@@ -862,7 +900,7 @@ def run_gate(
                 ]
                 try:
                     if panel_mode != "off":
-                        review_out = _review_panel.run_review_panel(
+                        out_d = _review_panel.run_review_panel(
                             title=f"Pre-Merge Zero-Trust Gate ({repo.name})",
                             objective=(
                                 f"Independent read-only audit of {base_sha[:10]}..{head_sha[:10]} "
@@ -880,39 +918,131 @@ def run_gate(
                             deep_review=deep_review,
                             impact_map=impact,
                             intent_brief=intent_brief,
+                            focus_checklist=focus_checklist,
                             remediation_context=rem_ctx,
                             empirical=empirical,
                         )
-                        if review_out.get("verdict") != "approve":
-                            passed = False
-                            rej_reason = review_out.get("rejection_reason") or "readonly_review_blocking_findings"
-                    else:
-                        rr = _ro_review.run_readonly_review(
-                            title=f"Pre-Merge Zero-Trust Gate ({repo.name})",
-                            objective=(
-                                f"Independent read-only audit of {base_sha[:10]}..{head_sha[:10]} "
-                                f"({len(changed_files)} changed file(s)). Report ONLY anchored P0/P1 blocking defects."
-                            ),
-                            candidates=cand_list,
-                            verifier_profile=ver_prof,
-                            generator_identities=gen_idents,
-                            timeout_sec=300,
-                            review_runner=review_runner,
-                            reasoning_effort=review_effort,
-                            deep_review=deep_review,
-                            impact_map=impact,
-                            intent_brief=intent_brief,
-                            remediation_context=rem_ctx,
-                            empirical=empirical,
-                        )
-                        review_out = rr.to_dict()
-                        if rr.verdict != "approve":
-                            passed = False
-                            rej_reason = rr.rejection_reason or "readonly_review_blocking_findings"
+                        ok_rev = out_d.get("verdict") == "approve"
+                        return ok_rev, (None if ok_rev else (out_d.get("rejection_reason") or "readonly_review_blocking_findings")), out_d
+                    rr = _ro_review.run_readonly_review(
+                        title=f"Pre-Merge Zero-Trust Gate ({repo.name})",
+                        objective=(
+                            f"Independent read-only audit of {base_sha[:10]}..{head_sha[:10]} "
+                            f"({len(changed_files)} changed file(s)). Report ONLY anchored P0/P1 blocking defects."
+                        ),
+                        candidates=cand_list,
+                        verifier_profile=ver_prof,
+                        generator_identities=gen_idents,
+                        timeout_sec=300,
+                        review_runner=review_runner,
+                        reasoning_effort=review_effort,
+                        deep_review=deep_review,
+                        impact_map=impact,
+                        intent_brief=intent_brief,
+                        focus_checklist=focus_checklist,
+                        remediation_context=rem_ctx,
+                        empirical=empirical,
+                    )
+                    out_d = rr.to_dict()
+                    ok_rev = rr.verdict == "approve"
+                    return ok_rev, (None if ok_rev else (rr.rejection_reason or "readonly_review_blocking_findings")), out_d
                 except _ro_review.ReadonlyReviewError as exc:
-                    passed = False
-                    rej_reason = f"gate_review_failed:{exc}"
-                    review_out = {"verdict": "reject", "engine": review_engine, "error": str(exc)}
+                    return False, f"gate_review_failed:{exc}", {"verdict": "reject", "engine": review_engine, "error": str(exc)}
+
+            did_parallel_review = False
+            review_out: dict[str, Any] | None = None
+            review_ok = True
+            review_rej: str | None = None
+
+            if review_only:
+                oracle_res: dict[str, Any] = {"passed": True, "infra_blocked": False, "checks": [], "duration_ms": 0}
+                review_ok, review_rej, review_out = _execute_review(
+                    "review-only fast-track (Oracle checks skipped; advisory_only, merge_eligible=false)"
+                )
+            elif ver_prof is not None and parallel_review and cfg is not None:
+                # v3.1.0 Velocity Breakthrough: Run Oracle (verify_wt) and Cross-Vendor Review (separate OS-readonly clone) IN PARALLEL!
+                # Collect both futures independently so an exception in one never discards the sibling or skips post-run integrity checks!
+                did_parallel_review = True
+                par_note = _build_oracle_note(
+                    f"Oracle final-tier checks running concurrently on separate clean checkout ({len(cfg.checks)} check(s))",
+                    concurrent=True,
+                )
+                with ThreadPoolExecutor(max_workers=2) as gate_pool:
+                    o_fut = gate_pool.submit(_vr.run_verify_recipes, cfg, verify_wt, art_dir, scope="final")
+                    r_fut = gate_pool.submit(_execute_review, par_note)
+                    try:
+                        oracle_res = o_fut.result()
+                    except Exception as exc:
+                        oracle_res = {
+                            "passed": False,
+                            "infra_blocked": True,
+                            "checks": [],
+                            "duration_ms": 0,
+                            "rejection_reason": f"oracle_execution_error:{exc}",
+                        }
+                    try:
+                        review_ok, review_rej, review_out = r_fut.result()
+                    except Exception as exc:
+                        review_ok = False
+                        review_rej = f"gate_review_failed:{exc}"
+                        review_out = {"verdict": "reject", "infra_blocked": True, "engine": review_engine, "error": str(exc)}
+            else:
+                assert cfg is not None
+                oracle_res = _vr.run_verify_recipes(cfg, verify_wt, art_dir, scope="final")
+
+            # Post-run checkout HEAD & protected-path immutability check (fail-closed!)
+            if not review_only:
+                rc_post_head, post_head_sha, _ = _git_out(verify_wt, ["rev-parse", "--verify", "HEAD^{commit}"])
+                if rc_post_head != 0 or post_head_sha != head_sha:
+                    return {
+                        "ok": False,
+                        "passed": False,
+                        "preflight": bool(preflight),
+                        "review_only": False,
+                        "merge_eligible": False,
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "rejection_reason": "post_run_head_mutated",
+                        "tamper_violations": [f"checkout_head_changed:{head_sha[:12]}->{post_head_sha[:12]}"],
+                        "duration_ms": int((time.monotonic() - t0) * 1000),
+                    }
+                post_tamper = _oracle.verify_protected_hashes(
+                    verify_wt,
+                    prot_hashes,
+                    protected_paths=existing_prot,
+                    changed_files=changed_files,
+                    allow_kapi_source_edits=allow_kapi_source_edits,
+                )
+                for ap in absent_prot:
+                    if (verify_wt / ap).exists() or (verify_wt / ap).is_symlink():
+                        post_tamper.append(f"protected_file_added:{ap}")
+                if post_tamper:
+                    return {
+                        "ok": False,
+                        "passed": False,
+                        "preflight": bool(preflight),
+                        "review_only": False,
+                        "merge_eligible": False,
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "rejection_reason": "post_run_protected_tampered",
+                        "tamper_violations": post_tamper,
+                        "duration_ms": int((time.monotonic() - t0) * 1000),
+                    }
+
+            oracle_passed = bool(oracle_res.get("passed")) and not bool(oracle_res.get("infra_blocked"))
+            if not review_only and not did_parallel_review and oracle_passed and ver_prof is not None:
+                seq_note = _build_oracle_note(
+                    f"final-tier checks passed ({len(oracle_res.get('checks') or [])} checks)"
+                )
+                review_ok, review_rej, review_out = _execute_review(seq_note)
+
+            passed = oracle_passed and review_ok
+            rej_reason = (
+                oracle_res.get("rejection_reason")
+                if not oracle_passed
+                else (review_rej if not review_ok else None)
+            )
 
             checks_summary = []
             skipped_recipe_ids: set[str] = set()
@@ -938,10 +1068,9 @@ def run_gate(
                     **({"failure_tail": excerpt} if excerpt else {}),
                 })
 
-            # Derive executed full_suite_families & uncovered tests STRICTLY from positively executed non-skipped result rows!
             executed_cmds: list[str] = []
             executed_cwds: list[str] = []
-            for chk in cfg.checks:
+            for chk in (cfg.checks if cfg is not None else ()):
                 rid = f"recipe:{chk.name}"
                 if rid not in executed_recipe_ids:
                     continue
@@ -953,15 +1082,40 @@ def run_gate(
                 changed_files, executed_cmds, command_cwds=executed_cwds
             )
             executed_full_suite_families = list(executed_gaps["full_suite_families"])
-            executed_uncovered = list(executed_gaps["uncovered_changed_tests"])
+            executed_uncovered = [
+                tf
+                for tf in executed_gaps["uncovered_changed_tests"]
+                if not (
+                    tf.endswith(".py")
+                    and (verify_wt / tf).is_file()
+                    and not _has_collectible_python_tests(verify_wt / tf)
+                )
+            ]
 
+            executed_auto_changed_tests: list[str] = []
+            for rec_id, tfiles in planned_auto_tests_by_recipe.items():
+                if rec_id in executed_recipe_ids:
+                    executed_auto_changed_tests.extend(tfiles)
+
+            is_advisory = bool(preflight or review_only)
+            verify_src = (
+                "review-only"
+                if review_only
+                else (
+                    (cfg.source_path or (f"auto:{cfg.detected_stack}" if cfg.detected_stack else "test-cmd"))
+                    if cfg is not None
+                    else "none"
+                )
+            )
             result: dict[str, Any] = {
                 "ok": passed,
                 "passed": passed,
                 "preflight": bool(preflight),
-                "merge_eligible": bool(passed and not preflight),
-                **({"advisory_only": True} if preflight else {}),
-                "infra_blocked": bool(oracle_res.get("infra_blocked")),
+                "review_only": bool(review_only),
+                "parallel_review": bool(did_parallel_review),
+                "merge_eligible": bool(passed and not is_advisory),
+                **({"advisory_only": True} if is_advisory else {}),
+                "infra_blocked": bool(oracle_res.get("infra_blocked")) or bool((review_out or {}).get("infra_blocked")),
                 "base_sha": base_sha,
                 "head_sha": head_sha,
                 "changed_files_count": len(changed_files),
@@ -969,14 +1123,15 @@ def run_gate(
                 "high_risk_files": high_risk_files,
                 "impact_map": impact,
                 "remediation_aware": bool(rem_ctx),
-                "auto_ran_changed_tests": auto_ran_changed_tests,
-                "uncovered_changed_tests": uncovered_changed_tests,
+                "auto_ran_changed_tests": executed_auto_changed_tests,
+                "uncovered_changed_tests": executed_uncovered,
                 "coverage_receipt": {
-                    "verify_source": cfg.source_path or (f"auto:{cfg.detected_stack}" if cfg.detected_stack else "test-cmd"),
+                    "verify_source": verify_src,
                     "planned_full_suite_families": full_suite_families,
                     "full_suite_families": executed_full_suite_families,
                     "full_test_suite_run": bool(executed_full_suite_families),
-                    "auto_ran_changed_tests": auto_ran_changed_tests,
+                    "planned_auto_changed_tests": planned_auto_changed_tests,
+                    "auto_ran_changed_tests": executed_auto_changed_tests,
                     "uncovered_changed_tests": executed_uncovered,
                     "missing_runner_families": missing_runner_families,
                     "ratchet_checks_run": [
@@ -1004,7 +1159,7 @@ def run_gate(
             }
             result["gate_digest"] = hashlib.sha256(
                 json.dumps(
-                    {k: result[k] for k in ("passed", "preflight", "merge_eligible", "base_sha", "head_sha", "checks", "review")},
+                    {k: result[k] for k in ("passed", "preflight", "review_only", "merge_eligible", "base_sha", "head_sha", "checks", "review")},
                     sort_keys=True,
                     ensure_ascii=True,
                 ).encode("utf-8")

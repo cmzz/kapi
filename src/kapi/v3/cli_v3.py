@@ -644,6 +644,14 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
                         help="Enable L2 empirical verification scratchpad with shared read-only runtime for Codex reviewer")
     p_gate.add_argument("--preflight", action="store_true",
                         help="Non-mutating advisory verification on dirty working tree (ephemeral snapshot; permanently stamped merge_eligible=false)")
+    p_gate.add_argument("--review-only", dest="review_only", action="store_true",
+                        help="Skip Oracle test suite and run fast-track anti-tamper + impact map + cross-vendor review (advisory only; permanently stamped merge_eligible=false)")
+    p_gate.add_argument("--sequential-review", dest="sequential_review", action="store_true",
+                        help="Run Oracle before starting review instead of default parallel Oracle+Review execution")
+    p_gate.add_argument("--focus", dest="focus_text", default=None, help="Directed verification checklist injected into cross-vendor reviewer prompt")
+    p_gate.add_argument("--focus-file", dest="focus_file", default=None, help="Path to markdown/text directed verification checklist file")
+    p_gate.add_argument("--format", dest="output_format", choices=["json", "markdown"], default="json",
+                        help="Output format (default: json; markdown prints human/agent-readable report)")
     p_gate.add_argument("--intent", dest="intent_text", default=None, help="Short authoritative acceptance intent brief")
     p_gate.add_argument("--intent-file", dest="intent_file", default=None, help="Path to markdown/text intent or acceptance brief file")
     p_gate.add_argument("--spec", dest="spec_change", default=None, help="OpenSpec change ID under openspec/changes/<id>/")
@@ -654,11 +662,13 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gate.add_argument("--allow-kapi-source-edits", action="store_true", help="Allow edits to src/kapi/**")
     p_gate.set_defaults(handler=cmd_gate, _cmd_path="gate")
 
-    # ===== converge (Explicit Bounded Verify -> Fix -> Re-Verify Loop, v3.0.0) =====
+    # ===== converge (Explicit Bounded Verify -> Fix -> Re-Verify Loop, v3.0.0 → v3.1.0) =====
     p_conv = sub.add_parser("converge", help="Explicit bounded verify -> fix -> re-verify convergence loop in an isolated branch/worktree (never auto-merges)")
     p_conv.add_argument("--repo", default=".", help="Repository path (default: cwd)")
     p_conv.add_argument("--base", dest="base_ref", default=None, help="Base commit/branch for verification")
-    p_conv.add_argument("--fixer-cmd", dest="fixer_cmd", required=True, help="Shell command invoked on each remediation round with KAPI_REMEDIATION_FILE env var")
+    p_conv.add_argument("--fixer", dest="fixer", choices=["codex", "claude", "agy"], default=None,
+                        help="Built-in first-class fixer preset (codex|claude|agy; enforces cross-vendor isolation against --review)")
+    p_conv.add_argument("--fixer-cmd", dest="fixer_cmd", default=None, help="Custom shell command invoked on each remediation round with KAPI_REMEDIATION_FILE env var")
     p_conv.add_argument("--max-rounds", dest="max_rounds", type=int, default=2, help="Maximum bounded remediation rounds (default: 2, hard cap: 3)")
     p_conv.add_argument("--verify-config", default=None, help="Repo-relative path to `.kapi/verify.toml`")
     p_conv.add_argument("--test-cmd", default=None, help="Fallback verification command")
@@ -666,11 +676,15 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_conv.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude", "agy"], default="off")
     p_conv.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default="off")
     p_conv.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto")
+    p_conv.add_argument("--sequential-review", dest="sequential_review", action="store_true")
     p_conv.add_argument("--deep", dest="deep_review", action="store_true")
     p_conv.add_argument("--empirical", action="store_true")
     p_conv.add_argument("--intent", dest="intent_text", default=None)
     p_conv.add_argument("--intent-file", dest="intent_file", default=None)
     p_conv.add_argument("--spec", dest="spec_change", default=None)
+    p_conv.add_argument("--focus", dest="focus_text", default=None)
+    p_conv.add_argument("--focus-file", dest="focus_file", default=None)
+    p_conv.add_argument("--format", dest="output_format", choices=["json", "markdown"], default="json")
     p_conv.add_argument("--author-vendor", default=None)
     p_conv.add_argument("--protected-path", action="append", default=[])
     p_conv.add_argument("--allow-kapi-source-edits", action="store_true")
@@ -2076,6 +2090,7 @@ def cmd_task_add_remediation(args: argparse.Namespace) -> None:
 
 def cmd_gate(args: argparse.Namespace) -> None:
     from . import gate as _gate
+    from . import gate_format as _gate_format
 
     try:
         res = _gate.run_gate(
@@ -2095,10 +2110,17 @@ def cmd_gate(args: argparse.Namespace) -> None:
             intent_text=getattr(args, "intent_text", None),
             intent_file=getattr(args, "intent_file", None),
             spec_change=getattr(args, "spec_change", None),
+            focus_text=getattr(args, "focus_text", None),
+            focus_file=getattr(args, "focus_file", None),
             empirical=bool(getattr(args, "empirical", False)),
             preflight=bool(getattr(args, "preflight", False)),
+            review_only=bool(getattr(args, "review_only", False)),
+            parallel_review=not bool(getattr(args, "sequential_review", False)),
         )
-        _io.emit(res)
+        if str(getattr(args, "output_format", "json") or "json") == "markdown":
+            print(_gate_format.format_gate_markdown(res), end="")
+        else:
+            _io.emit(res)
         if not res.get("passed"):
             sys.exit(1)
     except Exception as exc:
@@ -2107,12 +2129,14 @@ def cmd_gate(args: argparse.Namespace) -> None:
 
 def cmd_converge(args: argparse.Namespace) -> None:
     from . import convergence as _convergence
+    from . import gate_format as _gate_format
 
     try:
         raw_max_rounds = getattr(args, "max_rounds", None)
         res = _convergence.run_convergence(
             args.repo,
-            fixer_cmd=args.fixer_cmd,
+            fixer=getattr(args, "fixer", None),
+            fixer_cmd=getattr(args, "fixer_cmd", None),
             max_rounds=2 if raw_max_rounds is None else int(raw_max_rounds),
             base_ref=args.base_ref,
             verify_config_rel=args.verify_config,
@@ -2129,9 +2153,15 @@ def cmd_converge(args: argparse.Namespace) -> None:
             intent_text=getattr(args, "intent_text", None),
             intent_file=getattr(args, "intent_file", None),
             spec_change=getattr(args, "spec_change", None),
+            focus_text=getattr(args, "focus_text", None),
+            focus_file=getattr(args, "focus_file", None),
+            parallel_review=not bool(getattr(args, "sequential_review", False)),
             keep_worktree=bool(getattr(args, "keep_worktree", False)),
         )
-        _io.emit(res)
+        if str(getattr(args, "output_format", "json") or "json") == "markdown":
+            print(_gate_format.format_converge_markdown(res), end="")
+        else:
+            _io.emit(res)
         if not res.get("converged"):
             sys.exit(1)
     except Exception as exc:
