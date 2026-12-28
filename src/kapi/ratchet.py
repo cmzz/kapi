@@ -371,13 +371,40 @@ def _verify_ast_grep_json_red(stdout: str, check_id: str) -> tuple[bool, str | N
     return False, "red_invalid_engine_error"
 
 
+def _split_cmd_env(argv: list[str]) -> tuple[dict[str, str], list[str]]:
+    from .v3 import verify_recipes as _vr
+
+    env_overrides, cmd_argv = _vr.split_leading_env_argv(argv)
+    return env_overrides, list(cmd_argv)
+
+
 def _has_binary(argv: list[str], which_fn: Callable[[str], str | None]) -> bool:
     if not argv:
         return False
-    exe = argv[0]
+    try:
+        _, cmd_argv = _split_cmd_env(argv)
+    except Exception:
+        return False
+    if not cmd_argv:
+        return False
+    exe = cmd_argv[0]
     if "/" in exe:
         return Path(exe).exists()
     return which_fn(exe) is not None
+
+
+def _run_cmd_with_env(
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    argv: list[str],
+    *,
+    cwd: str,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    env_overrides, cmd_argv = _split_cmd_env(argv)
+    if env_overrides:
+        merged_env = {**os.environ, **env_overrides}
+        return runner(cmd_argv, shell=False, cwd=cwd, env=merged_env, capture_output=True, text=True, timeout=timeout)
+    return runner(cmd_argv, shell=False, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
 def prove_check(
@@ -420,14 +447,28 @@ def prove_check(
     if not norm_files:
         raise RatchetError("invalid_check_file_scope:empty")
 
+    # 二进制存在性 & 安全前缀 Fail-Closed
+    try:
+        _, eff_cmd_argv = _split_cmd_env(command)
+    except Exception as exc:
+        return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:{exc}", "check_id": check_id}
     # ast-grep 强制始终执行 sg test（不允许自定义 test_command 绕过）
-    effective_test_command = ([command[0], "test", "-c", SGCONFIG_REL, "--filter", f"^{check_id}$"] if engine == "ast-grep" else test_command)
-
-    # 二进制存在性 Fail-Closed
+    effective_test_command = (
+        [eff_cmd_argv[0], "test", "-c", SGCONFIG_REL, "--filter", f"^{check_id}$"]
+        if (engine == "ast-grep" and eff_cmd_argv)
+        else test_command
+    )
+    if effective_test_command:
+        try:
+            _, eff_test_argv = _split_cmd_env(effective_test_command)
+        except Exception as exc:
+            return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:{exc}", "check_id": check_id}
+    else:
+        eff_test_argv = []
     if not _has_binary(command, which_fn):
-        return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:missing_bin:{command[0]}", "check_id": check_id}
+        return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:missing_bin:{eff_cmd_argv[0] if eff_cmd_argv else '?'}", "check_id": check_id}
     if effective_test_command and not _has_binary(effective_test_command, which_fn):
-        return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:missing_bin:{effective_test_command[0]}", "check_id": check_id}
+        return {"ok": True, "passed": False, "infra_blocked": True, "reason": f"infra_blocked:missing_bin:{eff_test_argv[0] if eff_test_argv else '?'}", "check_id": check_id}
 
     base_sha = _git_rev_parse(repo, base_ref)
     head_sha = _git_rev_parse(repo, head_ref)
@@ -460,7 +501,7 @@ def prove_check(
                 red_cmd = list(command)
                 if "--json" not in red_cmd:
                     red_cmd.append("--json")
-                proc = runner(red_cmd, shell=False, cwd=str(wt_base), capture_output=True, text=True, timeout=timeout_sec)
+                proc = _run_cmd_with_env(runner, red_cmd, cwd=str(wt_base), timeout=timeout_sec)
                 if proc.returncode == 0:
                     return _build_receipt(
                         check_id=check_id, layer=layer, engine=engine, proof_mode=proof_mode,
@@ -482,7 +523,7 @@ def prove_check(
             elif engine in ("invariant-test", "regression-test"):
                 junit_path = tmp_parent / "base-red-junit.xml"
                 red_cmd = [*command, f"--junitxml={junit_path}"]
-                proc = runner(red_cmd, shell=False, cwd=str(wt_base), capture_output=True, text=True, timeout=timeout_sec)
+                proc = _run_cmd_with_env(runner, red_cmd, cwd=str(wt_base), timeout=timeout_sec)
                 if proc.returncode == 0:
                     return _build_receipt(
                         check_id=check_id, layer=layer, engine=engine, proof_mode=proof_mode,
@@ -510,7 +551,7 @@ def prove_check(
                     )
                 red_verified = True
             else:
-                proc = runner(command, shell=False, cwd=str(wt_base), capture_output=True, text=True, timeout=timeout_sec)
+                proc = _run_cmd_with_env(runner, command, cwd=str(wt_base), timeout=timeout_sec)
                 if proc.returncode == 0:
                     return _build_receipt(
                         check_id=check_id, layer=layer, engine=engine, proof_mode=proof_mode,
@@ -541,7 +582,7 @@ def prove_check(
                     budget_ms=budget_ms, red_verified=False, green_runs=0, median_ms=None,
                     passed=False, reason="fixture_red_requires_test_command", receipt_out=receipt_out,
                 )
-            tproc = runner(effective_test_command, shell=False, cwd=str(wt_head), capture_output=True, text=True, timeout=timeout_sec)
+            tproc = _run_cmd_with_env(runner, effective_test_command, cwd=str(wt_head), timeout=timeout_sec)
             if tproc.returncode != 0:
                 return _build_receipt(
                     check_id=check_id, layer=layer, engine=engine, proof_mode=proof_mode,
@@ -554,7 +595,7 @@ def prove_check(
 
         # 阶段 2：ast-grep / test_command 对照验真（base_red 下若配置或默认有 test_command 必跑绿）
         if proof_mode == "base_red" and effective_test_command:
-            tproc = runner(effective_test_command, shell=False, cwd=str(wt_head), capture_output=True, text=True, timeout=timeout_sec)
+            tproc = _run_cmd_with_env(runner, effective_test_command, cwd=str(wt_head), timeout=timeout_sec)
             if tproc.returncode != 0:
                 return _build_receipt(
                     check_id=check_id, layer=layer, engine=engine, proof_mode=proof_mode,
@@ -568,7 +609,7 @@ def prove_check(
         durations_ms: list[int] = []
         for idx in range(repeat):
             t0 = time.monotonic()
-            gproc = runner(command, shell=False, cwd=str(wt_head), capture_output=True, text=True, timeout=timeout_sec)
+            gproc = _run_cmd_with_env(runner, command, cwd=str(wt_head), timeout=timeout_sec)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             durations_ms.append(elapsed_ms)
             if gproc.returncode != 0:
@@ -857,6 +898,21 @@ def run_checks(
     infra_blocked = False
     for chk in targets:
         cmd = list(chk.get("command") or [])
+        try:
+            _, eff_cmd = _split_cmd_env(cmd)
+        except Exception as exc:
+            infra_blocked = True
+            all_passed = False
+            results.append({
+                "id": chk["id"],
+                "layer": chk["layer"],
+                "engine": chk["engine"],
+                "passed": False,
+                "infra_blocked": True,
+                "reason": str(exc),
+                "duration_ms": 0,
+            })
+            continue
         if not _has_binary(cmd, which_fn):
             infra_blocked = True
             all_passed = False
@@ -866,13 +922,13 @@ def run_checks(
                 "engine": chk["engine"],
                 "passed": False,
                 "infra_blocked": True,
-                "reason": f"missing_bin:{cmd[0] if cmd else '?'}",
+                "reason": f"missing_bin:{eff_cmd[0] if eff_cmd else '?'}",
                 "duration_ms": 0,
             })
             continue
         t0 = time.monotonic()
         try:
-            proc = runner(cmd, shell=False, cwd=str(repo), capture_output=True, text=True, timeout=timeout_sec)
+            proc = _run_cmd_with_env(runner, cmd, cwd=str(repo), timeout=timeout_sec)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             ok = proc.returncode == 0
             if not ok:
@@ -966,7 +1022,11 @@ def audit_checks(
         by_layer[c["layer"]] = by_layer.get(c["layer"], 0) + 1
         cmd = list(c.get("command") or [])
         if cmd and not _has_binary(cmd, which_fn):
-            missing_bins.add(cmd[0])
+            try:
+                _, eff_cmd = _split_cmd_env(cmd)
+                missing_bins.add(eff_cmd[0] if eff_cmd else cmd[0])
+            except Exception:
+                missing_bins.add(cmd[0])
         for rel in c.get("files") or []:
             if not (repo / rel).is_file():
                 missing_files.append(rel)

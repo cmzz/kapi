@@ -584,6 +584,109 @@ class KapiStore:
             )
         return self.get_goal(gid)
 
+    def supersede_empty_goals_for_replacement(
+        self,
+        *,
+        replacement_goal_id: str,
+        repo_root: str | Path,
+        base_branch: str,
+        title: str,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Atomically abort older untouched 0-attempt active goals on the same `(repo_root, base_branch, title)`.
+
+        Runs inside a single `BEGIN IMMEDIATE` transaction so concurrent attempt reservations
+        cannot race with the emptiness check and two concurrent launches cannot mutually abort
+        each other (strict `(created_at, goal_id)` ordering + active check on replacement).
+        """
+        resolved_repo = str(Path(repo_root).resolve())
+        superseded: list[str] = []
+        active_siblings: list[dict[str, Any]] = []
+        now = _utc_now()
+        with self._tx() as conn:
+            rep = conn.execute(
+                "SELECT goal_id, phase, created_at FROM goals WHERE goal_id = ?",
+                (replacement_goal_id,),
+            ).fetchone()
+            if not rep or str(rep["phase"]) != "active":
+                return [], []
+            rep_created = float(rep["created_at"] or 0.0)
+            candidates = conn.execute(
+                """
+                SELECT goal_id, revision, rounds_completed, created_at
+                FROM goals
+                WHERE goal_id != ?
+                  AND phase = 'active'
+                  AND repo_root = ?
+                  AND base_branch = ?
+                  AND title = ?
+                ORDER BY created_at ASC, goal_id ASC
+                """,
+                (replacement_goal_id, resolved_repo, base_branch, title),
+            ).fetchall()
+            for row in candidates:
+                pgid = str(row["goal_id"])
+                p_rounds = int(row["rounds_completed"] or 0)
+                p_created = float(row["created_at"] or 0.0)
+                is_older = (p_created < rep_created) or (p_created == rep_created and pgid < replacement_goal_id)
+                att_cnt = int(
+                    conn.execute("SELECT COUNT(*) FROM attempts WHERE goal_id = ?", (pgid,)).fetchone()[0]
+                )
+                ledger_cnt = int(
+                    conn.execute("SELECT COUNT(*) FROM budget_ledger WHERE goal_id = ?", (pgid,)).fetchone()[0]
+                )
+                cp_cnt = int(
+                    conn.execute("SELECT COUNT(*) FROM checkpoints WHERE goal_id = ?", (pgid,)).fetchone()[0]
+                )
+                apr_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM human_approvals WHERE goal_id = ?",
+                        (pgid,),
+                    ).fetchone()[0]
+                )
+                is_untouched = (p_rounds == 0 and att_cnt == 0 and ledger_cnt == 0 and cp_cnt == 0 and apr_cnt == 0)
+                if is_older and is_untouched:
+                    cur = conn.execute(
+                        """
+                        UPDATE goals
+                        SET phase = 'aborted',
+                            revision = revision + 1,
+                            blocked_code = 'superseded_empty_goal',
+                            blocked_message = ?,
+                            updated_at = ?
+                        WHERE goal_id = ?
+                          AND phase = 'active'
+                          AND rounds_completed = 0
+                          AND NOT EXISTS (SELECT 1 FROM attempts WHERE goal_id = ?)
+                          AND NOT EXISTS (SELECT 1 FROM budget_ledger WHERE goal_id = ?)
+                          AND NOT EXISTS (SELECT 1 FROM checkpoints WHERE goal_id = ?)
+                          AND NOT EXISTS (SELECT 1 FROM human_approvals WHERE goal_id = ?)
+                        """,
+                        (
+                            f"Superseded before first attempt by replacement goal {replacement_goal_id}",
+                            now,
+                            pgid,
+                            pgid,
+                            pgid,
+                            pgid,
+                            pgid,
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        self._append_event(
+                            conn,
+                            pgid,
+                            "goal.phase_changed",
+                            {
+                                "phase": "aborted",
+                                "blocked_code": "superseded_empty_goal",
+                                "superseded_by": replacement_goal_id,
+                            },
+                        )
+                        superseded.append(pgid)
+                        continue
+                active_siblings.append({"goal_id": pgid, "rounds_completed": p_rounds, "attempts": att_cnt})
+        return superseded, active_siblings
+
     def _row_to_goal(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["protected_paths"] = json.loads(d.pop("protected_paths_json", "[]") or "[]")

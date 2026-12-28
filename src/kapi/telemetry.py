@@ -133,6 +133,13 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
     "check.promoted": frozenset({"proj_key", "check_id", "layer", "engine", "recipe_name"}),
     "check.retired": frozenset({"proj_key", "check_id", "status", "reason", "superseded_by"}),
     "check.caught": frozenset({"proj_key", "check_id", "layer", "engine", "duration_ms"}),
+    # Fast-Track Gate（kapi gate）：单次门禁运行观测指标（耗时、收敛轮次、阻断与降级计数）
+    "gate.run": frozenset({
+        "proj_key", "canonical_proj_key", "session_id", "run_id", "passed",
+        "preflight", "review_only", "merge_eligible", "risk_level", "panel_mode",
+        "remediation_round", "blocking_count", "deferred_count", "duration_ms",
+        "oracle_duration_ms", "review_duration_ms", "rejection_reason", "verifier_profile",
+    }),
 }
 
 # token 估算系数：bytes / 4 ≈ tokens（OpenAI/Anthropic tokenizer 在中英混合文本上的中位数）。

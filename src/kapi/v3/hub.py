@@ -465,6 +465,58 @@ def build_approval_details(goal: dict[str, Any], approval: dict[str, Any], snap:
     }
 
 
+def _extract_final_review_remediation_summary(
+    store: KapiStore,
+    goal_id: str,
+    tasks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build redacted final-review remediation metadata for Priority-0 approvals and Priority-1 blockers."""
+    out: dict[str, Any] = {}
+    try:
+        out["remediation_rounds_used"] = int(store.count_events(goal_id, "remediation.added"))
+    except Exception:
+        out["remediation_rounds_used"] = 0
+    try:
+        tasks_by_id = {str(t.get("task_id") or ""): t for t in tasks}
+        final_rej_atts = [
+            a
+            for a in sorted(
+                store.list_attempts(goal_id),
+                key=lambda x: (float(x.get("created_at") or 0.0), str(x.get("attempt_id") or "")),
+                reverse=True,
+            )
+            if (tasks_by_id.get(str(a.get("task_id") or "")) or {}).get("kind") == "final"
+            and str(a.get("status") or "") in ("rejected", "failed")
+        ]
+        if final_rej_atts:
+            latest_f = final_rej_atts[0]
+            src_att_id = str(latest_f.get("attempt_id") or "")
+            out["source_attempt_id"] = src_att_id
+            er_obj = latest_f.get("evidence_review") if isinstance(latest_f.get("evidence_review"), dict) else {}
+            ro_obj = er_obj.get("readonly_review") if isinstance(er_obj.get("readonly_review"), dict) else {}
+            raw_blk = list(ro_obj.get("blocking") or []) + list(ro_obj.get("escalation_findings") or [])
+            out["blocking_count"] = len(raw_blk)
+            out["blocking_findings"] = [
+                {
+                    "finding_id": str(bf.get("finding_id") or ""),
+                    "severity": str(bf.get("severity") or "high"),
+                    "file": _oracle._redact(str(bf.get("file") or ""))[:200],
+                    "line": bf.get("line"),
+                    "issue": _oracle._redact(str(bf.get("issue") or ""))[:180],
+                }
+                for bf in raw_blk[:10]
+                if isinstance(bf, dict)
+            ]
+            if src_att_id:
+                out["suggested_command"] = (
+                    f"kapi task add-remediation --goal-id {goal_id} --from-attempt {src_att_id} "
+                    f"--subject '<fix>' --description '<plan>'"
+                )
+    except Exception:
+        pass
+    return out
+
+
 def compute_approval_facts_digest(goal: dict[str, Any], approval: dict[str, Any], snap: BudgetSnapshot, *, details: dict[str, Any] | None = None) -> str:
     """Authoritative node-alias-independent `facts_digest` for a pending approval."""
     det = details if details is not None else build_approval_details(goal, approval, snap)
@@ -548,9 +600,14 @@ def _project_store_inbox(
 
         # Priority 0: Open human_approvals rows
         if pending_aprs:
+            rem_meta_cache: dict[str, Any] | None = None
             for apr in pending_aprs:
                 details = build_approval_details(g, apr, snap)
                 f_digest = compute_approval_facts_digest(g, apr, snap, details=details)
+                if details.get("blocked_code") == "remediation_limit_reached" or details.get("reason") == "remediation_limit_reached":
+                    if rem_meta_cache is None:
+                        rem_meta_cache = _extract_final_review_remediation_summary(store, gid, tasks)
+                    details = {**details, **rem_meta_cache}
                 aid = str(apr["approval_id"])
                 item_id = f"{node_id}:{sid}:approval:{aid}"
                 note_parts = [str(details.get("error") or ""), str(g.get("blocked_message") or "")]
@@ -604,7 +661,7 @@ def _project_store_inbox(
             blocked_code = str(g.get("blocked_code") or "").strip() or None
             f_digest = compute_blocker_facts_digest(g, snap)
             item_id = f"{node_id}:{sid}:{category}:{gid}"
-            blocker_details = {
+            blocker_details: dict[str, Any] = {
                 "blocked_code": blocked_code,
                 "last_error": last_error,
                 "current_total_usd": round(float(snap.total_budget_usd), 6),
@@ -617,6 +674,11 @@ def _project_store_inbox(
                 "needs_human_tasks_count": len(nh_tasks),
                 "source_host": str(g.get("execution_runtime") or "local"),
             }
+            blocker_actions = ["resume", "retry_failed", "inspect"]
+            if blocked_code in ("final_review_remediation_required", "remediation_limit_reached"):
+                blocker_details.update(_extract_final_review_remediation_summary(store, gid, tasks))
+                if "add_remediation" not in blocker_actions:
+                    blocker_actions.insert(0, "add_remediation")
             items.append(
                 {
                     "item_id": item_id,
@@ -642,7 +704,7 @@ def _project_store_inbox(
                     "spend_summary": spend_summary,
                     "details": blocker_details,
                     "facts_digest": f_digest,
-                    "allowed_actions": ["resume", "retry_failed", "inspect"],
+                    "allowed_actions": blocker_actions,
                     "created_at": float(g.get("updated_at") or g.get("created_at") or 0.0),
                     "updated_at": float(g.get("updated_at") or 0.0),
                 }

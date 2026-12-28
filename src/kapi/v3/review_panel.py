@@ -324,6 +324,13 @@ def run_review_panel(
         final_verdict = "reject"
         final_rej = "readonly_review_rejected"
 
+    deferred_rem_cnt = sum(
+        1
+        for it in (adj.get("non_blocking") or [])
+        if isinstance(it, dict) and str(it.get("remediation_scope") or "").endswith("_deferred")
+    )
+    rem_round = max((int(getattr(r, "remediation_round", 0) or 0) for r in results), default=0)
+
     return {
         "verdict": final_verdict,
         "summary": " | ".join(f"[{r.verifier_profile}] {r.summary}" for r in results),
@@ -342,6 +349,8 @@ def run_review_panel(
         "lenses_run": sorted({ln for r in results for ln in r.lenses_run}),
         "disputed_downgraded_count": int(adj.get("disputed_downgraded_count") or 0),
         "refuted_count": int(adj.get("refuted_count") or 0),
+        "deferred_remediation_count": deferred_rem_cnt,
+        "remediation_round": rem_round,
         "panel_mode": plan["panel_mode"],
         "panel_tier": plan["panel_tier"] if not errors else "tier_a_partial_panel_fallback",
         "panel_verifiers": [r.verifier_profile for r in results],

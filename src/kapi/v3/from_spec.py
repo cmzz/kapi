@@ -941,7 +941,8 @@ def launch_from_spec(
         if ek:
             key_to_task_id[ek] = et["task_id"]
 
-    if not goal.get("start_key"):
+    is_fresh_launch = not bool(goal.get("start_key"))
+    if is_fresh_launch:
         for t in dag_tasks:
             if t["task_key"] in key_to_task_id:
                 continue
@@ -980,6 +981,38 @@ def launch_from_spec(
         except Exception:
             pass
 
+    # Atomically supersede older untouched 0-attempt active duplicate goals ONLY on fresh launches
+    # (never on idempotent `request_id` replays!).
+    superseded_empty_goals: list[str] = []
+    active_sibling_goals: list[str] = []
+    if is_fresh_launch and str(goal.get("phase") or "") == "active":
+        try:
+            superseded_empty_goals, sib_rows = store.supersede_empty_goals_for_replacement(
+                replacement_goal_id=goal_id,
+                repo_root=root,
+                base_branch=eff_branch,
+                title=policy["title"],
+            )
+            for sib in sib_rows:
+                sgid = str(sib.get("goal_id") or "")
+                if sgid:
+                    active_sibling_goals.append(sgid)
+                    warnings.append(
+                        {
+                            "code": "active_sibling_goal_exists",
+                            "severity": "warning",
+                            "goal_id": sgid,
+                            "rounds_completed": int(sib.get("rounds_completed") or 0),
+                            "attempts": int(sib.get("attempts") or 0),
+                            "message": (
+                                f"Active sibling goal `{sgid}` already exists on `{eff_branch}` "
+                                f"(rounds={int(sib.get('rounds_completed') or 0)}, attempts={int(sib.get('attempts') or 0)})."
+                            ),
+                        }
+                    )
+        except Exception:
+            pass
+
     # Best-effort registration of real non-ephemeral local stores in ~/.kapi/hub.toml (never raises)
     try:
         from . import hub as _hub
@@ -996,5 +1029,7 @@ def launch_from_spec(
         "preview": preview,
         "warnings": warnings,
         "readiness": readiness,
+        **({"superseded_empty_goals": superseded_empty_goals} if superseded_empty_goals else {}),
+        **({"active_sibling_goals": active_sibling_goals} if active_sibling_goals else {}),
         "next_command": f"kapi daemon run --goal-id {goal_id}",
     }

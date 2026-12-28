@@ -57,7 +57,14 @@ def format_gate_markdown(result: dict[str, Any]) -> str:
         + (f" | **Digest**: `{digest}`" if digest else ""),
     ]
     if result.get("remediation_aware"):
-        lines.append("- **Remediation Lineage**: Active (delta-prioritized against prior rejected ancestor)")
+        rem_round = int(result.get("remediation_round") or 0)
+        rev_val = result.get("review")
+        rev_raw: dict[str, Any] = rev_val if isinstance(rev_val, dict) else {}
+        def_cnt = int(rev_raw.get("deferred_remediation_count") or 0)
+        rem_note = f"Round {rem_round}" if rem_round > 0 else "Active"
+        if def_cnt > 0:
+            rem_note += f", deferred_advisories={def_cnt}"
+        lines.append(f"- **Remediation Lineage**: {rem_note} (delta-prioritized against prior rejected ancestor)")
 
     # Tamper / early violations
     for label, key in (

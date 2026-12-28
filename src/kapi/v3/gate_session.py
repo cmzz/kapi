@@ -24,6 +24,7 @@ from typing import Any
 from .. import _legacy as _legacy
 from . import daemon as _daemon
 from . import impact_map as _impact_map
+from . import oracle as _oracle
 from . import review_plan as _review_plan
 
 _GATE_SESSION_DDL = """
@@ -137,7 +138,14 @@ def record_gate_run(
         "changed_files_count": result.get("changed_files_count"),
         "merge_eligible": bool(result.get("merge_eligible", False)),
         "review_only": bool(result.get("review_only", False)),
+        "parallel_review": bool(result.get("parallel_review", False)),
+        "passed": bool(result.get("passed", False)),
         "blocking_count": len(blocking),
+        "deferred_count": int(review_obj.get("deferred_remediation_count") or 0),
+        "remediation_round": int(result.get("remediation_round") or review_obj.get("remediation_round") or 0),
+        "duration_ms": int(result.get("duration_ms") or 0),
+        "oracle_duration_ms": int(result.get("oracle_duration_ms") or 0),
+        "review_duration_ms": int(review_obj.get("duration_ms") or 0),
         "verifier_profile": review_obj.get("verifier_profile"),
         "panel_mode": review_obj.get("panel_mode"),
     }
@@ -165,7 +173,7 @@ def record_gate_run(
                     head_sha,
                     1 if preflight else 0,
                     1 if bool(result.get("passed")) else 0,
-                    result.get("rejection_reason"),
+                    (_oracle._redact(str(result.get("rejection_reason")))[:1500] if result.get("rejection_reason") else None),
                     result.get("gate_digest"),
                     json.dumps(blocking, ensure_ascii=False),
                     json.dumps(summary, ensure_ascii=False),
@@ -213,7 +221,6 @@ def load_gate_remediation_context(
             FROM gate_runs
             WHERE session_id = ? AND preflight = 0 AND head_sha != ?
             ORDER BY created_at DESC, rowid DESC
-            LIMIT 50
             """,
             (sid, head_sha),
         ).fetchall()
@@ -222,10 +229,11 @@ def load_gate_remediation_context(
     finally:
         conn.close()
 
-    prev_sha = ""
-    prior_findings: list[Any] = []
+    # Collect all valid full-gate ancestor rows first, then enforce ancestry ordering so an
+    # older rejected ancestor re-run after a passing descendant can NEVER resurrect resolved rejections.
+    valid_ancestor_rows: list[tuple[str, bool, list[Any]]] = []
+    passing_ancestors: list[str] = []
     for row in rows:
-        # Exclude advisory `review_only` runs so they neither overwrite nor clear authoritative full-gate lineage
         try:
             row_sum = json.loads(row["summary_json"] or "{}")
         except json.JSONDecodeError:
@@ -235,22 +243,65 @@ def load_gate_remediation_context(
         cand_sha = str(row["head_sha"] or "").strip()
         if not _is_ancestor(repo, cand_sha, head_sha):
             continue
-        # Stop at the first intervening passing ancestor run (prior rejections are already resolved!)
-        if bool(row["passed"]):
-            return None
+        is_passed = bool(row["passed"])
+        if is_passed:
+            if cand_sha not in passing_ancestors:
+                passing_ancestors.append(cand_sha)
+            valid_ancestor_rows.append((cand_sha, True, []))
+            continue
         try:
             parsed = json.loads(row["blocking_json"] or "[]")
         except json.JSONDecodeError:
             parsed = []
-        if isinstance(parsed, list) and parsed:
-            prev_sha = cand_sha
-            prior_findings = parsed
-            break
-    if not prev_sha or not prior_findings:
+        valid_ancestor_rows.append((cand_sha, False, parsed if isinstance(parsed, list) else []))
+
+    # Filter strictly by git ancestry (not execution timestamp!) so re-running an older passing
+    # commit after a newer rejected descendant NEVER discards the descendant's unresolved rejection.
+    unresolved_rejected: list[tuple[str, list[Any]]] = []
+    for cand_sha, is_passed, parsed in valid_ancestor_rows:
+        if is_passed:
+            continue
+        if any(cand_sha == ps or _is_ancestor(repo, cand_sha, ps) for ps in passing_ancestors):
+            continue
+        if parsed:
+            unresolved_rejected.append((cand_sha, parsed))
+
+    if not unresolved_rejected:
         return None
 
+    # Choose the most-descendant unresolved rejected commit as `prev_sha` (so re-running an older
+    # rejected ancestor cannot shadow a newer rejected descendant).
+    prev_sha, prior_findings = unresolved_rejected[0]
+    for cand_sha, parsed in unresolved_rejected[1:]:
+        if cand_sha != prev_sha and _is_ancestor(repo, prev_sha, cand_sha):
+            prev_sha, prior_findings = cand_sha, parsed
+
+    rejected_shas_in_streak: list[str] = []
+    prior_finding_ids: set[str] = set()
+    prior_finding_lines: dict[str, list[int]] = {}
+    for cand_sha, parsed in unresolved_rejected:
+        if cand_sha not in rejected_shas_in_streak:
+            rejected_shas_in_streak.append(cand_sha)
+        per_commit_lines: dict[str, list[int]] = {}
+        for pf in parsed:
+            if isinstance(pf, dict):
+                fid = str(pf.get("finding_id") or _review_plan.fingerprint_finding(pf, default_repo_key=repo.name))
+                if fid:
+                    prior_finding_ids.add(fid)
+                prel = _review_plan.normalize_finding_path(pf.get("file"), repo_key=str(pf.get("repo") or ""))
+                try:
+                    pln = int(pf.get("line") or 0)
+                except (TypeError, ValueError):
+                    pln = 0
+                if prel and pln > 0:
+                    per_commit_lines.setdefault(prel, []).append(pln)
+        if per_commit_lines:
+            projected = _review_plan.project_lines_across_diff(repo, cand_sha, head_sha, per_commit_lines)
+            for prel, plns in projected.items():
+                prior_finding_lines.setdefault(prel, []).extend(plns)
+
     diff_nf = _daemon._git(
-        ["-c", "core.hooksPath=/dev/null", "diff", "--no-ext-diff", "--name-only", "-z", f"{prev_sha}..{head_sha}"],
+        ["-c", "core.hooksPath=/dev/null", "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", f"{prev_sha}..{head_sha}"],
         repo,
     )
     if diff_nf.returncode != 0:
@@ -260,6 +311,7 @@ def load_gate_remediation_context(
         for p in (diff_nf.stdout or "").split("\0")
         if p.strip()
     }
+    rem_changed_lines = _review_plan.extract_diff_changed_lines(repo, prev_sha, head_sha)
     diff_stat = _daemon._git(
         ["-c", "core.hooksPath=/dev/null", "diff", "--no-ext-diff", "--stat", f"{prev_sha}..{head_sha}"],
         repo,
@@ -279,14 +331,19 @@ def load_gate_remediation_context(
         for pf in prior_findings
         if isinstance(pf, dict) and pf.get("file")
     }
+    remediation_round = len(rejected_shas_in_streak) if rem_changed else 0
     return {
         "session_id": sid,
         "prev_rejected_sha": prev_sha,
+        "remediation_round": remediation_round,
         "remediation_changed_files": rem_changed,
+        "remediation_changed_lines": rem_changed_lines,
         "remediation_caller_files": rem_callers,
         "remediation_diff_stat": rem_stat,
         "prior_findings": prior_findings[:25],
         "prior_finding_files": prior_files,
+        "prior_finding_ids": prior_finding_ids,
+        "prior_finding_lines": prior_finding_lines,
     }
 
 

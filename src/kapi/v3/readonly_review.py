@@ -130,6 +130,8 @@ class ReadonlyReviewResult:
     lenses_run: list[str] = field(default_factory=list)
     disputed_downgraded_count: int = 0
     refuted_count: int = 0
+    deferred_remediation_count: int = 0
+    remediation_round: int = 0
     empirical_runtime: dict[str, Any] | None = None
     has_unexplained_reject: bool = False
 
@@ -152,6 +154,8 @@ class ReadonlyReviewResult:
             "lenses_run": list(self.lenses_run),
             "disputed_downgraded_count": self.disputed_downgraded_count,
             "refuted_count": self.refuted_count,
+            "deferred_remediation_count": self.deferred_remediation_count,
+            "remediation_round": self.remediation_round,
             "has_unexplained_reject": self.has_unexplained_reject,
             **({"empirical_runtime": self.empirical_runtime} if self.empirical_runtime else {}),
         }
@@ -416,15 +420,25 @@ def filter_readonly_findings(
     remediation_changed_files: set[str] | None = None,
     remediation_caller_files: set[str] | None = None,
     prior_finding_files: set[str] | None = None,
+    remediation_round: int = 0,
+    remediation_changed_lines: dict[str, list[tuple[int, int]]] | None = None,
+    prior_finding_ids: set[str] | None = None,
+    prior_finding_lines: dict[str, list[int]] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Deterministically classify findings into blocking, non_blocking, noise, and escalation_findings.
 
     On remediation rounds (`remediation_changed_files is not None`):
-    - Anchored `critical` findings ALWAYS block regardless of file (preserving cumulative security authority).
-    - Anchored `high` findings in remediation-touched files, prior blocking files, or `missing-requirement`
-      ALWAYS block (using canonical path resolution shared with `_resolve_finding_anchor_detail`).
-    - Anchored `high` findings in untouched files outside prior findings are downgraded to `non_blocking`
-      advisories (`remediation_scope='untouched_file_deferred'`) to break Big-Bang whack-a-mole loops.
+    - Anchored `critical` and `high` (`missing-requirement` / `security` / `contract-break`) findings ALWAYS block.
+    - Anchored `high` findings in caller files (`remediation_caller_files`) or matching unresolved `prior_finding_ids` ALWAYS block.
+    - Round 1 (`remediation_round <= 1`): anchored `high` findings in untouched files outside prior findings are downgraded
+      to `non_blocking` (`remediation_scope='untouched_file_deferred'`).
+    - Round 2 (`remediation_round == 2`, with non-empty remediation delta): same-file `high` findings outside BOTH modified
+      diff hunks (`±15` lines) AND unfixed prior finding line anchors (`±15` lines) are downgraded
+      (`remediation_scope='same_file_untouched_hunk_deferred'`).
+    - Round >= 3 (`remediation_round >= 3`, with non-empty remediation delta): brand-new speculative same-file `high` findings
+      strictly inside `prior_files & rem_files` (NOT `critical`, NOT `security`/`contract-break`/`missing-requirement`, NOT
+      in-hunk `regression`, NOT caller regressions, NOT matching `prior_finding_ids`, and NOT an untouched unfixed prior anchor)
+      are downgraded to `non_blocking` advisories (`remediation_scope='convergence_cap_deferred'`).
     """
     from . import review_plan as _review_plan
 
@@ -432,15 +446,55 @@ def filter_readonly_findings(
     non_blocking: list[dict[str, Any]] = []
     noise: list[dict[str, Any]] = []
     escalation: list[dict[str, Any]] = []
-    deferred_untouched = 0
+    deferred_remediation = 0
     valid_rows = 0
     prior_files = {_review_plan.normalize_finding_path(f) for f in (prior_finding_files or set()) if f}
     caller_files = {_review_plan.normalize_finding_path(f) for f in (remediation_caller_files or set()) if f}
+    prior_ids = {str(fid) for fid in (prior_finding_ids or set()) if fid}
     rem_files = (
         {_review_plan.normalize_finding_path(f) for f in remediation_changed_files if f}
         if remediation_changed_files is not None
         else None
     )
+    rem_lines_norm: dict[str, list[tuple[int, int]]] = {}
+    if isinstance(remediation_changed_lines, dict):
+        for fp, spans in remediation_changed_lines.items():
+            nf = _review_plan.normalize_finding_path(fp)
+            if nf and isinstance(spans, (list, tuple)):
+                rem_lines_norm[nf] = [(int(s), int(e)) for s, e in spans]
+    prior_lines_norm: dict[str, list[int]] = {}
+    if isinstance(prior_finding_lines, dict):
+        for fp, lns in prior_finding_lines.items():
+            nf = _review_plan.normalize_finding_path(fp)
+            if nf and isinstance(lns, (list, tuple, set)):
+                vals = [int(x) for x in lns if isinstance(x, int) and x > 0]
+                if vals:
+                    prior_lines_norm[nf] = vals
+    rem_round = max(0, int(remediation_round or 0))
+
+    def _near_changed_hunk(norm_file: str, line_no: Any, margin: int = 15) -> bool:
+        spans = rem_lines_norm.get(norm_file)
+        if not spans:
+            return True  # No hunk telemetry -> fail-closed (treat as in-hunk)
+        try:
+            ln = int(line_no)
+        except (TypeError, ValueError):
+            return True
+        if ln <= 0:
+            return True
+        return any((lo - margin) <= ln <= (hi + margin) for lo, hi in spans)
+
+    def _near_prior_anchor(norm_file: str, line_no: Any, margin: int = 15) -> bool:
+        anchors = prior_lines_norm.get(norm_file)
+        if not anchors:
+            return False
+        try:
+            ln = int(line_no)
+        except (TypeError, ValueError):
+            return False
+        if ln <= 0:
+            return False
+        return any(abs(ln - a) <= margin for a in anchors)
 
     for row in raw_findings:
         if not isinstance(row, dict):
@@ -471,18 +525,34 @@ def filter_readonly_findings(
                 escalation.append({**enriched, "escalation_reason": "unanchored_or_unverified_critical"})
         elif sev == "high":
             if anchored and not is_style:
-                in_rem_scope = (
+                near_hunk = _near_changed_hunk(rel_norm, row.get("line"), margin=15)
+                directly_edited = _near_changed_hunk(rel_norm, row.get("line"), margin=2)
+                near_prior = _near_prior_anchor(rel_norm, row.get("line"), margin=5)
+                has_hunk_info = bool(rem_lines_norm.get(rel_norm))
+                # An unfixed prior anchor whose lines were NOT directly edited in this remediation diff
+                # (or when hunk telemetry is unavailable) MUST keep blocking even if the LLM rephrases the issue!
+                untouched_prior_anchor = near_prior and (not has_hunk_info or not directly_edited)
+                always_block = (
                     rem_files is None
-                    or rel_norm in rem_files
+                    or dtype in ("missing-requirement", "security", "contract-break")
                     or rel_norm in caller_files
-                    or rel_norm in prior_files
-                    or dtype == "missing-requirement"
+                    or fid in prior_ids
+                    or untouched_prior_anchor
+                    or (dtype == "regression" and rel_norm in rem_files and near_hunk)
                 )
-                if in_rem_scope:
+                if always_block:
                     blocking.append(enriched)
-                else:
-                    deferred_untouched += 1
+                elif rel_norm not in rem_files and rel_norm not in prior_files:
+                    deferred_remediation += 1
                     non_blocking.append({**enriched, "remediation_scope": "untouched_file_deferred"})
+                elif rem_round >= 3 and bool(rem_files) and rel_norm in prior_files and rel_norm in rem_files:
+                    deferred_remediation += 1
+                    non_blocking.append({**enriched, "remediation_scope": "convergence_cap_deferred"})
+                elif rem_round == 2 and bool(rem_files) and has_hunk_info and not near_hunk and not near_prior:
+                    deferred_remediation += 1
+                    non_blocking.append({**enriched, "remediation_scope": "same_file_untouched_hunk_deferred"})
+                else:
+                    blocking.append(enriched)
             else:
                 noise.append({**enriched, "noise_reason": "style_or_unanchored_high"})
         elif sev in ("medium", "low"):
@@ -498,7 +568,7 @@ def filter_readonly_findings(
     if escalation:
         return "reject", blocking, non_blocking, noise, escalation, "unanchored_critical_escalation"
     if raw_verdict == "reject":
-        if valid_rows > 0 and (deferred_untouched > 0 or len(noise) >= valid_rows):
+        if valid_rows > 0 and (deferred_remediation > 0 or len(noise) >= valid_rows):
             return "approve", blocking, non_blocking, noise, escalation, None
         return "reject", blocking, non_blocking, noise, escalation, "readonly_review_rejected"
     return "approve", blocking, non_blocking, noise, escalation, None
@@ -586,7 +656,10 @@ def _build_review_prompt(
         prev_sha = str(remediation_context.get("prev_rejected_sha") or "")
         rem_stat = str(remediation_context.get("remediation_diff_stat") or "").strip()
         prior_findings = remediation_context.get("prior_findings") or []
-        lines.append("## Remediation Round Context (Delta-Prioritized Cumulative Review)")
+        rem_round = int(remediation_context.get("remediation_round") or 0)
+        lines.append(
+            f"## Remediation Round Context (Round {rem_round or 1} — Delta-Prioritized Cumulative Review)"
+        )
         lines.append(
             "This candidate follows a previous review rejection. Prioritize verifying that EVERY prior "
             "blocking finding below is resolved cleanly without introducing regressions in the remediation "
@@ -594,6 +667,15 @@ def _build_review_prompt(
             "authority over the full `base_sha..candidate_sha` diff for genuine `critical` security/data-loss "
             "defects, but do NOT raise new non-critical findings on untouched files outside prior findings."
         )
+        if rem_round >= 2:
+            lines.append(
+                f"CONVERGENCE DISCIPLINE (Remediation Round {rem_round}): Earlier blocking findings have already "
+                "undergone multiple fix cycles. Do NOT shift goalposts by inventing speculative new corner cases, "
+                "synthetic server-misbehavior inputs, or deeper micro-interleavings on code that already passed "
+                "previous rounds. Emit `severity='high'` ONLY if (a) a listed prior blocking finding is STILL "
+                "unfixed, or (b) the remediation diff directly introduced an unambiguous regression or caller "
+                "break. Report any residual hardening ideas as `severity='medium'` or `'low'` advisories."
+            )
         if prev_sha:
             lines.append(f"- Previous Rejected SHA: `{prev_sha[:12]}`")
         if rem_stat:
@@ -972,6 +1054,26 @@ def run_readonly_review(
                 if isinstance(remediation_context, dict)
                 else None
             )
+            rem_round = (
+                int(remediation_context.get("remediation_round") or 0)
+                if isinstance(remediation_context, dict)
+                else 0
+            )
+            rem_changed_lines = (
+                remediation_context.get("remediation_changed_lines")
+                if isinstance(remediation_context, dict)
+                else None
+            )
+            rem_prior_ids = (
+                remediation_context.get("prior_finding_ids")
+                if isinstance(remediation_context, dict)
+                else None
+            )
+            rem_prior_lines = (
+                remediation_context.get("prior_finding_lines")
+                if isinstance(remediation_context, dict)
+                else None
+            )
             reviewer_buckets: list[dict[str, Any]] = []
             summaries: list[str] = []
             any_raw_reject = False
@@ -998,6 +1100,10 @@ def run_readonly_review(
                     remediation_changed_files=rem_changed,
                     remediation_caller_files=rem_callers,
                     prior_finding_files=rem_prior,
+                    remediation_round=rem_round,
+                    remediation_changed_lines=rem_changed_lines,
+                    prior_finding_ids=rem_prior_ids,
+                    prior_finding_lines=rem_prior_lines,
                 )
                 if len(lenses) > 1:
                     lb = [{**it, "lens": lens_name} for it in lb]
@@ -1030,6 +1136,11 @@ def run_readonly_review(
                 final_verdict = "reject"
                 final_rej = unexplained_reject_reason
 
+            deferred_rem_cnt = sum(
+                1
+                for it in (adj.get("non_blocking") or [])
+                if isinstance(it, dict) and str(it.get("remediation_scope") or "").endswith("_deferred")
+            )
             return ReadonlyReviewResult(
                 verdict=final_verdict,
                 summary=" | ".join(summaries),
@@ -1049,6 +1160,8 @@ def run_readonly_review(
                 lenses_run=lenses,
                 disputed_downgraded_count=int(adj.get("disputed_downgraded_count") or 0),
                 refuted_count=int(adj.get("refuted_count") or 0),
+                deferred_remediation_count=deferred_rem_cnt,
+                remediation_round=rem_round,
                 empirical_runtime=runtime_info,
                 has_unexplained_reject=has_unexplained,
             )

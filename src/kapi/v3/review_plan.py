@@ -199,6 +199,8 @@ def detect_test_coverage_gaps(
                             continue
                         if tok.startswith("-") or tok in ("go", "test"):
                             continue
+                        if "=" in tok and not tok.startswith("-"):
+                            continue
                         go_pkg_args.append(tok)
                     if not go_pkg_args:
                         go_pkg_args = ["."]
@@ -294,6 +296,122 @@ def detect_uncovered_changed_tests(
     )
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _extract_diff_hunks(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+) -> dict[str, list[tuple[int, int, int, int]]]:
+    """Return ``(old_start, old_count, new_start, new_count)`` hunks per normalized file path."""
+    from . import daemon as _daemon
+
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return {}
+    proc = _daemon._git(
+        [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.interHunkContext=0",
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--inter-hunk-context=0",
+            "-U0",
+            f"{base_sha}..{head_sha}",
+        ],
+        repo_root,
+    )
+    if proc.returncode != 0:
+        return {}
+    out: dict[str, list[tuple[int, int, int, int]]] = {}
+    cur_file: str | None = None
+    in_header = False
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("diff --git "):
+            cur_file = None
+            in_header = True
+            continue
+        if in_header and line.startswith("+++ "):
+            raw_path = line[4:].strip()
+            if raw_path == "/dev/null":
+                cur_file = None
+            else:
+                if raw_path.startswith("b/"):
+                    raw_path = raw_path[2:]
+                cur_file = normalize_finding_path(raw_path)
+            continue
+        if line.startswith("@@ "):
+            in_header = False
+            if cur_file:
+                m = _HUNK_HEADER_RE.match(line)
+                if m:
+                    old_start = int(m.group(1))
+                    old_count = int(m.group(2)) if m.group(2) is not None else 1
+                    new_start = int(m.group(3))
+                    new_count = int(m.group(4)) if m.group(4) is not None else 1
+                    out.setdefault(cur_file, []).append((old_start, old_count, new_start, new_count))
+    return out
+
+
+def extract_diff_changed_lines(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+) -> dict[str, list[tuple[int, int]]]:
+    """Return modified new-file line ranges ``[(start, end), ...]`` per normalized file path."""
+    hunks = _extract_diff_hunks(repo_root, base_sha, head_sha)
+    out: dict[str, list[tuple[int, int]]] = {}
+    for fp, items in hunks.items():
+        spans: list[tuple[int, int]] = []
+        for _os, _oc, new_start, new_count in items:
+            end = new_start if new_count <= 1 else (new_start + new_count - 1)
+            spans.append((max(1, new_start), max(1, end)))
+        if spans:
+            out[fp] = spans
+    return out
+
+
+def project_lines_across_diff(
+    repo_root: Path,
+    from_sha: str,
+    to_sha: str,
+    file_lines: dict[str, list[int]],
+) -> dict[str, list[int]]:
+    """Project historical line numbers from ``from_sha`` into ``to_sha`` coordinates across insertions/deletions."""
+    if not file_lines or not from_sha or not to_sha or from_sha == to_sha:
+        return {k: list(v) for k, v in file_lines.items()}
+    hunks = _extract_diff_hunks(repo_root, from_sha, to_sha)
+    projected: dict[str, list[int]] = {}
+    for fp, lns in file_lines.items():
+        fh = hunks.get(fp)
+        if not fh:
+            projected[fp] = list(lns)
+            continue
+        out_lns: list[int] = []
+        for ln in lns:
+            delta = 0
+            mapped: int | None = None
+            for old_start, old_count, new_start, new_count in fh:
+                old_end = old_start if old_count == 0 else (old_start + old_count - 1)
+                if old_count == 0:
+                    # Pure insertion after old_start
+                    if old_start < ln:
+                        delta += new_count
+                elif old_end < ln:
+                    delta += new_count - old_count
+                elif old_start <= ln <= old_end:
+                    mapped = max(1, new_start)
+                    break
+            out_lns.append(mapped if mapped is not None else max(1, ln + delta))
+        projected[fp] = out_lns
+    return projected
+
+
 def extract_remediation_context(
     store: Any,
     goal_id: str,
@@ -322,6 +440,10 @@ def extract_remediation_context(
         reverse=True,
     )
     prev_rejected: dict[str, Any] | None = None
+    rejected_commits_in_streak: list[str] = []
+    streak_prior_finding_ids: set[str] = set()
+    streak_prior_finding_lines: dict[str, list[int]] = {}
+    repo_k = default_repo_key or repo_root.name
     for att in all_atts:
         if current_attempt_id and att.get("attempt_id") == current_attempt_id:
             continue
@@ -331,14 +453,33 @@ def extract_remediation_context(
         er = att.get("evidence_review")
         if not isinstance(er, dict):
             continue
+        # Stop streak at any approved final review
+        if er.get("status") == "approve":
+            break
         # Only qualify trustworthy completed reviews that rejected with structured blocking findings
         # (never `readonly_review_checkout_mutated`, `unanchored_critical_escalation`, or empty findings).
         er_rej = str(er.get("rejection_reason") or att.get("rejection_reason") or "").strip()
         if er.get("status") == "reject" and er_rej == "readonly_review_blocking_findings":
             ro_chk = er.get("readonly_review")
             if isinstance(ro_chk, dict) and ro_chk.get("blocking"):
-                prev_rejected = att
-                break
+                if prev_rejected is None:
+                    prev_rejected = att
+                c_sha = str(att.get("candidate_commit") or "").strip()
+                if c_sha and c_sha != "no-git-commit" and c_sha not in rejected_commits_in_streak:
+                    rejected_commits_in_streak.append(c_sha)
+                for brow in list(ro_chk.get("blocking") or []) + list(ro_chk.get("escalation_findings") or []):
+                    if isinstance(brow, dict):
+                        fid = str(brow.get("finding_id") or fingerprint_finding(brow, default_repo_key=repo_k))
+                        if fid:
+                            streak_prior_finding_ids.add(fid)
+                        brel = normalize_finding_path(brow.get("file"), repo_key=str(brow.get("repo") or repo_k))
+                        try:
+                            bln = int(brow.get("line") or 0)
+                        except (TypeError, ValueError):
+                            bln = 0
+                        if brel and bln > 0:
+                            proj_map = project_lines_across_diff(repo_root, c_sha, candidate_sha, {brel: [bln]})
+                            streak_prior_finding_lines.setdefault(brel, []).extend(proj_map.get(brel) or [bln])
 
     if prev_rejected is None:
         return None
@@ -348,6 +489,7 @@ def extract_remediation_context(
         return None
 
     remediation_changed_files: set[str] | None = None
+    remediation_changed_lines: dict[str, list[tuple[int, int]]] = {}
     remediation_diff_stat = ""
     if prev_sha == candidate_sha:
         remediation_changed_files = set()
@@ -364,6 +506,7 @@ def extract_remediation_context(
             for p in (nf.stdout or "").split("\0")
             if p.strip()
         }
+        remediation_changed_lines = extract_diff_changed_lines(repo_root, prev_sha, candidate_sha)
         st = _daemon._git(["diff", "--no-ext-diff", "--stat", f"{prev_sha}..{candidate_sha}"], repo_root)
         if st.returncode == 0:
             remediation_diff_stat = _oracle._redact(st.stdout or "")[:2000]
@@ -373,7 +516,6 @@ def extract_remediation_context(
     ro_raw = er_obj.get("readonly_review")
     ro_obj: dict[str, Any] = ro_raw if isinstance(ro_raw, dict) else {}
     raw_prior = list(ro_obj.get("blocking") or []) + list(ro_obj.get("escalation_findings") or [])
-    repo_k = default_repo_key or repo_root.name
 
     prior_findings: list[dict[str, Any]] = []
     prior_files: set[str] = set()
@@ -383,9 +525,12 @@ def extract_remediation_context(
         rel = normalize_finding_path(row.get("file"), repo_key=str(row.get("repo") or repo_k))
         if rel:
             prior_files.add(rel)
+        fid = str(row.get("finding_id") or fingerprint_finding(row, default_repo_key=repo_k))
+        if fid:
+            streak_prior_finding_ids.add(fid)
         prior_findings.append(
             {
-                "finding_id": str(row.get("finding_id") or fingerprint_finding(row, default_repo_key=repo_k)),
+                "finding_id": fid,
                 "severity": str(row.get("severity") or "high").lower(),
                 "defect_type": str(row.get("defect_type") or "bug").lower(),
                 "file": rel or str(row.get("file") or ""),
@@ -412,12 +557,20 @@ def extract_remediation_context(
         )
         remediation_caller_files = set(rem_imp.get("caller_files") or ())
 
+    # Remediation round = distinct rejected commits in the current streak when the candidate
+    # actually changed code (never advance convergence counter on an identical unchanged commit).
+    remediation_round = len(rejected_commits_in_streak) if remediation_changed_files else 0
+
     return {
         "prev_rejected_attempt_id": str(prev_rejected.get("attempt_id") or ""),
         "prev_rejected_sha": prev_sha,
+        "remediation_round": remediation_round,
         "remediation_changed_files": remediation_changed_files,
+        "remediation_changed_lines": remediation_changed_lines,
         "remediation_caller_files": remediation_caller_files,
         "prior_finding_files": prior_files,
+        "prior_finding_ids": streak_prior_finding_ids,
+        "prior_finding_lines": streak_prior_finding_lines,
         "prior_findings": prior_findings[:24],
         "remediation_diff_stat": remediation_diff_stat,
     }

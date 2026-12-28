@@ -10,7 +10,7 @@ Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI 
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/version-3.1.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/version-3.1.1-2563eb" alt="Version"></a>
   <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel"><img src="https://img.shields.io/badge/Verification-E0--E4%20Heterogeneous%20Panel-dc2626" alt="E0-E4 Panel"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
@@ -133,6 +133,10 @@ Built directly from self-hosting `Kapi v3.0` on Kapi itself, **Kapi v3.1.0** eli
 - **Human & Agent-Readable Markdown Reports (`--format markdown`)**: Clean scannable tables for checks, 0-token impact maps, and `E0–E4` findings on both `kapi gate` and `kapi converge` (default stays strict single-line `--format json`).
 - **Fast-Track Directed Audit (`--review-only` + `--focus` / `--focus-file`)**: Audit any repo (even without `.kapi/verify.toml`) with a targeted verification checklist while keeping anti-tamper, `impact_map`, and cross-vendor isolation active — permanently stamped `review_only=true, merge_eligible=false`.
 - **Zero-Glue Built-In Fixer Presets (`kapi converge --fixer codex|claude|agy`)**: One command runs bounded verify → fix → re-verify in an isolated branch with fail-fast cross-vendor anti-self-review (no custom glue script needed).
+- **`v3.1.1` Empirical Convergence & Diagnostics Hardening**:
+  - **Same-File Remediation Convergence Brake**: Projects prior blocking line anchors across diff insertions/deletions (`--inter-hunk-context=0`), keeps `critical`, `security`, `contract-break`, `missing-requirement`, caller regressions, in-hunk regressions, and untouched prior anchors strictly blocking, while deferring speculative same-file micro-edges after repeated fix rounds (`same_file_untouched_hunk_deferred` / `convergence_cap_deferred`).
+  - **Safe POSIX Inline `KEY=VAL` Prefix Support**: Handles `PYTHONPATH=backend pytest ...` cleanly across `verify_recipes`, `gate`, `ratchet`, and coverage detection while blocking dangerous loader/override env vars (`LD_*`, `DYLD_*`, `PATH`, `NODE_OPTIONS`, `KAPI_*`, path-escaping `PYTHONPATH`).
+  - **Clean `dep_cache` Error Tails, Atomic Duplicate-Goal Hygiene & Rich Inbox Telemetry**: Combines `stdout+stderr` with Node `DeprecationWarning` filtering and line-by-line secret redaction; atomically supersedes untouched 0-attempt duplicate goals in `from-spec`; surfaces final-review blocking/escalation findings directly in `kapi inbox` and persists full timing/convergence metrics to `gate_sessions.db` and `gate.run` telemetry.
 
 ```bash
 # Parallel Oracle + Cross-Vendor Panel with scannable Markdown report

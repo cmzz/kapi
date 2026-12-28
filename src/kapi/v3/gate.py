@@ -723,7 +723,11 @@ def run_gate(
                                     start_idx = op_i + 1
                                     break
                             cand_prefix = toks[start_idx : p_idx + 1]
-                            if cand_prefix and not any(t in ("cd", "export", "env") or "=" in t for t in cand_prefix[:-1]):
+                            try:
+                                _cand_env, cand_cmd = _vr.split_leading_env_argv(cand_prefix)
+                            except _vr.VerifyRecipeError:
+                                cand_cmd = ()
+                            if cand_cmd and not any(t in ("cd", "export", "env") or "=" in t for t in cand_cmd[:-1]):
                                 if target_var == "py" and pytest_prefix_argv is None:
                                     pytest_prefix_argv = tuple([*cand_prefix, "-q"])
                                     pytest_cwd = chk_cwd
@@ -1123,6 +1127,7 @@ def run_gate(
                 "high_risk_files": high_risk_files,
                 "impact_map": impact,
                 "remediation_aware": bool(rem_ctx),
+                "remediation_round": int((rem_ctx or {}).get("remediation_round") or 0),
                 "auto_ran_changed_tests": executed_auto_changed_tests,
                 "uncovered_changed_tests": executed_uncovered,
                 "coverage_receipt": {
@@ -1179,6 +1184,50 @@ def run_gate(
                     result["run_count"] = sess_meta["run_count"]
                 except Exception:
                     pass
+                # Best-effort unified telemetry stream (`events.ndjson`) ONLY for explicit test overrides
+                # or real non-ephemeral, non-mocked CLI/MCP runs (never pollute user telemetry from tests).
+                from . import hub as _hub
+
+                should_emit_telemetry = bool(os.environ.get("KAPI_TELEMETRY_ROOT")) or (
+                    gate_db_path is None
+                    and review_runner is None
+                    and not _hub.is_ephemeral_repo_path(sess_repo)
+                )
+                if should_emit_telemetry:
+                    try:
+                        from .. import telemetry as _telemetry
+
+                        rev_d = review_out if isinstance(review_out, dict) else {}
+                        safe_rej = (
+                            _oracle._redact(str(result.get("rejection_reason")))[:600]
+                            if result.get("rejection_reason")
+                            else None
+                        )
+                        _telemetry.emit_event(
+                            {
+                                "kind": "gate.run",
+                                "proj_key": sess_repo.name,
+                                "canonical_proj_key": sess_repo.name,
+                                "session_id": result.get("session_id"),
+                                "run_id": result.get("run_id"),
+                                "passed": bool(passed),
+                                "preflight": bool(preflight),
+                                "review_only": bool(review_only),
+                                "merge_eligible": bool(result.get("merge_eligible", False)),
+                                "risk_level": risk_level,
+                                "panel_mode": rev_d.get("panel_mode"),
+                                "remediation_round": int(result.get("remediation_round") or 0),
+                                "blocking_count": len(rev_d.get("blocking") or []),
+                                "deferred_count": int(rev_d.get("deferred_remediation_count") or 0),
+                                "duration_ms": int(result.get("duration_ms") or 0),
+                                "oracle_duration_ms": int(result.get("oracle_duration_ms") or 0),
+                                "review_duration_ms": int(rev_d.get("duration_ms") or 0),
+                                "rejection_reason": safe_rej,
+                                "verifier_profile": rev_d.get("verifier_profile"),
+                            }
+                        )
+                    except Exception:
+                        pass
             return result
         finally:
             _git_out(repo, ["worktree", "remove", "--force", str(verify_wt)])

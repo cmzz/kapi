@@ -10,7 +10,7 @@ Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收�
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/version-3.1.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/version-3.1.1-2563eb" alt="Version"></a>
   <a href="#v30-零信任验证与收敛内核五大支柱"><img src="https://img.shields.io/badge/验证内核-E0--E4%20异构面板-dc2626" alt="E0-E4 异构面板"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
@@ -133,6 +133,10 @@ Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收�
 - **人类 / Agent 直读 Markdown 报告（`--format markdown`）**：`kapi gate` 与 `kapi converge` 均支持输出清晰可读的 Markdown 表格、攻击面摘要与 `E0–E4` 缺陷清单（默认仍保持机器可读单行 JSON）。
 - **定向快审模式（`--review-only` + `--focus` / `--focus-file`）**：即使仓库尚未配置 `.kapi/verify.toml`，也能直接带自定义核验清单跑防篡改 + `impact_map` + 跨厂商只读审稿——永久标记 `review_only=true, merge_eligible=false`。
 - **零胶水内置修复预设（`kapi converge --fixer codex|claude|agy`）**：无需手写 `--fixer-cmd` 胶水脚本，一条命令在独立分支完成有界收敛，并在第 0 轮前 Fail-Fast 阻断修复者与审稿者同源自审。
+- **`v3.1.1` 实战复盘收敛与诊断加固**：
+  - **同文件整改收敛刹车（根治 5–8 轮单文件打地鼠）**：按 `git diff --inter-hunk-context=0` 精确投影历史阻断行号，始终强阻断 `critical`、`security`、`contract-break`、`missing-requirement`、调用方回归、本轮改动内回归及未触碰旧锚点，对多轮整改后同文件反复延伸的推测性边角自动降级为 `same_file_untouched_hunk_deferred` / `convergence_cap_deferred`。
+  - **安全 POSIX 前置 `KEY=VAL` 环境变量解析**：全链路支持 `PYTHONPATH=backend pytest ...`（覆盖 `verify_recipes`、`gate`、`ratchet` 与测试覆盖率识别），同时强拦截 `LD_*` / `DYLD_*` / `PATH` / `NODE_OPTIONS` / `KAPI_*` 与越界 `PYTHONPATH`。
+  - **干净 `dep_cache` 报错提取、原子空目标去重与 Inbox/遥测补齐**：合并 `stdout+stderr`、过滤 Node `DeprecationWarning` 并逐行脱敏；`from-spec` 事务级原子回收未启动重复空 Goal；`kapi inbox` 直出终审阻断清单，`gate_sessions.db` 与 `events.ndjson`（`gate.run`）全量沉淀耗时与收敛指标。
 
 ```bash
 # Oracle + 异构面板双路并行 + Markdown 直读报告

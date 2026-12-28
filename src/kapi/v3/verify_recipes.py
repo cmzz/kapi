@@ -31,7 +31,7 @@ import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .. import _legacy
 from .registry import scan_secrets
@@ -354,9 +354,14 @@ def _split_shell_subcommands(tokens: list[str]) -> list[list[str]]:
     for raw_tok in tokens:
         if not raw_tok:
             continue
-        if cur and _is_shell_c_flag(cur[-1]) and Path(cur[0]).name.lower() in _SHELL_BINS:
-            cur.append(raw_tok)
-            continue
+        if cur and _is_shell_c_flag(cur[-1]):
+            # Strip leading KEY=VAL env prefixes when checking if this subcommand invokes a shell (`FOO=1 sh -c ...`)
+            _cmd_idx = 0
+            while _cmd_idx < len(cur) - 1 and _ENV_ASSIGN_RE.match(cur[_cmd_idx]):
+                _cmd_idx += 1
+            if Path(cur[_cmd_idx]).name.lower() in _SHELL_BINS:
+                cur.append(raw_tok)
+                continue
         if raw_tok in ("&&", "||", ";", "|", "(", ")", "\n"):
             if cur:
                 groups.append(cur)
@@ -430,23 +435,29 @@ def discover_referenced_scripts(tokens: list[str], root: Path, cwd_rel: str = ".
     for sub in _split_shell_subcommands(tokens):
         if not sub:
             continue
-        first_bin = Path(sub[0]).name.lower()
-        c_idx = next((i for i, t in enumerate(sub[1:], start=1) if _is_shell_c_flag(t)), None)
+        _env_idx = 0
+        while _env_idx < len(sub) - 1 and _ENV_ASSIGN_RE.match(sub[_env_idx]):
+            _env_idx += 1
+        eff_sub = sub[_env_idx:]
+        if not eff_sub:
+            continue
+        first_bin = Path(eff_sub[0]).name.lower()
+        c_idx = next((i for i, t in enumerate(eff_sub[1:], start=1) if _is_shell_c_flag(t)), None)
         if first_bin in _SHELL_BINS and c_idx is not None:
-            if c_idx + 1 < len(sub):
-                nested_cmd = sub[c_idx + 1]
+            if c_idx + 1 < len(eff_sub):
+                nested_cmd = eff_sub[c_idx + 1]
                 try:
                     nested_toks = tokenize_shell_for_discovery(nested_cmd)
                 except ValueError:
                     nested_toks = nested_cmd.split()
                 found.update(discover_referenced_scripts(nested_toks, root_res, cwd_rel, _depth=_depth + 1))
                 # Also pin any trailing positional arguments passed to `sh -c '...' _ scripts/check.py`!
-                for trailing in sub[c_idx + 2 :]:
+                for trailing in eff_sub[c_idx + 2 :]:
                     _pin_candidate(trailing)
                 continue
-        is_checker = _subcommand_is_builtin_checker(sub, root_res, base_dir)
+        is_checker = _subcommand_is_builtin_checker(eff_sub, root_res, base_dir)
         expect_cfg_next = False
-        for tok in sub:
+        for tok in eff_sub:
             if expect_cfg_next:
                 expect_cfg_next = False
                 _pin_candidate(tok)
@@ -836,6 +847,88 @@ def detect_default_verify_config(
     return None
 
 
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(.*)$")
+_NODE_NOISE_LINE_RE = re.compile(
+    r"(?:DeprecationWarning:|ExperimentalWarning:|node --trace-deprecation|CVEs are not issued for)"
+)
+_FORBIDDEN_ENV_EXACT = frozenset({
+    "PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "NODE_OPTIONS",
+    "RUBYOPT",
+    "PERL5OPT",
+})
+_FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_", "GIT_", "KAPI_")
+
+
+def split_leading_env_argv(argv: Sequence[str]) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Split POSIX leading ``KEY=VALUE`` assignments off an ``argv`` sequence safely.
+
+    Only strips assignments when at least one non-assignment executable token follows;
+    otherwise returns ``({}, tuple(argv))`` so fail-closed binary checks reject bare assignments.
+    Rejects dangerous loader/interpreter/override env vars, secret-bearing values, and
+    non-repo-relative ``PYTHONPATH`` segments.
+    """
+    env_updates: dict[str, str] = {}
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if not isinstance(tok, str) or not _ENV_ASSIGN_RE.match(tok):
+            break
+        key, _, val = tok.partition("=")
+        env_updates[key] = val
+        idx += 1
+    if idx == 0 or idx >= len(argv):
+        return {}, tuple(argv)
+    for key, val in env_updates.items():
+        ku = key.upper()
+        if ku in _FORBIDDEN_ENV_EXACT or any(ku.startswith(pfx) for pfx in _FORBIDDEN_ENV_PREFIXES):
+            raise VerifyRecipeError(f"verify_forbidden_env_var:{key}")
+        if scan_secrets(f"{key}={val}"):
+            raise VerifyRecipeError(f"verify_sensitive_env_var:{key}")
+        if ku == "PYTHONPATH":
+            for seg in val.split(os.pathsep):
+                seg_s = seg.strip()
+                if not seg_s:
+                    continue
+                if seg_s.startswith(("~", "/")) or Path(seg_s).is_absolute() or ".." in Path(seg_s).parts:
+                    raise VerifyRecipeError(f"verify_unsafe_pythonpath:{seg_s}")
+    return env_updates, tuple(argv[idx:])
+
+
+def _summarize_install_failure(
+    stdout: str | None,
+    stderr: str | None,
+    *,
+    max_chars: int = 1200,
+) -> str:
+    """Combine stdout+stderr, filter Node deprecation boilerplate when real errors exist, redact secrets, and tail."""
+    from . import oracle as _oracle
+
+    parts: list[str] = []
+    out_s = (stdout or "").strip()
+    err_s = (stderr or "").strip()
+    if out_s:
+        parts.append(out_s)
+    if err_s:
+        parts.append(err_s)
+    combined = "\n".join(parts).strip()
+    if not combined:
+        return ""
+    lines = [ln for ln in combined.splitlines() if ln.strip()]
+    signal_lines = [ln for ln in lines if not _NODE_NOISE_LINE_RE.search(ln)]
+    chosen_lines = signal_lines if signal_lines else lines
+    # Redact line-by-line so a single secret-bearing line becomes `[redacted]` without erasing neighboring diagnostics
+    redacted = "\n".join(_oracle._redact(ln) for ln in chosen_lines)
+    if len(redacted) > max_chars:
+        redacted = redacted[-max_chars:]
+    return redacted
+
+
 def _check_bin_exists(bin_name: str, which_fn: Callable[[str], str | None], *, cwd: Path | None = None) -> bool:
     p = Path(bin_name)
     if p.is_absolute():
@@ -900,8 +993,14 @@ def run_preflight(
         for b in pf.requires_bin:
             if not _check_bin_exists(b, which_fn, cwd=pf_cwd):
                 _record_missing(b, pf.required, f"preflight:{pf.name}")
-        if pf.argv and not _check_bin_exists(pf.argv[0], which_fn, cwd=pf_cwd):
-            _record_missing(pf.argv[0], pf.required, f"preflight:{pf.name}")
+        if pf.argv:
+            try:
+                _, pf_cmd_argv = split_leading_env_argv(pf.argv)
+            except VerifyRecipeError as exc:
+                failed_preflight.append({"name": pf.name, "argv": list(pf.argv), "detail": str(exc)})
+                continue
+            if not _check_bin_exists(pf_cmd_argv[0], which_fn, cwd=pf_cwd):
+                _record_missing(pf_cmd_argv[0], pf.required, f"preflight:{pf.name}")
 
     for chk in (*active_prepare, *active_checks):
         chk_cwd = _resolve_inside(wt, chk.cwd, allow_dot=True)
@@ -910,28 +1009,49 @@ def run_preflight(
                 continue
             if not _check_bin_exists(b, which_fn, cwd=chk_cwd):
                 _record_missing(b, chk.required, chk.name)
-        if chk.argv and not (not deps_materialized and _bin_provided_by_deps(chk.argv[0], chk_cwd, wt, config.deps)):
-            if not _check_bin_exists(chk.argv[0], which_fn, cwd=chk_cwd):
-                _record_missing(chk.argv[0], chk.required, chk.name)
-        if chk.preflight_argv and not (not deps_materialized and _bin_provided_by_deps(chk.preflight_argv[0], chk_cwd, wt, config.deps)):
-            if not _check_bin_exists(chk.preflight_argv[0], which_fn, cwd=chk_cwd):
-                _record_missing(chk.preflight_argv[0], chk.required, f"{chk.name}:preflight")
+        if chk.argv:
+            try:
+                _, chk_cmd_argv = split_leading_env_argv(chk.argv)
+            except VerifyRecipeError as exc:
+                failed_preflight.append({"name": chk.name, "argv": list(chk.argv), "detail": str(exc)})
+                continue
+            if not (not deps_materialized and _bin_provided_by_deps(chk_cmd_argv[0], chk_cwd, wt, config.deps)):
+                if not _check_bin_exists(chk_cmd_argv[0], which_fn, cwd=chk_cwd):
+                    _record_missing(chk_cmd_argv[0], chk.required, chk.name)
+        if chk.preflight_argv:
+            try:
+                _, chk_pf_argv = split_leading_env_argv(chk.preflight_argv)
+            except VerifyRecipeError as exc:
+                failed_preflight.append({"name": f"{chk.name}:preflight", "argv": list(chk.preflight_argv), "detail": str(exc)})
+                continue
+            if not (not deps_materialized and _bin_provided_by_deps(chk_pf_argv[0], chk_cwd, wt, config.deps)):
+                if not _check_bin_exists(chk_pf_argv[0], which_fn, cwd=chk_cwd):
+                    _record_missing(chk_pf_argv[0], chk.required, f"{chk.name}:preflight")
 
     def _run_probe(name: str, argv: tuple[str, ...], cwd_rel: str, timeout_sec: int, required: bool) -> None:
         cwd = _resolve_inside(wt, cwd_rel, allow_dot=True)
         try:
+            probe_env_overrides, probe_argv = split_leading_env_argv(argv)
+        except VerifyRecipeError as exc:
+            if required:
+                failed_preflight.append({"name": name, "argv": list(argv), "detail": str(exc)})
+            else:
+                warnings.append(f"optional_preflight_failed:{name}:{exc}")
+            return
+        probe_env = {**run_env, **probe_env_overrides} if probe_env_overrides else run_env
+        try:
             proc = runner(
-                list(argv),
+                list(probe_argv),
                 cwd=str(cwd),
                 shell=False,
-                env=run_env,
+                env=probe_env,
                 capture_output=True,
                 text=True,
                 timeout=min(timeout_sec, 60),
                 check=False,
             )
             ok = proc.returncode == 0
-            detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            detail = _summarize_install_failure(proc.stdout, proc.stderr, max_chars=400)
         except (OSError, subprocess.TimeoutExpired) as exc:
             ok = False
             detail = str(exc)
@@ -943,17 +1063,27 @@ def run_preflight(
 
     for pf in active_preflight:
         pf_cwd = _resolve_inside(wt, pf.cwd, allow_dot=True)
-        if pf.argv and not (pf.required and missing_bins) and not (
-            not deps_materialized and _bin_provided_by_deps(pf.argv[0], pf_cwd, wt, config.deps)
-        ):
-            _run_probe(pf.name, pf.argv, pf.cwd, pf.timeout_sec, pf.required)
+        if pf.argv:
+            try:
+                _, pf_cmd_argv = split_leading_env_argv(pf.argv)
+            except VerifyRecipeError:
+                continue
+            if not (pf.required and missing_bins) and not (
+                not deps_materialized and _bin_provided_by_deps(pf_cmd_argv[0], pf_cwd, wt, config.deps)
+            ):
+                _run_probe(pf.name, pf.argv, pf.cwd, pf.timeout_sec, pf.required)
 
     for chk in (*active_prepare, *active_checks):
         chk_cwd = _resolve_inside(wt, chk.cwd, allow_dot=True)
-        if chk.preflight_argv and not (chk.required and missing_bins) and not (
-            not deps_materialized and _bin_provided_by_deps(chk.preflight_argv[0], chk_cwd, wt, config.deps)
-        ):
-            _run_probe(f"{chk.name}:preflight", chk.preflight_argv, chk.cwd, chk.timeout_sec, chk.required)
+        if chk.preflight_argv:
+            try:
+                _, chk_pf_argv = split_leading_env_argv(chk.preflight_argv)
+            except VerifyRecipeError:
+                continue
+            if not (chk.required and missing_bins) and not (
+                not deps_materialized and _bin_provided_by_deps(chk_pf_argv[0], chk_cwd, wt, config.deps)
+            ):
+                _run_probe(f"{chk.name}:preflight", chk.preflight_argv, chk.cwd, chk.timeout_sec, chk.required)
 
     infra_blocked = bool(missing_bins or failed_preflight)
     reasons: list[str] = []
@@ -1288,10 +1418,13 @@ def _ensure_dep_cache(
                         shutil.copy2(src_f, dst_f)
                         copied_seeds.add(rel)
                 env = os.environ.copy()
+                dep_env_overrides, dep_install_argv = split_leading_env_argv(deps.install_argv)
+                if dep_env_overrides:
+                    env.update(dep_env_overrides)
                 env["KAPI_DEP_CACHE_BUILD"] = "1"
                 try:
                     proc = runner(
-                        list(deps.install_argv),
+                        list(dep_install_argv),
                         cwd=str(staging),
                         shell=False,
                         env=env,
@@ -1303,8 +1436,9 @@ def _ensure_dep_cache(
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     raise VerifyRecipeError(f"dep_cache_install_error:{exc}") from exc
                 if proc.returncode != 0:
+                    detail = _summarize_install_failure(proc.stdout, proc.stderr, max_chars=1200)
                     raise VerifyRecipeError(
-                        f"dep_cache_install_failed:rc={proc.returncode}:{(proc.stderr or proc.stdout or '')[-300:]}"
+                        f"dep_cache_install_failed:rc={proc.returncode}:{detail}"
                     )
                 digest = _compute_dep_tree_digest(staging, deps.paths)
                 (staging / ".kapi-dep-manifest.json").write_text(
@@ -1557,19 +1691,21 @@ def _run_verify_recipes_inner(
     # AFTER CoW deps materialization and BEFORE verification checks; failures classify as infra_prereq_missing.
     for prep in [p for p in config.prepare_checks if p.applies_to_scope(scope)]:
         prep_cwd = _resolve_inside(wt, prep.cwd, allow_dot=True)
+        prep_env_overrides, prep_cmd_argv = split_leading_env_argv(prep.argv or ())
+        prep_env = {**run_env, **prep_env_overrides} if prep_env_overrides else run_env
         try:
             p_proc = runner(
-                list(prep.argv or ()),
+                list(prep_cmd_argv),
                 cwd=str(prep_cwd),
                 shell=False,
-                env=run_env,
+                env=prep_env,
                 capture_output=True,
                 text=True,
                 timeout=prep.timeout_sec,
                 check=False,
             )
             p_ok = p_proc.returncode == 0
-            p_tail = (p_proc.stderr or p_proc.stdout or "").strip()[-300:]
+            p_tail = _summarize_install_failure(p_proc.stdout, p_proc.stderr, max_chars=1200)
         except (OSError, subprocess.TimeoutExpired) as exc:
             p_ok = False
             p_tail = str(exc)
@@ -1598,8 +1734,12 @@ def _run_verify_recipes_inner(
 
         # Skip optional checks whose prerequisites are absent
         opt_missing = [b for b in chk.requires_bin if not _check_bin_exists(b, which_fn, cwd=cwd)]
-        if chk.argv and not _check_bin_exists(chk.argv[0], which_fn, cwd=cwd):
-            opt_missing.append(chk.argv[0])
+        chk_env_overrides: dict[str, str] = {}
+        chk_cmd_argv: tuple[str, ...] = ()
+        if chk.argv is not None:
+            chk_env_overrides, chk_cmd_argv = split_leading_env_argv(chk.argv)
+            if chk_cmd_argv and not _check_bin_exists(chk_cmd_argv[0], which_fn, cwd=cwd):
+                opt_missing.append(chk_cmd_argv[0])
         if opt_missing and not chk.required:
             body = f"recipe={chk.name}\nstatus=skipped_optional\nmissing_bin={','.join(sorted(set(opt_missing)))}\n"
             body_bytes = _truncate_utf8_bytes(body)
@@ -1623,11 +1763,12 @@ def _run_verify_recipes_inner(
         error_note = ""
         try:
             if chk.argv is not None:
+                chk_env = {**run_env, **chk_env_overrides} if chk_env_overrides else run_env
                 proc = runner(
-                    list(chk.argv),
+                    list(chk_cmd_argv),
                     cwd=str(cwd),
                     shell=False,
-                    env=run_env,
+                    env=chk_env,
                     capture_output=True,
                     text=True,
                     timeout=chk.timeout_sec,

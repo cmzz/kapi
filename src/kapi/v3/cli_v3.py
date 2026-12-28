@@ -2555,9 +2555,17 @@ def _format_inbox_text(inbox: dict) -> str:
             extra += f" needed=${float(det['needed_usd']):.2f}"
         if it.get("decision_id"):
             extra += f" approval={it['decision_id']}"
+        if det.get("blocking_count"):
+            extra += f" blocking={int(det['blocking_count'])}"
         if it.get("facts_digest"):
             extra += f" facts={str(it['facts_digest'])[:12]}"
         lines.append(f"[{prio} {cat}] ({node}) {gid} rev={rev}: {title}{extra}")
+        bf_list = det.get("blocking_findings") if isinstance(det.get("blocking_findings"), list) else []
+        for bf in bf_list[:3]:
+            if isinstance(bf, dict):
+                lines.append(
+                    f"    - [{bf.get('severity', 'high')}] {bf.get('file', '?')}:{bf.get('line', '?')} — {str(bf.get('issue') or '')[:120]}"
+                )
     return "\n".join(lines)
 
 
