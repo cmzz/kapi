@@ -31,6 +31,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -108,6 +109,9 @@ class ReadonlyReviewResult:
     duration_ms: int = 0
     candidate_commits: dict[str, str] = field(default_factory=dict)
     raw_verdict: str = ""
+    reasoning_effort: str = "medium"
+    high_risk_files: list[str] = field(default_factory=list)
+    lenses_run: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +127,9 @@ class ReadonlyReviewResult:
             "verifier_vendor": self.verifier_vendor,
             "duration_ms": self.duration_ms,
             "candidate_commits": dict(self.candidate_commits),
+            "reasoning_effort": self.reasoning_effort,
+            "high_risk_files": list(self.high_risk_files),
+            "lenses_run": list(self.lenses_run),
         }
 
 
@@ -291,6 +298,59 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _resolve_finding_anchor_detail(
+    finding: dict[str, Any],
+    mounted: dict[str, Path],
+    default_repo_key: str,
+    *,
+    frozen_spec_dirs: dict[str, Path] | None = None,
+    scenario_ids: set[str] | None = None,
+) -> tuple[bool, str, str]:
+    """Return ``(anchored, resolved_repo_key, canonical_rel_path)`` using the exact resolved path."""
+    from . import review_plan as _review_plan
+
+    dtype = str(finding.get("defect_type") or "").lower()
+    raw_file = finding.get("file")
+    if dtype == "missing-requirement" and scenario_ids:
+        valid_sids = {s for s in scenario_ids if isinstance(s, str) and s.strip()}
+        if isinstance(raw_file, str) and raw_file.strip().startswith("openspec:"):
+            sid = raw_file.strip()[len("openspec:") :].strip()
+            if sid and sid in valid_sids:
+                return True, default_repo_key, raw_file.strip()
+    if not isinstance(raw_file, str) or not raw_file.strip() or raw_file.strip() in ("-", "N/A", "none"):
+        return False, default_repo_key, ""
+    raw_line = finding.get("line")
+    if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1:
+        return False, default_repo_key, ""
+    rel_clean = raw_file.strip().replace("\\", "/")
+    repo_key = finding.get("repo")
+    if not isinstance(repo_key, str) or repo_key not in mounted:
+        matched_key = next((rk for rk in mounted if rel_clean.startswith(rk + "/")), None)
+        repo_key = matched_key or default_repo_key
+    root = mounted[repo_key].resolve()
+    rel = rel_clean[len(repo_key) + 1 :] if rel_clean.startswith(repo_key + "/") else rel_clean
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        return False, repo_key, ""
+    candidate = (root / p).resolve()
+    try:
+        rel_resolved = candidate.relative_to(root).as_posix()
+    except ValueError:
+        return False, repo_key, ""
+    if candidate.is_file():
+        return True, repo_key, _review_plan.normalize_finding_path(rel_resolved)
+    if dtype == "missing-requirement" and frozen_spec_dirs and repo_key in frozen_spec_dirs:
+        froot = frozen_spec_dirs[repo_key].resolve()
+        fcand = (froot / p).resolve()
+        try:
+            frel = fcand.relative_to(froot).as_posix()
+        except ValueError:
+            return False, repo_key, ""
+        if fcand.is_file():
+            return True, repo_key, _review_plan.normalize_finding_path(frel)
+    return False, repo_key, _review_plan.normalize_finding_path(rel, repo_key=repo_key)
+
+
 def _resolve_finding_anchor(
     finding: dict[str, Any],
     mounted: dict[str, Path],
@@ -301,46 +361,10 @@ def _resolve_finding_anchor(
 ) -> bool:
     """Verify finding points to an existing file + positive line inside a mounted checkout,
     OR for `missing-requirement` findings, a valid frozen OpenSpec file or scenario ID."""
-    dtype = str(finding.get("defect_type") or "").lower()
-    raw_file = finding.get("file")
-    if dtype == "missing-requirement" and scenario_ids:
-        valid_sids = {s for s in scenario_ids if isinstance(s, str) and s.strip()}
-        if isinstance(raw_file, str) and raw_file.strip().startswith("openspec:"):
-            sid = raw_file.strip()[len("openspec:") :].strip()
-            if sid and sid in valid_sids:
-                return True
-    if not isinstance(raw_file, str) or not raw_file.strip() or raw_file.strip() in ("-", "N/A", "none"):
-        return False
-    raw_line = finding.get("line")
-    if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1:
-        return False
-    rel_clean = raw_file.strip()
-    repo_key = finding.get("repo")
-    if not isinstance(repo_key, str) or repo_key not in mounted:
-        matched_key = next((rk for rk in mounted if rel_clean.startswith(rk + "/")), None)
-        repo_key = matched_key or default_repo_key
-    root = mounted[repo_key].resolve()
-    rel = rel_clean[len(repo_key) + 1 :] if rel_clean.startswith(repo_key + "/") else rel_clean
-    p = Path(rel)
-    if p.is_absolute() or ".." in p.parts:
-        return False
-    candidate = (root / p).resolve()
-    try:
-        candidate.relative_to(root)
-    except ValueError:
-        return False
-    if candidate.is_file():
-        return True
-    if dtype == "missing-requirement" and frozen_spec_dirs and repo_key in frozen_spec_dirs:
-        froot = frozen_spec_dirs[repo_key].resolve()
-        fcand = (froot / p).resolve()
-        try:
-            fcand.relative_to(froot)
-        except ValueError:
-            return False
-        if fcand.is_file():
-            return True
-    return False
+    anchored, _, _ = _resolve_finding_anchor_detail(
+        finding, mounted, default_repo_key, frozen_spec_dirs=frozen_spec_dirs, scenario_ids=scenario_ids
+    )
+    return anchored
 
 
 def filter_readonly_findings(
@@ -351,23 +375,55 @@ def filter_readonly_findings(
     *,
     frozen_spec_dirs: dict[str, Path] | None = None,
     scenario_ids: set[str] | None = None,
+    remediation_changed_files: set[str] | None = None,
+    prior_finding_files: set[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str | None]:
-    """Deterministically classify findings into blocking, non_blocking, noise, and escalation_findings."""
+    """Deterministically classify findings into blocking, non_blocking, noise, and escalation_findings.
+
+    On remediation rounds (`remediation_changed_files is not None`):
+    - Anchored `critical` findings ALWAYS block regardless of file (preserving cumulative security authority).
+    - Anchored `high` findings in remediation-touched files, prior blocking files, or `missing-requirement`
+      ALWAYS block (using canonical path resolution shared with `_resolve_finding_anchor_detail`).
+    - Anchored `high` findings in untouched files outside prior findings are downgraded to `non_blocking`
+      advisories (`remediation_scope='untouched_file_deferred'`) to break Big-Bang whack-a-mole loops.
+    """
+    from . import review_plan as _review_plan
+
     blocking: list[dict[str, Any]] = []
     non_blocking: list[dict[str, Any]] = []
     noise: list[dict[str, Any]] = []
     escalation: list[dict[str, Any]] = []
+    deferred_untouched = 0
+    valid_rows = 0
+    prior_files = {_review_plan.normalize_finding_path(f) for f in (prior_finding_files or set()) if f}
+    rem_files = (
+        {_review_plan.normalize_finding_path(f) for f in remediation_changed_files if f}
+        if remediation_changed_files is not None
+        else None
+    )
 
     for row in raw_findings:
         if not isinstance(row, dict):
             continue
+        valid_rows += 1
         sev = str(row.get("severity") or "medium").lower()
         dtype = str(row.get("defect_type") or "bug").lower()
         issue = str(row.get("issue") or "")
-        anchored = _resolve_finding_anchor(row, mounted, default_repo_key, frozen_spec_dirs=frozen_spec_dirs, scenario_ids=scenario_ids)
+        anchored, resolved_repo, rel_norm = _resolve_finding_anchor_detail(
+            row, mounted, default_repo_key, frozen_spec_dirs=frozen_spec_dirs, scenario_ids=scenario_ids
+        )
         is_style = dtype in _STYLE_DEFECT_TYPES or (dtype == "bug" and bool(_STYLE_ISSUE_RE.search(issue)) and not anchored)
+        fid = _review_plan.fingerprint_finding({**row, "repo": resolved_repo, "file": rel_norm or row.get("file")}, default_repo_key=default_repo_key)
 
-        enriched = {**row, "severity": sev, "defect_type": dtype, "anchored": anchored}
+        enriched = {
+            **row,
+            "repo": resolved_repo,
+            "file": rel_norm or row.get("file"),
+            "severity": sev,
+            "defect_type": dtype,
+            "anchored": anchored,
+            "finding_id": fid,
+        }
         if sev == "critical":
             if anchored and not is_style:
                 blocking.append(enriched)
@@ -375,7 +431,17 @@ def filter_readonly_findings(
                 escalation.append({**enriched, "escalation_reason": "unanchored_or_unverified_critical"})
         elif sev == "high":
             if anchored and not is_style:
-                blocking.append(enriched)
+                in_rem_scope = (
+                    rem_files is None
+                    or rel_norm in rem_files
+                    or rel_norm in prior_files
+                    or dtype == "missing-requirement"
+                )
+                if in_rem_scope:
+                    blocking.append(enriched)
+                else:
+                    deferred_untouched += 1
+                    non_blocking.append({**enriched, "remediation_scope": "untouched_file_deferred"})
             else:
                 noise.append({**enriched, "noise_reason": "style_or_unanchored_high"})
         elif sev in ("medium", "low"):
@@ -391,7 +457,7 @@ def filter_readonly_findings(
     if escalation:
         return "reject", blocking, non_blocking, noise, escalation, "unanchored_critical_escalation"
     if raw_verdict == "reject":
-        if noise and not raw_findings_had_substance(raw_findings, noise):
+        if valid_rows > 0 and (deferred_untouched > 0 or len(noise) >= valid_rows):
             return "approve", blocking, non_blocking, noise, escalation, None
         return "reject", blocking, non_blocking, noise, escalation, "readonly_review_rejected"
     return "approve", blocking, non_blocking, noise, escalation, None
@@ -412,6 +478,8 @@ def _build_review_prompt(
     mounted: dict[str, Path],
     diff_stats: dict[str, str],
     frozen_spec_dirs: dict[str, Path] | None = None,
+    remediation_context: dict[str, Any] | None = None,
+    lens_focus: str = "",
 ) -> str:
     multi = len(candidates) > 1
     lines = [
@@ -454,6 +522,56 @@ def _build_review_prompt(
             lines.append(f"- Diff Stat (`{cand.base_sha[:12]}..{cand.candidate_sha[:12]}`):\n```\n{stat_txt[:2000]}\n```")
         lines.append("")
 
+    if remediation_context:
+        prev_sha = str(remediation_context.get("prev_rejected_sha") or "")
+        rem_stat = str(remediation_context.get("remediation_diff_stat") or "").strip()
+        prior_findings = remediation_context.get("prior_findings") or []
+        lines.append("## Remediation Round Context (Delta-Prioritized Cumulative Review)")
+        lines.append(
+            "This candidate follows a previous review rejection. Prioritize verifying that EVERY prior "
+            "blocking finding below is resolved cleanly without introducing regressions in the remediation "
+            "delta (`prev_rejected_sha..candidate_sha`) and its callers/callees. Retain cumulative safety "
+            "authority over the full `base_sha..candidate_sha` diff for genuine `critical` security/data-loss "
+            "defects, but do NOT raise new non-critical findings on untouched files outside prior findings."
+        )
+        if prev_sha:
+            lines.append(f"- Previous Rejected SHA: `{prev_sha[:12]}`")
+        if rem_stat:
+            lines.append(f"- Remediation Delta Diff Stat:\n```\n{rem_stat[:1800]}\n```")
+        if prior_findings:
+            lines.append("- Prior Blocking Findings Checklist:")
+            for pf in prior_findings[:20]:
+                lines.append(
+                    f"  - [{pf.get('finding_id', '')}] ({pf.get('severity')}/{pf.get('defect_type')}) "
+                    f"`{pf.get('file')}:{pf.get('line')}` — {pf.get('issue')}"
+                )
+        lines.append("")
+
+    lines.append(
+        "## Mandatory Adversarial Audit Disciplines (Zero-Miss Invariants)\n"
+        "1. **Sibling-Invariant Sweep (MANDATORY)**: Whenever you identify ANY security, authorization, "
+        "revocation, state-machine, concurrency, or fail-closed bug in the diff, you MUST immediately search "
+        "the rest of the same file AND sibling classes/handlers/tools across the mounted checkout for the exact "
+        "same anti-pattern or invariant violation, and report ALL affected siblings in this SAME pass.\n"
+        "2. **Fail-Open & Silent-Fallback Audit**: Explicitly inspect every `if dep is not None:`, `getattr(..., None)`, "
+        "`except:`, and fallback branch in and around the diff — verify that missing stores/dependencies, "
+        "revoked/unverified revision IDs, tenant mismatches, or transient errors FAIL CLOSED instead of silently "
+        "falling back to unfiltered, stale, or leaked data."
+    )
+    if lens_focus == "correctness":
+        lines.append(
+            "\n## Specialized Review Lens: Spec, Logic & Concurrency Correctness\n"
+            "Focus deeply on OpenSpec requirement coverage, edge cases, state-transition ordering, "
+            "transaction boundaries, idempotency, race conditions, and regression safety."
+        )
+    elif lens_focus == "adversarial_security":
+        lines.append(
+            "\n## Specialized Review Lens: Adversarial Security, Fail-Open & Sibling-Invariant Sweep\n"
+            "Adopt an adversarial Red-Team mindset. Hunt for auth/tenant bypasses, revoked-data leaks on fallback "
+            "paths, fail-open `if store is not None:` checks, spoofing/tampering vectors, and sweep EVERY sibling "
+            "handler/tool in the same file and module for identical defects."
+        )
+    lines.append("")
     lines.append(
         "Oracle & External Infrastructure Guidance: If the Oracle command passed (`passed=True`) "
         "but skipped tests requiring external containers/services (e.g. Docker, PostgreSQL, MySQL, MinIO, Redis) "
@@ -484,12 +602,14 @@ def _default_engine_runner(
     timeout_sec: int,
     portable_timeout: Path | None = None,
     empirical_scratch: Path | None = None,
+    reasoning_effort: str = "medium",
 ) -> str:
     """Invoke the REAL CodexEngine or ClaudeEngine (L1 strict read-only, or L2 empirical scratch)."""
     vendor_l = verifier_profile.vendor.lower()
     bin_l = (verifier_profile.cli_bin or verifier_profile.name).lower()
-    events_path = output_path.parent / "readonly-review.events.log"
+    events_path = output_path.parent / f"{output_path.stem}.events.log"
     pt = portable_timeout or _proc_mod._portable_timeout_bin(None)
+    eff_effort = reasoning_effort if reasoning_effort in ("low", "medium", "high") else "medium"
 
     if "codex" in vendor_l or "codex" in bin_l:
         raw_bin = verifier_profile.cli_bin or "codex"
@@ -498,7 +618,7 @@ def _default_engine_runner(
             raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
         strict_schema = _schema.to_codex_strict_schema(READONLY_REVIEW_SCHEMA)
         schema_path.write_text(json.dumps(strict_schema, ensure_ascii=False), encoding="utf-8")
-        engine: _engines.ReviewEngine = _engines.CodexEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort="medium")
+        engine: _engines.ReviewEngine = _engines.CodexEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort=eff_effort)
     elif "anthropic" in vendor_l or "claude" in bin_l:
         raw_bin = verifier_profile.cli_bin or "claude"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
@@ -542,6 +662,9 @@ def run_readonly_review(
     review_runner: Callable[..., str] | None = None,
     empirical: bool | None = None,
     scenario_ids: list[str] | None = None,
+    remediation_context: dict[str, Any] | None = None,
+    reasoning_effort: str = "auto",
+    deep_review: bool = False,
 ) -> ReadonlyReviewResult:
     """Mount 1..N clean detached candidate checkouts read-only and run cross-vendor review."""
     t0 = time.monotonic()
@@ -609,33 +732,49 @@ def run_readonly_review(
                 stat_proc = _git(dest, "diff", "--no-ext-diff", "--stat", f"{cand.base_sha}..{cand.candidate_sha}")
                 diff_stats[cand.repo_key] = _oracle._redact(stat_proc.stdout or "") if stat_proc.returncode == 0 else ""
 
-            prompt = _build_review_prompt(
-                title=title,
-                objective=objective,
-                candidates=candidates,
-                mounted=mounted,
-                diff_stats=diff_stats,
-                frozen_spec_dirs=frozen_spec_dirs,
-            )
+            # Risk-adaptive reasoning effort: auto-escalate to "high" when high-risk security/storage/auth files change
+            from . import review_plan as _review_plan
+
+            all_changed_files: list[str] = []
+            for cand in candidates:
+                nf_p = _git(mounted[cand.repo_key], "diff", "--no-ext-diff", "--name-only", "-z", f"{cand.base_sha}..{cand.candidate_sha}")
+                if nf_p.returncode == 0:
+                    all_changed_files.extend(p for p in (nf_p.stdout or "").split("\0") if p.strip())
+            risk_level, high_risk_files = _review_plan.classify_diff_risk(all_changed_files)
+            req_effort = str(reasoning_effort or "auto").strip().lower()
+            eff_effort = risk_level if req_effort == "auto" else (req_effort if req_effort in ("low", "medium", "high") else "medium")
+
             verifier_scratch: Path | None = None
-            # Only advertise & provision L2 empirical scratchpad when the verifier engine actually
-            # supports OS-sandboxed L2 execution (Codex). Claude keeps Bash disabled in readonly=True.
             _ver_vendor_l = verifier_profile.vendor.lower()
             _ver_bin_l = (verifier_profile.cli_bin or verifier_profile.name).lower()
             engine_supports_l2 = "codex" in _ver_vendor_l or "codex" in _ver_bin_l
             if empirical and engine_supports_l2:
                 verifier_scratch = (tmp_root / "verifier-scratch").resolve()
                 verifier_scratch.mkdir(parents=True, exist_ok=True)
-                prompt = (
-                    prompt
-                    + "\n## L2 Empirical Verification Scratchpad\n"
-                    + f"- Candidate checkout(s) are strictly read-only (`a-w`, SHA-256 verified).\n"
-                    + f"- Isolated writable scratchpad: `{verifier_scratch}` (`$KAPI_VERIFIER_SCRATCH_DIR` / `$TMPDIR`).\n"
-                    + "- You may write and execute temporary repro probes, dry-run checks, or localhost tests inside "
-                    + "the scratchpad to empirically confirm suspected defects without mutating any candidate checkout.\n"
+
+            def _make_prompt(lens: str) -> str:
+                p_txt = _build_review_prompt(
+                    title=title,
+                    objective=objective,
+                    candidates=candidates,
+                    mounted=mounted,
+                    diff_stats=diff_stats,
+                    frozen_spec_dirs=frozen_spec_dirs,
+                    remediation_context=remediation_context,
+                    lens_focus=lens,
                 )
+                if verifier_scratch is not None:
+                    p_txt = (
+                        p_txt
+                        + "\n## L2 Empirical Verification Scratchpad\n"
+                        + "- Candidate checkout(s) are strictly read-only (`a-w`, SHA-256 verified).\n"
+                        + f"- Isolated writable scratchpad: `{verifier_scratch}` (`$KAPI_VERIFIER_SCRATCH_DIR` / `$TMPDIR`).\n"
+                        + "- You may write and execute temporary repro probes, dry-run checks, or localhost tests inside "
+                        + "the scratchpad to empirically confirm suspected defects without mutating any candidate checkout.\n"
+                    )
+                return p_txt
+
             schema_path = tmp_root / "readonly-review-schema.json"
-            output_path = tmp_root / "readonly-review-output.json"
             schema_path.write_text(json.dumps(READONLY_REVIEW_SCHEMA, ensure_ascii=False), encoding="utf-8")
 
             primary_checkout = mounted[primary_key]
@@ -648,28 +787,46 @@ def run_readonly_review(
                 for fdir in frozen_spec_dirs.values():
                     _set_tree_readonly(fdir, True)
 
-            if review_runner is not None:
-                raw_text = review_runner(
+            lenses: list[str] = ["correctness", "adversarial_security"] if deep_review else ["unified"]
+
+            def _invoke_one_lens(lens_name: str) -> str:
+                lens_prompt = _make_prompt("" if lens_name == "unified" else lens_name)
+                out_p = tmp_root / f"readonly-review-output-{lens_name}.json"
+                lens_schema_p = tmp_root / f"readonly-review-schema-{lens_name}.json"
+                lens_schema_p.write_text(json.dumps(READONLY_REVIEW_SCHEMA, ensure_ascii=False), encoding="utf-8")
+                lens_scratch: Path | None = None
+                if verifier_scratch is not None:
+                    lens_scratch = (verifier_scratch / lens_name).resolve()
+                    lens_scratch.mkdir(parents=True, exist_ok=True)
+                if review_runner is not None:
+                    return review_runner(
+                        verifier_profile=verifier_profile,
+                        prompt=lens_prompt,
+                        primary_checkout=primary_checkout,
+                        extra_checkouts=extra_checkouts,
+                        schema_path=lens_schema_p,
+                        output_path=out_p,
+                        timeout_sec=timeout_sec,
+                        mounted=mounted,
+                    )
+                return _default_engine_runner(
                     verifier_profile=verifier_profile,
-                    prompt=prompt,
+                    prompt=lens_prompt,
                     primary_checkout=primary_checkout,
                     extra_checkouts=extra_checkouts,
-                    schema_path=schema_path,
-                    output_path=output_path,
+                    schema_path=lens_schema_p,
+                    output_path=out_p,
                     timeout_sec=timeout_sec,
-                    mounted=mounted,
+                    empirical_scratch=lens_scratch,
+                    reasoning_effort=eff_effort,
                 )
+
+            if len(lenses) == 1:
+                lens_raw_outputs = [(lenses[0], _invoke_one_lens(lenses[0]))]
             else:
-                raw_text = _default_engine_runner(
-                    verifier_profile=verifier_profile,
-                    prompt=prompt,
-                    primary_checkout=primary_checkout,
-                    extra_checkouts=extra_checkouts,
-                    schema_path=schema_path,
-                    output_path=output_path,
-                    timeout_sec=timeout_sec,
-                    empirical_scratch=verifier_scratch,
-                )
+                with ThreadPoolExecutor(max_workers=len(lenses)) as lens_pool:
+                    futs = [(ln, lens_pool.submit(_invoke_one_lens, ln)) for ln in lenses]
+                    lens_raw_outputs = [(ln, f.result()) for ln, f in futs]
 
             # Fail-Closed content-sensitive immutability verification on EVERY mounted checkout AND frozen spec dir!
             mutated: list[str] = []
@@ -690,39 +847,108 @@ def run_readonly_review(
                     duration_ms=int((time.monotonic() - t0) * 1000),
                     candidate_commits=candidate_commits,
                     raw_verdict="reject",
+                    reasoning_effort=eff_effort,
+                    high_risk_files=high_risk_files,
+                    lenses_run=lenses,
                 )
 
-            parsed = _extract_json_object(raw_text)
-            try:
-                jsonschema.validate(parsed, READONLY_REVIEW_SCHEMA)
-            except jsonschema.ValidationError as exc:
-                raise ReadonlyReviewError(f"readonly_review_schema_invalid:{exc.message}") from exc
-            raw_verdict = str(parsed["verdict"]).lower()
-            summary = str(parsed["summary"]).strip() or f"Readonly review verdict={raw_verdict}"
-            raw_findings = parsed["findings"]
+            # Parse, validate, filter, and merge all lens results strictly fail-closed
+            rem_changed = (
+                remediation_context.get("remediation_changed_files")
+                if isinstance(remediation_context, dict)
+                else None
+            )
+            rem_prior = (
+                remediation_context.get("prior_finding_files")
+                if isinstance(remediation_context, dict)
+                else None
+            )
+            merged_blocking: list[dict[str, Any]] = []
+            merged_non_blocking: list[dict[str, Any]] = []
+            merged_noise: list[dict[str, Any]] = []
+            merged_escalation: list[dict[str, Any]] = []
+            seen_ids: dict[str, set[str]] = {"blocking": set(), "non_blocking": set(), "noise": set(), "escalation": set()}
+            summaries: list[str] = []
+            any_raw_reject = False
+            any_filtered_reject = False
+            first_rej_reason: str | None = None
 
-            verdict, blocking, non_blocking, noise, escalation, rej = filter_readonly_findings(
-                raw_verdict,
-                raw_findings,
-                mounted,
-                primary_key,
-                frozen_spec_dirs=frozen_spec_dirs,
-                scenario_ids=set(scenario_ids or ()),
+            _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+            def _add_unique(bucket_name: str, target: list[dict[str, Any]], items: list[dict[str, Any]], lens_tag: str) -> None:
+                for it in items:
+                    fid = str(it.get("finding_id") or "")
+                    tagged = {**it, **({"lens": lens_tag} if len(lenses) > 1 else {})}
+                    if fid and fid in seen_ids[bucket_name]:
+                        # Upgrade severity in-place if a second lens found a strictly higher severity
+                        for idx_e, prev_it in enumerate(target):
+                            if str(prev_it.get("finding_id") or "") == fid:
+                                if _SEV_RANK.get(str(tagged.get("severity") or ""), 0) > _SEV_RANK.get(str(prev_it.get("severity") or ""), 0):
+                                    target[idx_e] = tagged
+                                break
+                        continue
+                    if fid:
+                        seen_ids[bucket_name].add(fid)
+                    target.append(tagged)
+
+            for lens_name, raw_text in lens_raw_outputs:
+                parsed = _extract_json_object(raw_text)
+                try:
+                    jsonschema.validate(parsed, READONLY_REVIEW_SCHEMA)
+                except jsonschema.ValidationError as exc:
+                    raise ReadonlyReviewError(f"readonly_review_schema_invalid:{exc.message}") from exc
+                lv_raw = str(parsed["verdict"]).lower()
+                if lv_raw == "reject":
+                    any_raw_reject = True
+                l_sum = str(parsed["summary"]).strip() or f"Readonly review verdict={lv_raw}"
+                summaries.append(f"[{lens_name}] {l_sum}" if len(lenses) > 1 else l_sum)
+                lv, lb, lnb, ln, le, lrej = filter_readonly_findings(
+                    lv_raw,
+                    parsed["findings"],
+                    mounted,
+                    primary_key,
+                    frozen_spec_dirs=frozen_spec_dirs,
+                    scenario_ids=set(scenario_ids or ()),
+                    remediation_changed_files=rem_changed,
+                    prior_finding_files=rem_prior,
+                )
+                _add_unique("blocking", merged_blocking, lb, lens_name)
+                _add_unique("non_blocking", merged_non_blocking, lnb, lens_name)
+                _add_unique("noise", merged_noise, ln, lens_name)
+                _add_unique("escalation", merged_escalation, le, lens_name)
+                if lv != "approve":
+                    any_filtered_reject = True
+                    if first_rej_reason is None:
+                        first_rej_reason = lrej
+
+            # Remove redundant lower-bucket duplicates already captured in `blocking`
+            if seen_ids["blocking"]:
+                merged_non_blocking = [
+                    it for it in merged_non_blocking if str(it.get("finding_id") or "") not in seen_ids["blocking"]
+                ]
+            final_verdict = "reject" if (merged_blocking or merged_escalation or any_filtered_reject) else "approve"
+            final_rej = (
+                "readonly_review_blocking_findings"
+                if merged_blocking
+                else ("unanchored_critical_escalation" if merged_escalation else (first_rej_reason if final_verdict != "approve" else None))
             )
             return ReadonlyReviewResult(
-                verdict=verdict,
-                summary=summary,
-                blocking=blocking,
-                non_blocking=non_blocking,
-                noise=noise,
-                escalation_findings=escalation,
+                verdict=final_verdict,
+                summary=" | ".join(summaries),
+                blocking=merged_blocking,
+                non_blocking=merged_non_blocking,
+                noise=merged_noise,
+                escalation_findings=merged_escalation,
                 mutated_repos=[],
-                rejection_reason=rej,
+                rejection_reason=final_rej,
                 verifier_profile=verifier_profile.name,
                 verifier_vendor=verifier_profile.vendor,
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 candidate_commits=candidate_commits,
-                raw_verdict=raw_verdict,
+                raw_verdict="reject" if any_raw_reject else "approve",
+                reasoning_effort=eff_effort,
+                high_risk_files=high_risk_files,
+                lenses_run=lenses,
             )
         finally:
             for wt in mounted.values():

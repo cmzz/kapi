@@ -1969,7 +1969,7 @@ class KapiStore:
         provider: str,
         model: str,
         estimated_max_usd: float,
-        lease_ttl_sec: float = 900.0,
+        lease_ttl_sec: float = 1800.0,
         initial_lease_sec: float | None = None,
         idempotency_key: str | None = None,
         worktree_path: str | None = None,
@@ -2334,11 +2334,30 @@ class KapiStore:
         with self._tx() as conn:
             now = _utc_now()
             existing = conn.execute(
-                "SELECT goal_id, task_id FROM attempts WHERE attempt_id=? AND lease_token=?",
+                """
+                SELECT a.goal_id, a.task_id, a.status, a.lease_expires_at, a.dispatch_deadline,
+                       a.progress_digest, a.goal_revision, g.phase, g.revision, g.wait_id
+                FROM attempts a
+                JOIN goals g ON g.goal_id = a.goal_id
+                WHERE a.attempt_id=? AND a.lease_token=?
+                """,
                 (attempt_id, lease_token),
             ).fetchone()
             if existing is None or self._pending_approval(conn, existing["goal_id"], task_id=existing["task_id"]):
-                raise ConflictError(f"lease stale, unchanged progress, or deadline reached: {attempt_id}")
+                raise ConflictError(f"lease_stale_or_revoked: {attempt_id}")
+            if (
+                existing["status"] != "running"
+                or existing["phase"] != "active"
+                or existing["wait_id"] is not None
+                or int(existing["revision"]) != int(existing["goal_revision"])
+            ):
+                raise ConflictError(f"lease_stale_or_revoked: {attempt_id}")
+            if float(existing["lease_expires_at"]) <= now:
+                raise ConflictError(f"lease_expired: {attempt_id}")
+            if existing["progress_digest"] == progress_digest:
+                raise ConflictError(f"lease_unchanged_progress: {attempt_id}")
+            if float(existing["lease_expires_at"]) >= min(now + extend_sec, float(existing["dispatch_deadline"])):
+                raise ConflictError(f"lease_deadline_reached: {attempt_id}")
             cur = conn.execute(
                 """
                 UPDATE attempts
@@ -2353,7 +2372,7 @@ class KapiStore:
                  now, now + extend_sec, progress_digest),
             )
             if cur.rowcount == 0:
-                raise ConflictError(f"lease stale, unchanged progress, or deadline reached: {attempt_id}")
+                raise ConflictError(f"lease_stale_or_revoked: {attempt_id}")
             row = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
             self._append_event(conn, row["goal_id"], "attempt.renewed", {
                 "attempt_id": attempt_id, "expires": row["lease_expires_at"], "digest": progress_digest,
@@ -2366,25 +2385,55 @@ class KapiStore:
         lease_token: str,
         *,
         extend_sec: float = 1800.0,
+        require_expired: bool = True,
+        max_lifetime_sec: float = 7200.0,
     ) -> dict[str, Any]:
-        """Losslessly reclaim/extend a local host_native checkout lease when revision & ownership still match.
+        """Losslessly reclaim an expired local host_native checkout lease when revision & ownership still match.
 
         Strictly restricted to `external_kind = 'host_native'` (no opaque external CLI subprocess).
-        Still fenced by matching `lease_token`, `goal.phase = 'active'`, `goal.revision = a.goal_revision`,
-        `wait_id IS NULL`, zero pending approvals, and active task ownership.
+        Fenced by:
+        - matching `lease_token`, `goal.phase = 'active'`, `goal.revision = a.goal_revision`,
+          `wait_id IS NULL`, zero pending approvals, and active task ownership;
+        - `require_expired=True` (default): refuses to bypass progress-based renewal while unexpired;
+        - bounded cumulative lifetime (`created_at + max_lifetime_sec`, default 7200s);
+        - continuous ownership history (no intervening attempt created on the same task).
         """
         if not math.isfinite(extend_sec) or extend_sec <= 0 or extend_sec > 86400.0:
             raise ValueError("invalid lease extension (must be in (0, 86400])")
+        if not math.isfinite(max_lifetime_sec) or max_lifetime_sec <= 0:
+            raise ValueError("invalid max_lifetime_sec")
         with self._tx() as conn:
             now = _utc_now()
             existing = conn.execute(
-                "SELECT goal_id, task_id FROM attempts WHERE attempt_id=? AND lease_token=?",
+                """
+                SELECT rowid, goal_id, task_id, created_at, lease_expires_at, external_kind, status
+                FROM attempts
+                WHERE attempt_id=? AND lease_token=?
+                """,
                 (attempt_id, lease_token),
             ).fetchone()
             if existing is None or self._pending_approval(conn, existing["goal_id"], task_id=existing["task_id"]):
                 raise ConflictError(f"host_native lease cannot be reclaimed for {attempt_id}")
-            new_exp = now + float(extend_sec)
-            new_dl = now + max(float(extend_sec) * 2.0, float(extend_sec) + 600.0)
+            if existing["external_kind"] != "host_native" or existing["status"] != "running":
+                raise ConflictError(f"host_native lease cannot be reclaimed for {attempt_id}")
+            if require_expired and float(existing["lease_expires_at"]) > now:
+                raise ConflictError(f"host_native_lease_not_expired: {attempt_id}")
+            created_at = float(existing["created_at"])
+            max_horizon = created_at + float(max_lifetime_sec)
+            if now >= max_horizon:
+                raise ConflictError(f"host_native_lifetime_cap_reached: {attempt_id}")
+            intervening = conn.execute(
+                """
+                SELECT 1 FROM attempts
+                WHERE goal_id = ? AND task_id = ? AND rowid > ?
+                LIMIT 1
+                """,
+                (existing["goal_id"], existing["task_id"], int(existing["rowid"])),
+            ).fetchone()
+            if intervening is not None:
+                raise ConflictError(f"host_native_intervening_attempt: {attempt_id}")
+            new_exp = min(max_horizon, now + float(extend_sec))
+            new_dl = min(max_horizon, now + max(float(extend_sec) * 2.0, float(extend_sec) + 600.0))
             cur = conn.execute(
                 """
                 UPDATE attempts
@@ -2394,6 +2443,7 @@ class KapiStore:
                 WHERE attempt_id = ? AND lease_token = ?
                   AND external_kind = 'host_native'
                   AND status = 'running'
+                  AND (? = 0 OR lease_expires_at <= ?)
                   AND EXISTS (
                       SELECT 1 FROM goals
                       WHERE goal_id = attempts.goal_id
@@ -2408,7 +2458,7 @@ class KapiStore:
                         AND owner_attempt_id = attempts.attempt_id
                   )
                 """,
-                (new_exp, new_dl, now, attempt_id, lease_token),
+                (new_exp, new_dl, now, attempt_id, lease_token, 1 if require_expired else 0, now),
             )
             if cur.rowcount == 0:
                 raise ConflictError(f"host_native lease cannot be reclaimed for {attempt_id}")
@@ -2421,9 +2471,50 @@ class KapiStore:
                     "attempt_id": attempt_id,
                     "expires": row["lease_expires_at"],
                     "dispatch_deadline": row["dispatch_deadline"],
+                    "max_horizon": max_horizon,
                 },
             )
             return self._row_to_attempt(row)
+
+    def record_event(self, goal_id: str, kind: str, payload: dict[str, Any]) -> None:
+        """Append a structured observability/provenance event to an existing goal."""
+        with self._tx() as conn:
+            self._append_event(conn, goal_id, kind, payload)
+
+    def get_progressive_checkpoint_state(
+        self,
+        goal_id: str,
+        *,
+        contract_base_sha: str,
+        contract_digest: str = "",
+    ) -> tuple[str, int]:
+        """Unbounded chronological query for progressive checkpoint approvals (never truncated by limit)."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT payload_json FROM events
+                WHERE goal_id = ? AND kind = 'review.checkpoint_completed'
+                ORDER BY seq ASC
+                """,
+                (goal_id,),
+            ).fetchall()
+        count = 0
+        last_sha = contract_base_sha
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if contract_digest and payload.get("contract_digest") and payload.get("contract_digest") != contract_digest:
+                continue
+            if payload.get("verdict") == "approve":
+                count += 1
+                cand = str(payload.get("candidate_sha") or "").strip()
+                if cand:
+                    last_sha = cand
+        return last_sha, count
 
     def has_inflight_attempts(self, goal_id: str) -> bool:
         with self._ro() as conn:
@@ -3046,10 +3137,11 @@ class KapiStore:
                 if passed and rev_mode in ("always", "milestone") and not has_valid_review:
                     if rev_mode == "always":
                         raise ConflictError("milestone_evidence_review_required")
-                    if policy_rev_mode == "final":
+                    if policy_rev_mode in ("final", "progressive"):
                         if contract:
                             # Contract goals run a dedicated kind='final' task via policy.schedule_final;
-                            # require cross-vendor LLM evidence review strictly on that final acceptance task.
+                            # require cross-vendor LLM evidence review strictly on that final acceptance task
+                            # (progressive checkpoints are enforced before promotion by daemon/merge_queue).
                             if is_final:
                                 raise ConflictError("milestone_evidence_review_required")
                         else:
@@ -3243,6 +3335,20 @@ class KapiStore:
                             "goal_phase": new_phase,
                         },
                     )
+                    if policy_rev_mode == "progressive" and not is_final and has_valid_review and cand_for_review:
+                        self._append_event(
+                            conn,
+                            goal_id,
+                            "review.checkpoint_completed",
+                            {
+                                "attempt_id": attempt_id,
+                                "goal_revision": int(arow["goal_revision"]),
+                                "contract_digest": str((contract or {}).get("contract_digest") or ""),
+                                "candidate_sha": cand_for_review,
+                                "verdict": "approve",
+                                "promoted": bool(promoted),
+                            },
+                        )
                 else:
                     reason = rejection_reason or (
                         "missing_metric"

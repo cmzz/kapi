@@ -108,7 +108,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gfs.add_argument("--write-scope", action="append", default=[])
     p_gfs.add_argument("--generator", "--worker", dest="generator", default=None)
     p_gfs.add_argument("--verifier", default=None)
-    p_gfs.add_argument("--verifier-review", choices=["off", "final", "milestone", "always"], default="final")
+    p_gfs.add_argument("--verifier-review", choices=["off", "final", "progressive", "milestone", "always"], default="final")
     p_gfs.add_argument("--budget-policy", choices=["observe", "soft", "hard"], default="observe")
     p_gfs.add_argument("--total-budget-usd", type=float, default=200.0)
     p_gfs.add_argument("--daily-budget-usd", type=float, default=100.0)
@@ -634,6 +634,12 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gate.add_argument("--auto-deps", action="store_true", help="Auto-enable isolated CoW dep cache for JS/TS lockfiles")
     p_gate.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude"], default="off",
                         help="Optional cross-vendor read-only review on clean checkout (off|codex|claude)")
+    p_gate.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto",
+                        help="Reasoning effort for cross-vendor reviewer (auto escalates to high on high-risk security/storage/auth diffs)")
+    p_gate.add_argument("--deep", dest="deep_review", action="store_true",
+                        help="Run parallel dual-lens read-only review (correctness + adversarial security/fail-open/sibling sweep)")
+    p_gate.add_argument("--no-auto-changed-tests", dest="no_auto_changed_tests", action="store_true",
+                        help="Disable automatic clean-checkout execution of newly added/modified pytest files omitted from narrowed verify.toml")
     p_gate.add_argument("--author-vendor", default=None, help="Author vendor name (enforces cross-vendor orthogonality when --review is enabled)")
     p_gate.add_argument("--protected-path", action="append", default=[], help="Extra protected path(s) that must not be modified in base..HEAD")
     p_gate.add_argument("--allow-kapi-source-edits", action="store_true", help="Allow edits to src/kapi/**")
@@ -880,6 +886,29 @@ def cmd_goal_create(args: argparse.Namespace) -> None:
             repo_root=root, **common, **goal_kwargs, protected_hashes=hashes, contract=contract,
             request_id=args.request_id, profile_hash=roles["worker"]["fingerprint"], host=_resolved_caller(args),
         )
+        try:
+            from . import lease_policy as _lease_policy
+
+            _env_probe = host.detect_environment()
+            _req_rt = getattr(args, "_requested_execution_runtime", None) or getattr(args, "execution_runtime", "local")
+            _, _rt_res = _lease_policy.resolve_runtime_with_reason(_req_rt, _env_probe)
+            _rt_res["resolved_runtime"] = exec_rt
+            store.record_event(
+                goal["goal_id"],
+                "goal.provenance",
+                _lease_policy.build_provenance_payload(
+                    entrypoint="goal.create",
+                    runtime_resolution=_rt_res,
+                    effective_max_concurrency=max_conc,
+                    budget_policy=args.budget_policy,
+                    verifier_review=args.verifier_review,
+                    generator_profile=policy["generator_profile"],
+                    verifier_profile=policy["verifier_profile"],
+                    caller_host=_resolved_caller(args),
+                ),
+            )
+        except Exception:
+            pass
         _io.emit({"ok": True, "goal": goal, "readiness": readiness})
     except Exception as exc:
         _io.emit_error("goal_create_failed", str(exc), exit_code=1)
@@ -2026,6 +2055,9 @@ def cmd_gate(args: argparse.Namespace) -> None:
             author_vendor=args.author_vendor,
             protected_paths=list(args.protected_path or []),
             allow_kapi_source_edits=bool(args.allow_kapi_source_edits),
+            review_effort=str(getattr(args, "review_effort", "auto") or "auto"),
+            deep_review=bool(getattr(args, "deep_review", False)),
+            auto_changed_tests=not bool(getattr(args, "no_auto_changed_tests", False)),
         )
         _io.emit(res)
         if not res.get("passed"):

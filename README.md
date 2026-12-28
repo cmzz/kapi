@@ -2,7 +2,7 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.4
+# Kapi v2.5
 
 **Stop replacing your coding agent. Stand above all of them — closed-loop at native velocity.**
 
@@ -10,7 +10,7 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.4.3"><img src="https://img.shields.io/badge/version-2.4.3-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.5.0"><img src="https://img.shields.io/badge/version-2.5.0-2563eb" alt="Version"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#whats-new-in-v20-the-meta-harness-pivot"><img src="https://img.shields.io/badge/Core%20Slimming--42.1%25%20LOC-7c3aed" alt="-42.1% LOC"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
@@ -20,6 +20,7 @@ Kapi is an open-source **zero-trust Meta-Harness** for AI coding agents. It dele
 
 <p>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex">Agent Collaboration</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v25-convergence-parity--surpass-verifier-release">v2.5 Convergence & Surpass</a> &nbsp;&nbsp;
   <a href="#whats-new-in-v24-closed-loop--layer-5-advisor-release">v2.4 Closed-Loop</a> &nbsp;&nbsp;
   <a href="#whats-new-in-v23-the-velocity-release">v2.3 Velocity</a> &nbsp;&nbsp;
   <a href="#whats-new-in-v20-the-meta-harness-pivot">v2.0 Architecture</a> &nbsp;&nbsp;
@@ -124,6 +125,18 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor*
 | **5-minute one-off script, quick typo fix, or purely subjective UI sketching** | **Use bare agent directly** | Worktree isolation + clean-checkout Oracle adds unnecessary overhead when there is no real merge risk or automatable acceptance contract. |
 
 ---
+
+## What's new in v2.5: Convergence, Parity & Surpass Verifier Release
+
+Built from empirical analysis of production goal databases and real security-audit feedback, **Kapi v2.5.0** eliminates sync-vs-parallel policy drift, solves Big-Bang final-review whack-a-mole, and upgrades `kapi gate` & `readonly_review` with native adversarial review superpowers:
+
+- **Surpass Verifier & Oracle Coverage Guard (`kapi gate --review codex --deep`)**:
+  - **Auto-Run Uncovered Changed Tests**: Automatically detects collectible changed/added test files omitted by narrowed `.kapi/verify.toml` commands (per language/runner family, respecting `cwd` and excluding `conftest.py`/helpers) and executes uncovered pytest files inside the clean detached checkout (`--no-auto-changed-tests` to opt out).
+  - **Native Sibling-Invariant Sweep + Fail-Open Audit**: Every read-only review enforces scanning sibling classes/handlers/tools for identical security/revocation/fail-open defects in a single pass.
+  - **Risk-Adaptive Reasoning Effort (`--review-effort auto|medium|high`)**: Automatically escalates Codex review to `high` when high-risk security, auth, revocation, storage, or migration files change.
+  - **Parallel Dual-Lens Deep Review (`--deep`)**: Runs two isolated read-only lenses in parallel (`correctness` + `adversarial_security`) on the same OS-readonly checkout and merges findings fail-closed.
+- **Remediation-Aware Cumulative Review & Progressive Checkpoints (`--verifier-review progressive`)**: Fingerprints structured findings, focuses remediation rounds on `prev_rejected..HEAD` + canonical prior blocking files (deferring untouched-file `high` churn while ALWAYS blocking any `critical` defect), and supports risk-based intermediate checkpoints recorded atomically upon verified finalization (`DDL_31` unchanged).
+- **Sync/Parallel Auth & Lease Policy Parity (`provider_outcome.py`, `attempt_disposition.py`, `lease_policy.py`)**: Recognizes structured Claude OAuth `authentication_failed` / `login_expired` envelopes with recursive pre-dedup anti-spoof verification (`$0.00`, `0` retries, deduplicated `switch_worker` approval across both `daemon.py` and `scheduler.py`), unifies local CLI `1800s` lease (`1200s` initial window) with bounded head+tail content-fingerprint progress renewal, hardens host-native `reclaim` (`require_expired=True`, `7200s` cap, monotonic `rowid`), and emits `goal.provenance` & `scheduler.funnel` observability events.
 
 ## What's new in v2.4: Closed-Loop & Layer-5 Advisor Release
 
@@ -362,7 +375,7 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 | --- | --- | --- |
 | **Velocity Fast-Track (`kapi gate`), Two-Tier Oracles & Batching** | Stable (`v2.3.0`) | One-shot clean-checkout `kapi gate`, `tier = "stage" \| "final"` in `.kapi/verify.toml`, `--batch-by-section` cycle-safe DAG contraction, `--auto-deps` CoW cache |
 | **Lifecycle Hardening, OpenSpec Updater & GC (`kapi gc` / `openspec`)** | Stable (`v2.2.0`) | Compatibility-gated `kapi openspec status\|update`, `[deps]` CoW cache, host-native final-review remediation loop, safe `kapi gc` cleanup |
-| **Meta-Harness Core & 7 Native Clients** | Stable (`v2.0`–`v2.4`) | `antigravity`, `codex`, `claude`, `cursor`, `orca`, `t3code`, `mcode`; 7 patterns; zero-trust boundaries locked by `R-KAPI-4` & `R-KAPI-5` |
+| **Meta-Harness Core & 7 Native Clients** | Stable (`v2.0`–`v2.5`) | `antigravity`, `codex`, `claude`, `cursor`, `orca`, `t3code`, `mcode`; 7 patterns; unified sync/parallel policy; zero-trust boundaries locked by `R-KAPI-4` & `R-KAPI-5` |
 | **MiniMax T1 Control Plane & `kapi bench`** | Stable (`v2.0.0`) | Task-local blocking, `<= 500`-token `kapi goal constrain`, Shared DAG Workbench in `kapi hub`, single-snapshot incremental `kapi goal digest --since`, `kapi bench run` |
 | **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live parallel native subagent cards in AGY, Codex, Claude Code & Orca + lossless lease reclaim & WIP `.patch` archival |
 | **Federated Decision Hub & Ultra-Thin MCP (`kapi hub` / `inbox` / `mcp`)** | Stable | Aggregates local stores + remote nodes, Owner-Routed CAS writes, 5-tool pure-stdlib MCP with zero silent approvals |

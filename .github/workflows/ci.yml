@@ -37,8 +37,8 @@ jobs:
 
       - name: Static lint (ruff)
         run: |
-          uv run ruff check --select E9,F63,F7,F81,F82 src/kapi/ tests/invariants/ tests/test_v241_orca_mcp_hardening.py tests/test_v242_hygiene_and_receipt_guards.py tests/test_v243_log_review_fixes.py
-          uv run ruff check --select E9,F,B src/kapi/v3/orca_client.py src/kapi/v3/orca_worker.py src/kapi/v3/mcp_server.py src/kapi/v3/constraints.py tests/invariants/ tests/test_v241_orca_mcp_hardening.py tests/test_v242_hygiene_and_receipt_guards.py tests/test_v243_log_review_fixes.py
+          uv run ruff check --select E9,F63,F7,F81,F82 src/kapi/ tests/invariants/ tests/test_v241_orca_mcp_hardening.py tests/test_v242_hygiene_and_receipt_guards.py tests/test_v243_log_review_fixes.py tests/test_v250_convergence_and_parity.py
+          uv run ruff check --select E9,F,B src/kapi/v3/orca_client.py src/kapi/v3/orca_worker.py src/kapi/v3/mcp_server.py src/kapi/v3/constraints.py src/kapi/v3/provider_outcome.py src/kapi/v3/attempt_disposition.py src/kapi/v3/lease_policy.py src/kapi/v3/review_plan.py tests/invariants/ tests/test_v241_orca_mcp_hardening.py tests/test_v242_hygiene_and_receipt_guards.py tests/test_v243_log_review_fixes.py tests/test_v250_convergence_and_parity.py
 
       - name: Typecheck (scoped pyright)
         run: uv run pyright

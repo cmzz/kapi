@@ -997,6 +997,11 @@ def _cli_stream_has_generated_activity(protocol: str, raw_out: str, decoded: Any
             ev_type = str(ev.get("type") or "").strip().lower()
             if ev.get("is_error") is True or ev_type in ("error", "turn.failed", "system", "thread.started", "session.started", "session.created"):
                 continue
+            if protocol == "claude":
+                from .provider_outcome import is_claude_api_error_assistant_event
+
+                if is_claude_api_error_assistant_event(ev):
+                    continue
             if ev_type in ("tool_use", "tool_call", "command_execution", "item.started", "item.completed"):
                 has_tool = True
                 has_act = True
@@ -1358,66 +1363,35 @@ def _dispatch_cli(
         else exact_cost
     )
     ok = proc.returncode == 0 and not budget_err and not decoded.failure and not drift
-    auth_codes = ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable")
-    cli_auth_code = (safe_failure if safe_failure in auth_codes else (decoded.failure if decoded.failure in auth_codes else ""))
-    has_non_error_or_usage_event = any(
-        isinstance(b, dict)
-        and (
-            bool(b.get("usage"))
-            or bool(b.get("total_cost_usd"))
-            or bool(b.get("cost_usd"))
-            or bool(b.get("cost"))
-            or (isinstance(b.get("num_turns"), (int, float)) and not isinstance(b.get("num_turns"), bool) and b["num_turns"] > 0)
-            or (not b.get("is_error") and b.get("type") not in ("error", "turn.failed"))
-        )
-        for b in decoded.billing
+    from . import provider_outcome as _provider_outcome
+
+    cli_auth_code = (
+        safe_failure
+        if safe_failure in _provider_outcome.AUTH_FAILURE_CODES
+        else (decoded.failure if decoded.failure in _provider_outcome.AUTH_FAILURE_CODES else "")
     )
     has_cli_out, has_cli_tool, has_cli_activity = _cli_stream_has_generated_activity(protocol, out, decoded)
-    has_unparseable_json_line = False
-    has_non_error_structured_event = False
-    _PRE_INF_ALLOWED_TYPES = frozenset({"error", "turn.failed", "system", "thread.started", "session.started", "session.created"})
-    if structured and out:
-        for _raw_ln in cli_events.split_jsonl_lines(out):
-            _s_ln = _raw_ln.strip()
-            if not _s_ln:
-                continue
-            if _s_ln.startswith(("{", "[")):
-                try:
-                    _parsed_obj = cli_events.loads_billing_json(_s_ln)
-                except ValueError:
-                    has_unparseable_json_line = True
-                    break
-                if isinstance(_parsed_obj, dict):
-                    _ev_type = str(_parsed_obj.get("type") or "").strip().lower()
-                    _is_err_res = _ev_type == "result" and _parsed_obj.get("is_error") is True
-                    if not (_ev_type in _PRE_INF_ALLOWED_TYPES or _is_err_res):
-                        has_non_error_structured_event = True
-                else:
-                    has_non_error_structured_event = True
-            else:
-                # Non-JSON line on stdout in structured mode is only safe if it is itself a pure provider failure text
-                if not cli_events.classify_provider_failure_text(_s_ln):
-                    has_non_error_structured_event = True
-    has_non_error_output = bool(
-        has_cli_tool
-        or has_cli_activity
-        or has_non_error_structured_event
-        or getattr(decoded, "delegation_seen", False)
-        or ((bool(decoded.output) or has_cli_out) and not (structured and decoded.billing and all(isinstance(b, dict) and b.get("is_error") is True for b in decoded.billing)))
+    pre_inf_auth, ignore_init_model_drift = _provider_outcome.evaluate_pre_inference_auth_failure(
+        protocol=protocol,
+        ok=ok,
+        budget_err=budget_err,
+        cli_auth_code=cli_auth_code,
+        structured=structured,
+        raw_out=out,
+        decoded=decoded,
+        min_known_cost=min_known_cost,
+        exact_cost=exact_cost,
+        has_cli_out=has_cli_out,
+        has_cli_tool=has_cli_tool,
+        has_cli_activity=has_cli_activity,
+        split_jsonl_lines=cli_events.split_jsonl_lines,
+        loads_billing_json=cli_events.loads_billing_json,
+        classify_text=cli_events.classify_provider_failure_text,
     )
-    pre_inf_auth = bool(
-        not ok
-        and not budget_err
-        and not drift
-        and cli_auth_code
-        and not decoded.models
-        and not has_unparseable_json_line
-        and not has_non_error_or_usage_event
-        and not has_non_error_output
-        and (not out if not structured else True)
-        and min_known_cost == 0.0
-        and (exact_cost is None or exact_cost == 0.0)
-    )
+    if pre_inf_auth and ignore_init_model_drift:
+        drift = False
+    elif drift:
+        pre_inf_auth = False
     diag_tail = ""
     if not ok:
         from . import oracle as _oracle

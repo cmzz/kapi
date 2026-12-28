@@ -154,7 +154,15 @@ def _run_local_attempt_worker(
             dispatch_kwargs.update(attempt_id=aid, session_path=_external.session_path(store, aid))
 
         if not thread and _daemon._dispatch_accepts_kw(dispatch_fn, "progress_callback"):
-            dispatch_kwargs["progress_callback"] = lambda: store.dispatch_owned(aid, lease)
+            from . import lease_policy as _lease_policy
+
+            _eff_dl = float(attempt.get("dispatch_deadline") or 0.0)
+            _eff_exp = float(attempt.get("lease_expires_at") or 0.0)
+            _created = float(attempt.get("created_at") or time.time())
+            _win = max(30.0, _eff_exp - _created) if (_eff_exp > _created and _eff_dl > _eff_exp) else 1200.0
+            dispatch_kwargs["progress_callback"] = _lease_policy.make_local_progress_callback(
+                store, attempt, wt_path, str(base_sha), _win
+            )
 
         with store._tx() as conn:
             conn.execute(
@@ -165,11 +173,29 @@ def _run_local_attempt_worker(
         try:
             store.mark_attempt_running(aid, lease)
         except ConflictError:
+            try:
+                store.fail_attempt(
+                    attempt_id=aid,
+                    reason="lease_expired_before_dispatch",
+                    actual_usd=0.0,
+                    timed_out=False,
+                    consume_retry=False,
+                    usage_source="",
+                )
+            except ConflictError:
+                pass
             event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "lease_expired_before_dispatch"}
             return event
 
         if not store.dispatch_owned(aid, lease):
-            store.fail_attempt(attempt_id=aid, reason="lease_expired_before_dispatch", actual_usd=0.0, timed_out=True)
+            store.fail_attempt(
+                attempt_id=aid,
+                reason="lease_expired_before_dispatch",
+                actual_usd=0.0,
+                timed_out=True,
+                consume_retry=False,
+                usage_source="",
+            )
             event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "lease_expired_before_dispatch"}
             return event
 
@@ -219,6 +245,49 @@ def _run_local_attempt_worker(
 
         if exec_res.dispatched and (getattr(exec_res, "uncertain", False) or not store.dispatch_owned(aid, lease)):
             unknown = bool(getattr(exec_res, "uncertain", False))
+            # If a parallel sibling already paused the goal on an auth failure storm (bumping revision),
+            # settle this sibling's proven zero-token pre-inference auth failure cleanly ($0, 0 retries)
+            # instead of misclassifying it as worker_lease_lost with reserved spend.
+            if (
+                not unknown
+                and not exec_res.ok
+                and getattr(exec_res, "pre_inference_auth_failure", False)
+                and wt_path is not None
+                and wt_path.is_dir()
+            ):
+                _clean_auth_sibling = False
+                with _daemon._goal_git_lock(store, goal_id):
+                    _snap_ok = True
+                    if snapshot_exposed and goal_snapshot.get("contract"):
+                        snapshot_exposed = False
+                        try:
+                            _contracts.verify_and_remove_exposed_snapshot(goal_snapshot["contract"], wt_path)
+                        except (_contracts.SnapshotCleanupError, ValueError, OSError):
+                            _snap_ok = False
+                    if _snap_ok:
+                        _td = _daemon._has_real_tree_diff(wt_path, base_sha, "HEAD")
+                        _st_p = _daemon._git_hermetic_worktree(["status", "--porcelain=v1", "-uall"], wt_path)
+                        _clean_auth_sibling = (
+                            _td is False
+                            and _st_p.returncode == 0
+                            and not (_st_p.stdout or "").strip()
+                        )
+                if _clean_auth_sibling:
+                    from . import attempt_disposition as _attempt_disposition
+
+                    event = _attempt_disposition.apply_no_diff_worker_failure(
+                        store,
+                        goal_id=goal_id,
+                        task_id=task_id,
+                        attempt_id=aid,
+                        gen_profile=gen_profile,
+                        exec_res=exec_res,
+                        est_usd=est_usd,
+                        settle_actual=settle_actual,
+                        exec_usage_src=exec_usage_src,
+                        include_task_id=True,
+                    )
+                    return event
             reason = "external_result_unknown" if unknown else "worker_lease_lost"
             store.fail_attempt(
                 attempt_id=aid,
@@ -366,34 +435,20 @@ def _run_local_attempt_worker(
                     pass
 
             if not exec_res.ok and not has_tree_change:
-                fail_reason = exec_res.error or f"worker_failed:rc={exec_res.exit_code}"
-                from . import providers as _providers
+                from . import attempt_disposition as _attempt_disposition
 
-                _ul = _providers.classify_usage_limit(f"{fail_reason}\n{exec_res.output or ''}", payload=getattr(exec_res, "usage_limit_event", None))
-                if _ul.auto_resumable and _ul.reset_at is not None:
-                    store.park_goal_quota_wait(
-                        goal_id,
-                        attempt_id=aid,
-                        reason=_ul.reason,
-                        actual_usd=settle_actual,
-                        usage_source=exec_usage_src,
-                        reset_at=float(_ul.reset_at),
-                        provider=gen_profile.name,
-                        wait_kind=_ul.wait_kind or "quota",
-                    )
-                    event = {
-                        "ok": True,
-                        "goal_id": goal_id,
-                        "task_id": task_id,
-                        "attempt_id": aid,
-                        "action": "quota_parked",
-                        "wait_kind": "quota",
-                        "wake_at": float(_ul.reset_at),
-                        "reason": _ul.reason,
-                    }
-                    return event
-                store.fail_attempt(attempt_id=aid, reason=fail_reason, actual_usd=settle_actual, budget_violation=False, usage_source=exec_usage_src)
-                event = {"ok": True, "goal_id": goal_id, "task_id": task_id, "attempt_id": aid, "action": "worker_failed", "error": fail_reason}
+                event = _attempt_disposition.apply_no_diff_worker_failure(
+                    store,
+                    goal_id=goal_id,
+                    task_id=task_id,
+                    attempt_id=aid,
+                    gen_profile=gen_profile,
+                    exec_res=exec_res,
+                    est_usd=est_usd,
+                    settle_actual=settle_actual,
+                    exec_usage_src=exec_usage_src,
+                    include_task_id=True,
+                )
                 return event
 
             no_change = bool(goal_snapshot.get("contract") and task.get("scenario_ids") and exec_res.ok and raw_head == base_sha)
@@ -503,7 +558,7 @@ def dispatch_local_parallel_batch(
     profiles: dict | None = None,
     worktree_base: Path | None = None,
     on_complete: Callable[[dict[str, Any]], None] | None = None,
-    lease_ttl_sec: float = 900.0,
+    lease_ttl_sec: float = 1800.0,
     max_dispatch: int | None = None,
     allow_inline_baseline: bool = True,
 ) -> list[dict[str, Any]]:
@@ -575,7 +630,35 @@ def dispatch_local_parallel_batch(
             return []
         code_selected = code_selected[:slot_cap]
     if not code_selected:
+        try:
+            store.record_event(
+                goal_id,
+                "scheduler.funnel",
+                {
+                    "ready_count": len(ready),
+                    "inflight_count": len(inflight_code),
+                    "selected_count": 0,
+                    "max_concurrency": max_conc,
+                    "blocked_reason": "capacity_or_scope_conflict",
+                },
+            )
+        except Exception:
+            pass
         return []
+    try:
+        store.record_event(
+            goal_id,
+            "scheduler.funnel",
+            {
+                "ready_count": len(ready),
+                "inflight_count": len(inflight_code),
+                "selected_count": len(code_selected),
+                "max_concurrency": max_conc,
+                "blocked_reason": "",
+            },
+        )
+    except Exception:
+        pass
 
     # Measure baseline once (if configured) before fanning out workers.
     if not goal.get("baseline") and goal.get("target_metric") is not None and goal.get("base_sha"):
@@ -609,6 +692,15 @@ def dispatch_local_parallel_batch(
                 continue
         est_usd = _router.estimate_max_reservation_usd(task_gen)
         exp_hash = (_router.profile_fingerprint(task_gen) if (goal.get("profile_hash") or task.get("generator_profile_hash")) else None)
+        from . import lease_policy as _lease_policy
+
+        _can_obs = (
+            task_gen.adapter in ("cli", "openai_compat")
+            and _router._protocol(task_gen) != "t3"
+            and _daemon._dispatch_accepts_kw(eff_dispatch_fn, "progress_callback")
+            and lease_ttl_sec >= 30
+        )
+        _init_win = _lease_policy.compute_local_initial_window(lease_ttl_sec, can_observe=_can_obs)
         try:
             attempt = store.reserve_attempt(
                 goal_id=goal_id,
@@ -617,6 +709,7 @@ def dispatch_local_parallel_batch(
                 model=task_gen.model,
                 estimated_max_usd=est_usd,
                 lease_ttl_sec=lease_ttl_sec,
+                initial_lease_sec=_init_win,
                 generator_vendor=_router.canonical_profile_identity(task_gen),
                 expected_revision=goal["revision"],
                 expected_profile_hash=exp_hash,

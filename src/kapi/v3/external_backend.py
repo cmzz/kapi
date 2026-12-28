@@ -243,7 +243,7 @@ def tick_orca_goal(
     *,
     profiles: dict[str, _router.ModelProfile] | None = None,
     worktree_base: Path | None = None,
-    lease_ttl_sec: float = 900.0,
+    lease_ttl_sec: float = 1800.0,
     oracle_fn: Callable[..., _oracle.OracleReceipt] | None = None,
     dispatch_fn: Callable[..., _router.ExecutionResult] | None = None,
     orca_client: Any = None,

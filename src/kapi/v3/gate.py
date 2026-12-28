@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import tempfile
 import time
 from pathlib import Path
@@ -142,12 +143,17 @@ def run_gate(
     protected_paths: list[str] | None = None,
     allow_kapi_source_edits: bool = False,
     review_runner: Callable[..., str] | None = None,
+    review_effort: str = "auto",
+    deep_review: bool = False,
+    auto_changed_tests: bool = True,
 ) -> dict[str, Any]:
     """Execute one-shot zero-trust verification on committed HEAD of ``repo_root``."""
     t0 = time.monotonic()
     raw_repo = Path(repo_root).resolve()
     if review_engine not in ("off", "codex", "claude"):
         raise ValueError(f"gate_invalid_review_engine:{review_engine!r}")
+    if deep_review and review_engine == "off":
+        raise ValueError("gate_deep_review_requires_review_engine: pass --review codex or --review claude")
 
     rc_top, top_out, top_err = _git_out(raw_repo, ["rev-parse", "--show-toplevel"])
     if rc_top != 0 or not top_out:
@@ -374,6 +380,80 @@ def run_gate(
                     "duration_ms": int((time.monotonic() - t0) * 1000),
                 }
 
+            # Surpass #1: Changed-Test Coverage Guard — detect newly added/modified test files
+            # omitted from narrowed `.kapi/verify.toml` commands and auto-execute Python pytest files
+            # inside the SAME clean detached checkout so PRs cannot sneak past narrow verify configs!
+            from . import review_plan as _review_plan
+
+            risk_level, high_risk_files = _review_plan.classify_diff_risk(changed_files)
+            cfg_cmd_strings: list[str] = []
+            cfg_cmd_cwds: list[str] = []
+            pytest_prefix_argv: tuple[str, ...] | None = None
+            pytest_cwd: str = "."
+            for chk in cfg.checks:
+                cmd_s = " ".join(chk.argv) if chk.argv else (chk.shell_cmd or "")
+                chk_cwd = str(getattr(chk, "cwd", ".") or ".")
+                if cmd_s:
+                    cfg_cmd_strings.append(cmd_s)
+                    cfg_cmd_cwds.append(chk_cwd)
+                if pytest_prefix_argv is None and cmd_s:
+                    try:
+                        toks = list(chk.argv) if chk.argv else shlex.split(cmd_s)
+                    except ValueError:
+                        toks = []
+                    if "pytest" in toks:
+                        p_idx = toks.index("pytest")
+                        start_idx = 0
+                        for op_i in range(p_idx - 1, -1, -1):
+                            if toks[op_i] in ("&&", "||", ";", "|"):
+                                start_idx = op_i + 1
+                                break
+                        cand_prefix = toks[start_idx : p_idx + 1]
+                        if cand_prefix and not any(t in ("cd", "export", "env") or "=" in t for t in cand_prefix[:-1]):
+                            pytest_prefix_argv = tuple([*cand_prefix, "-q"])
+                            pytest_cwd = chk_cwd
+
+            uncovered_changed_tests = _review_plan.detect_uncovered_changed_tests(
+                changed_files, cfg_cmd_strings, command_cwds=cfg_cmd_cwds
+            )
+            auto_ran_changed_tests: list[str] = []
+            if auto_changed_tests and uncovered_changed_tests and pytest_prefix_argv is not None:
+                norm_cwd = _review_plan.normalize_finding_path(pytest_cwd) if pytest_cwd not in (".", "./", "") else ""
+                py_uncovered_repo: list[str] = []
+                py_uncovered_rel: list[str] = []
+                for tf in uncovered_changed_tests:
+                    if not tf.endswith(".py") or not (verify_wt / tf).is_file():
+                        continue
+                    if norm_cwd:
+                        if tf.startswith(norm_cwd + "/"):
+                            py_uncovered_repo.append(tf)
+                            py_uncovered_rel.append(tf[len(norm_cwd) + 1 :])
+                    else:
+                        py_uncovered_repo.append(tf)
+                        py_uncovered_rel.append(tf)
+                if py_uncovered_rel:
+                    auto_chk = _vr.VerifyCheck(
+                        name="auto-changed-tests",
+                        argv=(*pytest_prefix_argv, *py_uncovered_rel),
+                        cwd=pytest_cwd,
+                        required=True,
+                        tier="final",
+                        timeout_sec=300,
+                    )
+                    cfg = _vr.VerifyConfig(
+                        version=cfg.version,
+                        source_path=cfg.source_path,
+                        checks=(*cfg.checks, auto_chk),
+                        preflight_requires_bin=cfg.preflight_requires_bin,
+                        preflight_checks=cfg.preflight_checks,
+                        prepare_checks=cfg.prepare_checks,
+                        protected_paths=cfg.protected_paths,
+                        detected_stack=cfg.detected_stack,
+                        deps=cfg.deps,
+                    )
+                    auto_ran_changed_tests = list(py_uncovered_repo)
+                    uncovered_changed_tests = [tf for tf in uncovered_changed_tests if tf not in set(py_uncovered_repo)]
+
             # Execute full final-tier verification recipes on clean checkout
             oracle_res = _vr.run_verify_recipes(cfg, verify_wt, art_dir, scope="final")
             post_tamper = _oracle.verify_protected_hashes(
@@ -403,6 +483,11 @@ def run_gate(
 
             # Optional independent OS-readonly cross-vendor review on clean detached checkout
             if passed and ver_prof is not None:
+                oracle_note = f"final-tier checks passed ({len(oracle_res.get('checks') or [])} checks)"
+                if auto_ran_changed_tests:
+                    oracle_note += f"; auto-executed {len(auto_ran_changed_tests)} changed test file(s): {', '.join(auto_ran_changed_tests[:6])}"
+                if uncovered_changed_tests:
+                    oracle_note += f"; WARNING: uncovered changed test file(s) NOT run by Oracle: {', '.join(uncovered_changed_tests[:6])}"
                 try:
                     rr = _ro_review.run_readonly_review(
                         title=f"Pre-Merge Zero-Trust Gate ({repo.name})",
@@ -416,13 +501,15 @@ def run_gate(
                                 repo_root=repo,
                                 base_sha=base_sha,
                                 candidate_sha=head_sha,
-                                oracle_summary=f"final-tier checks passed ({len(oracle_res.get('checks') or [])} checks)",
+                                oracle_summary=oracle_note,
                             )
                         ],
                         verifier_profile=ver_prof,
                         generator_identities=gen_idents,
                         timeout_sec=300,
                         review_runner=review_runner,
+                        reasoning_effort=review_effort,
+                        deep_review=deep_review,
                     )
                     review_out = rr.to_dict()
                     if rr.verdict != "approve":
@@ -455,6 +542,10 @@ def run_gate(
                 "base_sha": base_sha,
                 "head_sha": head_sha,
                 "changed_files_count": len(changed_files),
+                "risk_level": risk_level,
+                "high_risk_files": high_risk_files,
+                "auto_ran_changed_tests": auto_ran_changed_tests,
+                "uncovered_changed_tests": uncovered_changed_tests,
                 "rejection_reason": rej_reason if not passed else None,
                 "oracle_duration_ms": int(oracle_res.get("duration_ms") or 0),
                 "checks": checks_summary,

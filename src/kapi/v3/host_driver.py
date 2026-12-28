@@ -785,18 +785,18 @@ def heartbeat_attempt(
     lease_sec: float = 1800.0,
     reclaim: bool = True,
 ) -> dict[str, Any]:
-    """Renew an active host-native attempt lease (losslessly reclaiming expired local leases when fenced)."""
+    """Renew an active host-native attempt lease (reclaiming ONLY when the lease actually expired)."""
+    from . import lease_policy as _lease_policy
+
     att = store.get_attempt(attempt_id)
     if att["goal_id"] != goal_id or att.get("external_kind") != "host_native":
         raise ConflictError(f"attempt {attempt_id} is not a host_native attempt for goal {goal_id}")
     wt = Path(att["worktree_path"]) if att.get("worktree_path") else None
-    sig_parts = [att["attempt_id"]]
-    if wt and wt.is_dir():
-        st = _daemon._git_hermetic_worktree(["status", "--porcelain=v1", "-uall"], wt)
-        hd = _daemon._git_hermetic_worktree(["rev-parse", "HEAD"], wt)
-        sig_parts.append(hd.stdout.strip() if hd.returncode == 0 else "")
-        sig_parts.append(st.stdout if st.returncode == 0 else "")
-    digest = hashlib.sha256("\n".join(sig_parts).encode("utf-8", errors="replace")).hexdigest()
+    digest = _lease_policy.compute_worktree_content_digest(
+        wt, att.get("base_commit"), attempt_id=att["attempt_id"]
+    )
+    if not digest:
+        raise ConflictError(f"worktree_progress_unavailable: {attempt_id}")
     now_ts = time.time()
     eff_extend = max(60.0, float(lease_sec))
     cur_exp = float(att.get("lease_expires_at") or 0.0)
@@ -810,13 +810,14 @@ def heartbeat_attempt(
             extend_sec=eff_extend,
             progress_digest=digest,
         )
-    except ConflictError:
-        if not reclaim:
+    except ConflictError as exc:
+        if not reclaim or not str(exc).startswith("lease_expired:"):
             raise
         renewed = store.reclaim_host_native_lease(
             attempt_id,
             lease_token,
             extend_sec=eff_extend,
+            require_expired=True,
         )
         reclaimed = True
     return {

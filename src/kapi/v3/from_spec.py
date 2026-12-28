@@ -665,11 +665,11 @@ def launch_from_spec(
     if not isinstance(change, str) or not contracts._NAME.fullmatch(change) or ".." in change:
         raise ValueError(f"invalid_change_name:{change!r}")
     eff_verifier_review = str(verifier_review or "final").strip().lower()
-    if eff_verifier_review not in ("off", "final", "milestone", "always"):
+    if eff_verifier_review not in ("off", "final", "progressive", "milestone", "always"):
         raise ValueError(f"invalid verifier_review: {verifier_review!r}")
-    # Store DDL/validation accepts ('off', 'milestone', 'always'); for from-spec (target_metric=None),
-    # 'milestone' triggers deterministic Oracle per task and cross-vendor LLM review once on the final task.
-    store_review_mode = "milestone" if eff_verifier_review == "final" else eff_verifier_review
+    # Store DDL/validation accepts ('off', 'milestone', 'always'); both 'final' and 'progressive' map
+    # to 'milestone' in goals.verifier_review_mode while preserving exact mode in contract.policy.verifier_review.
+    store_review_mode = "milestone" if eff_verifier_review in ("final", "progressive") else eff_verifier_review
     root = Path(repo_root).resolve()
     if allow_kapi_source_edits:
         contracts.assert_external_kapi_install(root)
@@ -770,10 +770,10 @@ def launch_from_spec(
         if preflight["infra_blocked"]:
             return {"ok": False, "infra_blocked": True, "error": "infra_blocked", "message": preflight["rejection_reason"], "preflight": preflight}
 
+        from . import lease_policy as _lease_policy
+
         env_probe = host.detect_environment()
-        eff_rt = execution_runtime
-        if eff_rt == "auto":
-            eff_rt = "orca" if (env_probe["orca_terminal_present"] and env_probe["orca_cli_available"]) else "local"
+        eff_rt, runtime_resolution = _lease_policy.resolve_runtime_with_reason(execution_runtime, env_probe)
         eff_conc = max_concurrency if max_concurrency is not None else 4
         eff_gen, eff_ver, profiles = _effective_profiles(inspect_root, generator=generator, verifier=verifier, execution_runtime=eff_rt)
         roles, readiness = host.routing(eff_gen, eff_ver, None, store_review_mode, budget_policy, profiles, execution_runtime=eff_rt, coverage_mode="command_gate")
@@ -850,6 +850,7 @@ def launch_from_spec(
         "verify_source": vplan["source"],
         "protected_paths": contract["protected_paths"],
         "execution_runtime": eff_rt,
+        "runtime_resolution": runtime_resolution,
         "max_concurrency": eff_conc,
         "generator": policy["generator_profile"],
         "verifier": policy["verifier_profile"],
@@ -961,6 +962,23 @@ def launch_from_spec(
 
         plan_digest = store.plan_digest(goal_id)
         goal = store.start(goal_id, plan_digest, f"start-{req_id}", resolved_caller)
+        try:
+            store.record_event(
+                goal_id,
+                "goal.provenance",
+                _lease_policy.build_provenance_payload(
+                    entrypoint="goal.from_spec",
+                    runtime_resolution=runtime_resolution,
+                    effective_max_concurrency=eff_conc,
+                    budget_policy=budget_policy,
+                    verifier_review=eff_verifier_review,
+                    generator_profile=policy["generator_profile"],
+                    verifier_profile=policy["verifier_profile"],
+                    caller_host=resolved_caller,
+                ),
+            )
+        except Exception:
+            pass
 
     # Best-effort registration of real non-ephemeral local stores in ~/.kapi/hub.toml (never raises)
     try:

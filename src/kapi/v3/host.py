@@ -79,7 +79,7 @@ def detect_environment(
         detected_host = "cli"
 
     orca_ready = orca_handle_present and orca_cli_available
-    available_runtimes = ["local", "orca"] if orca_ready else ["local"]
+    available_runtimes = ["local", "orca"] if orca_cli_available else ["local"]
     recommended_runtime = "orca" if orca_ready else "local"
 
     if orca_ready:
@@ -257,6 +257,7 @@ def resolve_defaults(args, root: Path, parent: dict | None):
             raw_rt = project["execution_runtime"]
         else:
             raw_rt = "auto"
+    args._requested_execution_runtime = raw_rt
     if raw_rt == "auto":
         env_probe = detect_environment()
         raw_rt = "orca" if (env_probe["orca_terminal_present"] and env_probe["orca_cli_available"]) else "local"

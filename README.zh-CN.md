@@ -2,7 +2,7 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v2.4
+# Kapi v2.5
 
 **不要替代你的编程 Agent，站在所有 Agent 之上的零信任高速闭环工程控制面。**
 
@@ -10,7 +10,7 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v2.4.3"><img src="https://img.shields.io/badge/version-2.4.3-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v2.5.0"><img src="https://img.shields.io/badge/version-2.5.0-2563eb" alt="Version"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
   <a href="#v20-架构大变革核心瘦身与-meta-harness-升级"><img src="https://img.shields.io/badge/核心源码瘦身--42.1%25%20LOC-7c3aed" alt="-42.1% LOC"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
@@ -20,6 +20,7 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 
 <p>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作">协作分工与 1+1&gt;2</a> &nbsp;&nbsp;
+  <a href="#v25-收敛策略统一与全面超越审稿版核心升级">v2.5 收敛与超越</a> &nbsp;&nbsp;
   <a href="#v24-闭环与-layer-5-参谋版核心升级">v2.4 闭环与参谋</a> &nbsp;&nbsp;
   <a href="#v23-极速版the-velocity-release核心升级">v2.3 极速提速</a> &nbsp;&nbsp;
   <a href="#v20-架构大变革核心瘦身与-meta-harness-升级">v2.0 架构瘦身</a> &nbsp;&nbsp;
@@ -124,6 +125,18 @@ Kapi 是面向 AI 编程 Agent 的开源 **Meta-Harness（外层控制面）**�
 | **5 分钟一次性小脚本、单文件改文案、纯主观探索性草图** | **直接裸用原客户端更快** | 没有合入冲突风险或可自动化验收契约时，隔离 Worktree + 干净检出 Oracle 反而是额外摩擦。 |
 
 ---
+
+## v2.5 收敛、策略统一与全面超越审稿版核心升级
+
+基于跨版本真实目标库实证与 Luna 实战复盘，**Kapi v2.5.0** 彻底消除同步/并发调度器策略分裂、攻克大体量终审打地鼠，并把对抗审稿与覆盖守卫原生编译进 `kapi gate` 与 `readonly_review`：
+
+- **全面超越级审稿与 Oracle 覆盖守卫（`kapi gate --review codex --deep`）**：
+  - **新增测试覆盖守卫与自动补跑**：按语言/测试框架独立识别被窄化 `.kapi/verify.toml` 漏跑的可收集新增/修改测试文件（尊重 `cwd`，自动排除 `conftest.py`/辅助模块防 `exit 5`），在洁净检出树自动补跑遗漏的 pytest 测试（`--no-auto-changed-tests` 可显式关闭）。
+  - **原生同伙清扫 + Fail-Open 审计契约**：`readonly_review` 强制要求抓到任何安全/权限/吊销/fail-closed 缺陷时在同一轮横扫同文件及相邻模块同伙，并逐一检查 `if store is not None` / fallback 分支。
+  - **高风险面自适应推理深度（`--review-effort auto|medium|high`）**：命中安全、鉴权、吊销、存储、迁移等高风险文件时，自动把 Codex 推理深度从 `medium` 升档为 `high`。
+  - **并行双视角只读深审（`--deep`）**：在同一份 OS-readonly 检出上以隔离 schema/scratch 并行跑「规格逻辑与并发」+「对抗安全/Fail-Open/同伙清扫」双视角并按 `finding_id` fail-closed 合并去重。
+- **整改感知累计终审与渐进检查点（`--verifier-review progressive`）**：持久化结构化 finding 指纹与规范化路径，整改轮主聚焦 `prev_rejected..HEAD` 与历史阻断文件（未触及文件的 `high` 噪音降为 advisory 终结打地鼠，同时任何真实 `critical` 仍 100% 阻断）；`progressive` 模式下对高风险面/大 diff 自动插最多 2 次增量检查点并在验证落盘事务内原子记账（**零改动 `DDL_31`**）。
+- **同步/并发鉴权与租约策略统一（`provider_outcome.py`、`attempt_disposition.py`、`lease_policy.py`）**：精准识别 Claude OAuth `authentication_failed` / `login_expired` 结构化信封并执行递归去重前反伪造校验（`$0.00`、0 重试、并发风暴精确去重为 1 条 `switch_worker` 审批，覆盖 `daemon.py` 与 `scheduler.py`）；统一本地 CLI `1800s` 租约（首段 `1200s`）与头尾内容指纹进度续约；堵死 Host-Native 心跳无进展走 `reclaim` 无限续命漏洞（`require_expired=True`、`7200s` 上限、单调 `rowid`）；记录 `goal.provenance` 与 `scheduler.funnel` 执行溯源事件。
 
 ## v2.4 闭环与 Layer-5 参谋版核心升级
 
@@ -362,7 +375,7 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 | --- | --- | --- |
 | **极速快车道（`kapi gate`）、两级 Oracle 与章节批处理** | 稳定（`v2.3.0`） | 一键零信任 `kapi gate`、`.kapi/verify.toml` `tier = "stage" \| "final"`、`--batch-by-section` 无环收缩、`--auto-deps` CoW 缓存 |
 | **生命周期加固、OpenSpec 更新与垃圾回收（`kapi gc` / `openspec`）** | 稳定（`v2.2.0`） | 兼容性门禁 `kapi openspec status\|update`、`[deps]` CoW 缓存、宿主原生终审修复环、安全 `kapi gc` |
-| **Meta-Harness 核心与 7 大原生客户端** | 稳定（`v2.0`–`v2.4`） | `antigravity`、`codex`、`claude`、`cursor`、`orca`、`t3code`、`mcode`；7 大模式；零信任架构边界由 `R-KAPI-4` 与 `R-KAPI-5` 永久锁死 |
+| **Meta-Harness 核心与 7 大原生客户端** | 稳定（`v2.0`–`v2.5`） | `antigravity`、`codex`、`claude`、`cursor`、`orca`、`t3code`、`mcode`；7 大模式；同步/并发策略统一；零信任架构边界由 `R-KAPI-4` 与 `R-KAPI-5` 永久锁死 |
 | **MiniMax T1 控制面与 `kapi bench`** | 稳定（`v2.0.0`） | 单任务局部阻断、`<= 500` Token `kapi goal constrain`、`kapi hub` Shared DAG Workbench、单快照增量 `kapi goal digest --since`、`kapi bench run` |
 | **宿主原生并发子 Agent 驱动（`kapi task`）** | 稳定 | AGY / Codex / Claude Code / Orca 原生并发子 Agent 卡片 + 无损续租与 WIP `.patch` 归档 |
 | **联邦决策中心与超薄 MCP（`kapi hub` / `inbox` / `mcp`）** | 稳定 | 聚合本地与远端节点、Owner-Routed CAS 写回、5 工具纯 stdlib MCP 且零静默审批 |

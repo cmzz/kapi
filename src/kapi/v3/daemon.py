@@ -1124,7 +1124,9 @@ def _reconcile_goal_branch_locked(
                     oracle_cmd=str(rec.get("oracle_cmd") or goal["oracle_cmd"]),
                     oracle_version=str(rec.get("oracle_version") or goal["oracle_version"]),
                 )
-                if rev_mode_p1 == "always" or _should_run_evidence_review(store, goal, att["task_id"], rec_probe_p1):
+                if rev_mode_p1 == "always" or _should_run_evidence_review(
+                    store, goal, att["task_id"], rec_probe_p1, repo_root=repo_root, cand_sha=cand_sha
+                ):
                     if att.get("promote_old_sha") and cand_sha:
                         comp_ok, _ = _compensate_rejected_git_promote(
                             repo_root=repo_root,
@@ -1381,7 +1383,9 @@ def _promote_and_finalize(
                 oracle_cmd=fresh_goal["oracle_cmd"],
                 oracle_version=oracle_version,
             )
-            if rev_mode == "always" or _should_run_evidence_review(store, fresh_goal, fresh_att["task_id"], rec_probe):
+            if rev_mode == "always" or _should_run_evidence_review(
+                store, fresh_goal, fresh_att["task_id"], rec_probe, repo_root=repo_root, cand_sha=cand_sha
+            ):
                 raise ConflictError("milestone_evidence_review_required")
 
         if can_promote and not (fresh_goal.get("contract") and cand_sha == fresh_att["base_commit"]):
@@ -1931,7 +1935,9 @@ def reconcile_goal(
             receipt_dict["candidate_commit"] = cand_sha
             if adj_meta is not None:
                 receipt_dict["test_refactor_adjudication"] = adj_meta
-            if passed and _should_run_evidence_review(store, goal, att["task_id"], receipt_obj):
+            if passed and _should_run_evidence_review(
+                store, goal, att["task_id"], receipt_obj, repo_root=repo_root, cand_sha=cand_sha
+            ):
                 # Persist completed Oracle receipt BEFORE evidence review so early deferral never loses Oracle work
                 if store.get_attempt(aid).get("oracle_receipt") is None:
                     store.record_oracle_receipt(attempt_id=aid, receipt=receipt_dict, verify_token=vtoken)
@@ -2897,6 +2903,9 @@ def _should_run_evidence_review(
     goal: dict[str, Any],
     task_id: str,
     receipt: _oracle.OracleReceipt,
+    *,
+    repo_root: Path | None = None,
+    cand_sha: str | None = None,
 ) -> bool:
     """Decide whether an independent cross-vendor Evidence Reviewer must audit this candidate."""
     mode = str(goal.get("verifier_review_mode") or "off").strip().lower()
@@ -2907,6 +2916,21 @@ def _should_run_evidence_review(
         return True
     if mode not in ("milestone", "final"):
         return False
+    if policy_mode == "progressive":
+        eff_root = repo_root if repo_root is not None else Path(goal["repo_root"])
+        eff_cand = cand_sha or getattr(receipt, "candidate_commit", None) or ""
+        if eff_cand:
+            from . import review_plan as _review_plan
+
+            should_cp, _, _ = _review_plan.should_run_progressive_checkpoint(
+                store, goal, task_id, eff_root, str(eff_cand)
+            )
+            if should_cp:
+                return True
+        if goal.get("contract"):
+            return False
+        tasks = [t for t in store.list_tasks(goal["goal_id"]) if t["status"] != "obsolete"]
+        return bool(tasks and all(t["status"] == "verified" or t["task_id"] == task_id for t in tasks))
     if mode == "final" or policy_mode == "final":
         # Contract goals schedule a dedicated kind='final' task (policy.schedule_final), so skip
         # intermediate/last code-task reviews to guarantee exactly one cross-vendor LLM review.
@@ -3152,11 +3176,28 @@ def _run_independent_evidence_review(
 
     # 5. Prepare review inputs before reserving budget. Only the diff is
     # excerpted. Each group includes its complete scenario materials.
-    # For `final` verification, always diff from the frozen contract base_sha
-    # (attempt["base_commit"] == cand_sha on existing-commit verification!).
+    # For `final` verification, always diff from the frozen contract base_sha;
+    # for `progressive` intermediate code checkpoints, resolve the cumulative
+    # checkpoint base BEFORE building BOTH tool-free and readonly-sandbox inputs!
     task_row = store.get_task(attempt["task_id"]) if attempt.get("task_id") else {}
-    contract_base = str((goal.get("contract") or {}).get("base_sha") or "")
-    base_sha = contract_base if (task_row.get("kind") == "final" and contract_base) else (attempt.get("base_commit") or "")
+    contract_obj_pre = goal.get("contract") or {}
+    contract_base = str(contract_obj_pre.get("base_sha") or "")
+    pol_rev_mode_pre = str(((contract_obj_pre.get("policy") or {}).get("verifier_review")) or "").strip().lower()
+    is_prog_cp_pre = pol_rev_mode_pre == "progressive" and task_row.get("kind", "code") == "code"
+    if task_row.get("kind") == "final" and contract_base:
+        base_sha = contract_base
+    elif is_prog_cp_pre and contract_base:
+        from . import review_plan as _review_plan
+
+        _cp_base_pre, _ = _review_plan.last_progressive_checkpoint(
+            store,
+            goal_id,
+            contract_base_sha=contract_base,
+            contract_digest=str(contract_obj_pre.get("contract_digest") or ""),
+        )
+        base_sha = _cp_base_pre or contract_base
+    else:
+        base_sha = attempt.get("base_commit") or ""
     diff_stat = ""
     diff_excerpt = ""
     diff_truncated = False
@@ -3319,6 +3360,21 @@ def _run_independent_evidence_review(
                     gen_p = _router.resolve_profile(
                         goal["generator_profile"], _router.load_goal_profiles(repo_root)
                     )
+                    from . import review_plan as _review_plan
+
+                    _ro_base = base_sha or contract_obj.get("base_sha", "")
+                    _rem_ctx = (
+                        _review_plan.extract_remediation_context(
+                            store,
+                            goal_id,
+                            repo_root,
+                            cand_sha,
+                            current_attempt_id=aid,
+                            default_repo_key=repo_root.name,
+                        )
+                        if task_row.get("kind") == "final"
+                        else None
+                    )
                     ro_res = _ro_review.run_readonly_review(
                         title=str(goal.get("title") or goal_id),
                         objective=str(goal.get("objective") or ""),
@@ -3326,7 +3382,7 @@ def _run_independent_evidence_review(
                             _ro_review.RepoCandidate(
                                 repo_key=repo_root.name,
                                 repo_root=repo_root,
-                                base_sha=base_sha or contract_obj.get("base_sha", ""),
+                                base_sha=_ro_base,
                                 candidate_sha=cand_sha,
                                 change=contract_obj.get("change"),
                                 spec_summary="\n".join(
@@ -3341,6 +3397,7 @@ def _run_independent_evidence_review(
                         generator_profile=gen_p,
                         timeout_sec=ro_timeout,
                         scenario_ids=list(contract_obj.get("scenario_ids") or []),
+                        remediation_context=_rem_ctx,
                     )
                     # Conservative reservation settlement for opaque CLI reviews (never fake $0.00 reported)
                     aux_actual_usd = None
@@ -3658,32 +3715,9 @@ def _progress_callback(
     base_sha: str, window: float,
 ) -> Callable[[], bool]:
     """A CLI can keep running within its fixed authorization while it makes new edits."""
-    aid, lease = attempt["attempt_id"], attempt["lease_token"]
-    end = float(attempt["dispatch_deadline"])
-    expires = float(attempt["lease_expires_at"])
-    seen = {_worktree_progress(tree, base_sha)}
-    next_sample = time.time() + min(30, window / 4)
+    from . import lease_policy as _lease_policy
 
-    def poll() -> bool:
-        nonlocal expires, next_sample
-        if not store.dispatch_owned(aid, lease):
-            return False
-        now = time.time()
-        if now < next_sample or expires >= end:
-            return True
-        next_sample = now + min(30, window / 4)
-        digest = _worktree_progress(tree, base_sha)
-        if digest is None or digest in seen:
-            return store.dispatch_owned(aid, lease)
-        try:
-            row = store.renew_lease(aid, lease, extend_sec=window, progress_digest=digest)
-        except ConflictError:
-            return False
-        expires = float(row["lease_expires_at"])
-        seen.add(digest)
-        return True
-
-    return poll
+    return _lease_policy.make_local_progress_callback(store, attempt, tree, base_sha, window)
 
 
 def _measure_baseline(store, goal, runner):
@@ -3768,7 +3802,7 @@ def run_tick(
     *,
     profiles: dict[str, _router.ModelProfile] | None = None,
     worktree_base: Path | None = None,
-    lease_ttl_sec: float = 900.0,
+    lease_ttl_sec: float = 1800.0,
     dispatch_fn: Callable[..., _router.ExecutionResult] = _router.dispatch_profile,
     oracle_fn: Callable[..., _oracle.OracleReceipt] = _oracle.run_oracle,
     replan_fn: Callable[..., list[dict[str, Any]]] | None = _autonomous_replan,
@@ -4563,154 +4597,20 @@ def run_tick(
                 pass
 
         if not exec_res.ok and not has_tree_change:
-            fail_reason = exec_res.error or f"worker_failed:rc={exec_res.exit_code}"
-            auth_codes = ("auth_required", "permission_denied", "quota_or_rate_limit", "model_unavailable")
-            adapter_code = str(getattr(exec_res, "provider_failure_code", "") or "")
-            classified_auth = (
-                adapter_code
-                if adapter_code in auth_codes
-                else (fail_reason if fail_reason in auth_codes else "")
-            )
+            from . import attempt_disposition as _attempt_disposition
 
-            # Pattern 4 (v2.0): Structured provider_quota with valid future resetAt (<= 8d) parks goal without burning retry
-            from . import providers as _providers
-
-            _ul = _providers.classify_usage_limit(
-                f"{fail_reason}\n{exec_res.output or ''}",
-                payload=getattr(exec_res, "usage_limit_event", None),
-            )
-            if _ul.auto_resumable and _ul.reset_at is not None:
-                store.park_goal_quota_wait(
-                    goal_id,
-                    attempt_id=aid,
-                    reason=_ul.reason,
-                    actual_usd=settle_actual,
-                    usage_source=exec_usage_src,
-                    reset_at=float(_ul.reset_at),
-                    provider=gen_profile.name,
-                    wait_kind=_ul.wait_kind or "quota",
-                )
-                return {
-                    "ok": True,
-                    "goal_id": goal_id,
-                    "attempt_id": aid,
-                    "action": "quota_parked",
-                    "wait_kind": "quota",
-                    "wake_at": float(_ul.reset_at),
-                    "reason": _ul.reason,
-                }
-
-            if classified_auth in auth_codes:
-                known_usd_val = getattr(exec_res, "known_usd", None)
-                known_usd_pos = (
-                    isinstance(known_usd_val, (int, float))
-                    and not isinstance(known_usd_val, bool)
-                    and math.isfinite(float(known_usd_val))
-                    and float(known_usd_val) > 0.0
-                )
-                zero_known_spend = known_usd_val is None or (
-                    isinstance(known_usd_val, (int, float))
-                    and not isinstance(known_usd_val, bool)
-                    and math.isfinite(float(known_usd_val))
-                    and float(known_usd_val) == 0.0
-                )
-                pre_inf_zero = bool(
-                    getattr(exec_res, "pre_inference_auth_failure", False)
-                    and int(exec_res.input_tokens or 0) == 0
-                    and int(exec_res.output_tokens or 0) == 0
-                    and int(getattr(exec_res, "cached_input_tokens", 0) or 0) == 0
-                    and zero_known_spend
-                    and (settle_actual is None or settle_actual == 0.0)
-                )
-                if pre_inf_zero:
-                    auth_settle_usd: float | None = 0.0
-                    auth_usage_src = "zero_token_auth_error"
-                elif known_usd_pos and (
-                    (settle_actual is not None and float(settle_actual) < float(known_usd_val))
-                    or (settle_actual is None and float(known_usd_val) > float(est_usd) + 1e-9)
-                ):
-                    auth_settle_usd = float(known_usd_val)
-                    auth_usage_src = exec_usage_src
-                else:
-                    auth_settle_usd = settle_actual
-                    auth_usage_src = exec_usage_src
-                att_res = store.fail_attempt(
-                    attempt_id=aid,
-                    reason=f"infra_auth_error:{classified_auth}:{fail_reason}",
-                    actual_usd=auth_settle_usd,
-                    budget_violation=False,
-                    usage_source=auth_usage_src,
-                    consume_retry=False,
-                    pause_on_same_revision={
-                        "phase": "needs_human",
-                        "blocked_code": f"worker_{classified_auth}",
-                        "blocked_message": (
-                            f"Worker {gen_profile.name!r} failed with {classified_auth} ({fail_reason}). "
-                            "Switch workers via `kapi goal set-worker` then `kapi goal resume`, "
-                            "or re-authenticate and run `kapi goal approve --approval-id <id> --decision approved --resume-goal`."
-                        ),
-                        "approval_kind": "switch_worker",
-                        "approval_title": f"Worker {gen_profile.name} blocked by {classified_auth}",
-                        "details": {
-                            "attempt_id": aid,
-                            "provider": gen_profile.name,
-                            "auth_code": classified_auth,
-                            "error": fail_reason,
-                        },
-                    },
-                )
-                if att_res.get("goal_paused"):
-                    return {
-                        "ok": False,
-                        "goal_id": goal_id,
-                        "attempt_id": aid,
-                        "action": "needs_human",
-                        "blocked_code": f"worker_{classified_auth}",
-                        "approval_id": att_res.get("approval_id"),
-                        "error": fail_reason,
-                    }
-                return {
-                    "ok": False,
-                    "goal_id": goal_id,
-                    "attempt_id": aid,
-                    "action": "worker_failed",
-                    "goal_phase": att_res.get("goal_phase"),
-                    "error": fail_reason,
-                }
-            redacted_fail = _oracle._redact(fail_reason)
-            redacted_diag = _oracle._redact(str(getattr(exec_res, "diagnostic_tail", "") or ""))[:180]
-            stored_fail = f"{redacted_fail}: {redacted_diag}" if (redacted_diag and redacted_diag not in redacted_fail) else redacted_fail
-            redacted_out_tail = _oracle._redact(exec_res.output or "")[-300:]
-            try:
-                store.add_evidence(
-                    goal_id=goal_id,
-                    task_id=task["task_id"],
-                    attempt_id=aid,
-                    kind="worker_failure",
-                    summary=f"{gen_profile.name} exit={exec_res.exit_code}: {stored_fail[:240]}",
-                    payload={
-                        "provider": gen_profile.name,
-                        "exit_code": int(exec_res.exit_code or 0),
-                        "error": stored_fail[:400],
-                        "output_tail": redacted_out_tail,
-                    },
-                )
-            except Exception:
-                pass
-            store.fail_attempt(
+            return _attempt_disposition.apply_no_diff_worker_failure(
+                store,
+                goal_id=goal_id,
+                task_id=task["task_id"],
                 attempt_id=aid,
-                reason=stored_fail[:400],
-                actual_usd=settle_actual,
-                budget_violation=False,
-                usage_source=exec_usage_src,
+                gen_profile=gen_profile,
+                exec_res=exec_res,
+                est_usd=est_usd,
+                settle_actual=settle_actual,
+                exec_usage_src=exec_usage_src,
+                include_task_id=False,
             )
-            return {
-                "ok": True,
-                "goal_id": goal_id,
-                "attempt_id": aid,
-                "action": "worker_failed",
-                "error": exec_res.error,
-            }
 
         no_change = bool(goal.get("contract") and task["scenario_ids"] and exec_res.ok and raw_head==base_sha)
         if no_change:
@@ -4824,7 +4724,9 @@ def run_tick(
         receipt_dict["candidate_commit"] = cand_commit
         if adj_meta is not None:
             receipt_dict["test_refactor_adjudication"] = adj_meta
-        if passed and _should_run_evidence_review(store, goal, task["task_id"], receipt):
+        if passed and _should_run_evidence_review(
+            store, goal, task["task_id"], receipt, repo_root=repo_root, cand_sha=cand_commit
+        ):
             # Persist completed Oracle receipt BEFORE evidence review so early deferral never loses Oracle work
             if store.get_attempt(aid).get("oracle_receipt") is None:
                 store.record_oracle_receipt(attempt_id=aid, receipt=receipt_dict, verify_token=vtoken)

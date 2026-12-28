@@ -575,7 +575,9 @@ def verify_and_promote_rebased_candidate(
                     continue
 
         # Run cross-vendor Evidence Review when required (matching daemon.reconcile_goal).
-        if passed and daemon._should_run_evidence_review(store, goal, task["task_id"], receipt_obj):
+        if passed and daemon._should_run_evidence_review(
+            store, goal, task["task_id"], receipt_obj, repo_root=repo_root, cand_sha=effective_cand
+        ):
             # Renew verification lease after long Oracle execution so review never races lease expiry
             store.renew_verification_lease(aid, vtoken, extend_sec=600.0)
             if store.get_attempt(aid).get("oracle_receipt") is None:

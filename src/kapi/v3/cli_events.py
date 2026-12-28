@@ -79,7 +79,10 @@ _PROVIDER_FAILURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             rf"{_HTTP_STATUS_PREFIX_PAT}401\b(?!\s*(?:!=|==|<=|>=|<|>))"
             r"|(?:^|[\s:(\[{\"'])401\s+(?:unauthorized|unauthenticated|authentication|auth\b|api[_\s-]*key|invalid|client\s+error)"
             r"|\b(?:unauthorized|unauthenticated)\b"
-            r"|\bauthentication\s+(?:failed|error|required|failure|denied|missing|expired)\b"
+            r"|\bauthentication[_\s-]+(?:failed|error|required|failure|denied|missing|expired)\b"
+            r"|\bfailed\s+to\s+authenticate\b"
+            r"|\boauth\s+session\s+(?:has\s+)?expired\b"
+            r"|\blogin[_\s-]+expired\b"
             r"|\b(?:invalid|missing|expired|incorrect|revoked|bad|no|empty|malformed)[_\s-]+(?:api[_\s-]*key|credentials?|bearer[_\s-]+token|access[_\s-]+token|auth[_\s-]+token)\b"
             r"|\b(?:api[_\s-]*key|credentials?)\s+(?:is\s+|are\s+|was\s+)?(?:missing|invalid|required|expired|not\s+set|not\s+found|not\s+configured|rejected)\b"
             r"|\b(?:not\s+logged\s+in|login\s+required|sign[\s-]+in\s+required|re-?authenticate)\b"
@@ -454,6 +457,14 @@ def _assign_reply_failure(reply: Reply, *records: Any, include_result_fields: bo
             ts = in_win if in_win is not None else (_valid_reset_ts(base) or _valid_reset_ts(prev) or _valid_reset_ts(ul_ev))
             reply.usage_limit_event = {**base, "resetAt": ts} if (ts is not None and _valid_reset_ts(base, in_window_only=True) is None) else dict(base)
     classified = classify_provider_failure_text(_extract_structured_error_text(*records, include_result_fields=include_result_fields))
+    if not classified:
+        from .provider_outcome import classify_claude_structured_auth_envelope
+
+        for rec in records:
+            c_env = classify_claude_structured_auth_envelope(rec)
+            if c_env:
+                classified = c_env
+                break
     if classified:
         reply.failure = classified
     elif not reply.failure:
@@ -466,6 +477,8 @@ class Reply:
     failure: str = ""
     incomplete: bool = False
     models: set[str] = field(default_factory=set)
+    init_models: set[str] = field(default_factory=set)
+    inference_models: set[str] = field(default_factory=set)
     billing: list[dict] = field(default_factory=list)
     session: str = ""
     turn_id: str = ""
@@ -1969,22 +1982,33 @@ def decode(protocol: str, text: str) -> Reply:
         if ev_flag_bad:
             saw_conflicting_event_type = True
             reply.incomplete = True
-        failed = (is_failure_event_kind(kind) or any(is_failure_event_kind(t) for t in ev_type_dups) or ev_flag_err)
+        claude_api_err = protocol == "claude" and event.get("is_api_error_message") is True
+        failed = (is_failure_event_kind(kind) or any(is_failure_event_kind(t) for t in ev_type_dups) or ev_flag_err or claude_api_err)
         if failed:
             reply.incomplete = True
             _assign_reply_failure(reply, event, include_result_fields=True)
         if kind in ("thread.started", "session.started", "system", "result"):
             reply.session = str(event.get("thread_id") or event.get("session_id") or event.get("chat_id") or event.get("chatId") or reply.session)
         if kind in ("system", "result", "session.started", "turn.completed", "error", "turn.failed", "complete", "done", "thread.started", None):
+            _is_init_ev = (
+                kind in ("session.started", "thread.started")
+                or (kind == "system" and str(event.get("subtype") or "").strip().lower() == "init")
+            )
+            _target_models = reply.init_models if _is_init_ev else reply.inference_models
             if isinstance(event.get("model"), str):
                 reply.models.add(event["model"])
+                _target_models.add(event["model"])
             ev_dup_keys = event.get("_json_dup_keys")
             if isinstance(ev_dup_keys, dict) and "model" in ev_dup_keys:
-                reply.models.update(m for m in ev_dup_keys["model"] if isinstance(m, str) and m)
+                _dups = [m for m in ev_dup_keys["model"] if isinstance(m, str) and m]
+                reply.models.update(_dups)
+                _target_models.update(_dups)
         if protocol == "claude":
             for mu_m in collect_raw_model_usage_maps(event)[0]:
                 if isinstance(mu_m, dict):
-                    reply.models.update(k for k in mu_m if isinstance(k, str) and k and k not in _INTERNAL_DUP_META_KEYS)
+                    _mu_keys = [k for k in mu_m if isinstance(k, str) and k and k not in _INTERNAL_DUP_META_KEYS]
+                    reply.models.update(_mu_keys)
+                    reply.inference_models.update(_mu_keys)
         if protocol == "codex":
             item = event.get("item")
             cdx_item_err = False
@@ -2132,10 +2156,14 @@ def decode(protocol: str, text: str) -> Reply:
                     _assign_reply_failure(reply, raw_event, item, include_result_fields=True)
                 reply.session = str(raw_event.get("sessionID") or reply.session)
                 if item.get("modelID"):
-                    reply.models.add(str(item["modelID"]))
+                    _mid = str(item["modelID"])
+                    reply.models.add(_mid)
+                    reply.inference_models.add(_mid)
                 item_dup_keys = item.get("_json_dup_keys")
                 if isinstance(item_dup_keys, dict) and "modelID" in item_dup_keys:
-                    reply.models.update(str(m) for m in item_dup_keys["modelID"] if m)
+                    _mdups = [str(m) for m in item_dup_keys["modelID"] if m]
+                    reply.models.update(_mdups)
+                    reply.inference_models.update(_mdups)
                 if kind == "text":
                     raw_oc_txt = item.get("text", "")
                     if type(raw_oc_txt) is not str:
