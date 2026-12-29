@@ -229,18 +229,30 @@ def run_review_panel(
             require_corroboration_for_high=False,
         )
 
+    from . import oracle as _oracle
+
     results: list[_ro_review.ReadonlyReviewResult] = []
     errors: list[str] = []
+    any_infra_error = False
+    any_retryable = False
     with ThreadPoolExecutor(max_workers=len(verifiers)) as pool:
         futs = [(vp, pool.submit(_run_member, vp)) for vp in verifiers]
         for vp, fut in futs:
             try:
                 results.append(fut.result())
             except Exception as exc:
-                errors.append(f"{vp.name}:{exc}")
+                if bool(getattr(exc, "infra_blocked", False)):
+                    any_infra_error = True
+                if bool(getattr(exc, "retryable", False)):
+                    any_retryable = True
+                errors.append(f"{vp.name}:{_oracle._redact(str(exc))[:300]}")
 
     if not results:
-        raise _ro_review.ReadonlyReviewError(f"review_panel_all_verifiers_failed:{'; '.join(errors)}")
+        raise _ro_review.ReadonlyReviewError(
+            f"review_panel_all_verifiers_failed:{'; '.join(errors)}",
+            infra_blocked=any_infra_error,
+            retryable=any_retryable,
+        )
 
     # P1-03 & Buro P1-6: On ANY escalated Tier-B panel (`heterogeneous` OR `auto` high-risk),
     # a partial verifier failure MUST fail closed rather than silently approving below the dual-lens floor!
@@ -252,7 +264,8 @@ def run_review_panel(
         )
         return {
             "verdict": "reject",
-            "infra_blocked": True,
+            "infra_blocked": any_infra_error,
+            "retryable": any_retryable,
             "summary": f"Tier-B heterogeneous panel incomplete ({len(results)}/{len(verifiers)} completed): {'; '.join(errors)}",
             "blocking": [b for r in results for b in r.blocking],
             "non_blocking": [nb for r in results for nb in r.non_blocking],

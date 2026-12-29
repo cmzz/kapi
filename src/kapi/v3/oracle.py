@@ -356,6 +356,11 @@ def _redact(text: str) -> str:
     if scan_secrets(text):
         return "[redacted]"
     text = re.sub(
+        r"(?i)(https?://[^/\s:@]*:)([^/\s@]+)(@)",
+        r"\1[redacted]\3",
+        text,
+    )
+    text = re.sub(
         r"(?i)\b(Authorization\s*[:=]\s*(?:Bearer|Basic))\s+[A-Za-z0-9._~+/=-]+", r"\1 [redacted]", text,
     )
     return re.sub(

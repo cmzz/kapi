@@ -893,6 +893,7 @@ def run_gate(
 
             def _execute_review(oracle_note: str) -> tuple[bool, str | None, dict[str, Any]]:
                 assert ver_prof is not None
+                rev_t0 = time.monotonic()
                 cand_list = [
                     _ro_review.RepoCandidate(
                         repo_key=repo.name,
@@ -951,7 +952,28 @@ def run_gate(
                     ok_rev = rr.verdict == "approve"
                     return ok_rev, (None if ok_rev else (rr.rejection_reason or "readonly_review_blocking_findings")), out_d
                 except _ro_review.ReadonlyReviewError as exc:
-                    return False, f"gate_review_failed:{exc}", {"verdict": "reject", "engine": review_engine, "error": str(exc)}
+                    elapsed_rev_ms = int((time.monotonic() - rev_t0) * 1000)
+                    err_str = _oracle._redact(str(exc))[:400]
+                    is_infra = bool(getattr(exc, "infra_blocked", False)) or any(
+                        tok in str(exc)
+                        for tok in (
+                            "review_engine_timeout",
+                            "review_engine_transient_error",
+                            "readonly_review_engine_failed",
+                            "readonly_review_binary_missing",
+                        )
+                    )
+                    return False, f"gate_review_failed:{err_str}", {
+                        "verdict": "reject",
+                        "engine": review_engine,
+                        "verifier_profile": ver_prof.name,
+                        "verifier_vendor": ver_prof.vendor,
+                        "panel_mode": panel_mode if panel_mode != "off" else None,
+                        "infra_blocked": is_infra,
+                        "retryable": bool(getattr(exc, "retryable", False)),
+                        "duration_ms": elapsed_rev_ms,
+                        "error": err_str,
+                    }
 
             did_parallel_review = False
             review_out: dict[str, Any] | None = None
@@ -988,8 +1010,18 @@ def run_gate(
                         review_ok, review_rej, review_out = r_fut.result()
                     except Exception as exc:
                         review_ok = False
-                        review_rej = f"gate_review_failed:{exc}"
-                        review_out = {"verdict": "reject", "infra_blocked": True, "engine": review_engine, "error": str(exc)}
+                        err_s = _oracle._redact(str(exc))[:400]
+                        review_rej = f"gate_review_failed:{err_s}"
+                        review_out = {
+                            "verdict": "reject",
+                            "infra_blocked": True,
+                            "engine": review_engine,
+                            "verifier_profile": ver_prof.name,
+                            "verifier_vendor": ver_prof.vendor,
+                            "panel_mode": panel_mode if panel_mode != "off" else None,
+                            "duration_ms": int((time.monotonic() - t0) * 1000),
+                            "error": err_s,
+                        }
             else:
                 assert cfg is not None
                 oracle_res = _vr.run_verify_recipes(cfg, verify_wt, art_dir, scope="final")

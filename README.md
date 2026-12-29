@@ -10,7 +10,7 @@ Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI 
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/version-3.1.1-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.2"><img src="https://img.shields.io/badge/version-3.1.2-2563eb" alt="Version"></a>
   <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel"><img src="https://img.shields.io/badge/Verification-E0--E4%20Heterogeneous%20Panel-dc2626" alt="E0-E4 Panel"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
@@ -137,6 +137,10 @@ Built directly from self-hosting `Kapi v3.0` on Kapi itself, **Kapi v3.1.0** eli
   - **Same-File Remediation Convergence Brake**: Projects prior blocking line anchors across diff insertions/deletions (`--inter-hunk-context=0`), keeps `critical`, `security`, `contract-break`, `missing-requirement`, caller regressions, in-hunk regressions, and untouched prior anchors strictly blocking, while deferring speculative same-file micro-edges after repeated fix rounds (`same_file_untouched_hunk_deferred` / `convergence_cap_deferred`).
   - **Safe POSIX Inline `KEY=VAL` Prefix Support**: Handles `PYTHONPATH=backend pytest ...` cleanly across `verify_recipes`, `gate`, `ratchet`, and coverage detection while blocking dangerous loader/override env vars (`LD_*`, `DYLD_*`, `PATH`, `NODE_OPTIONS`, `KAPI_*`, path-escaping `PYTHONPATH`).
   - **Clean `dep_cache` Error Tails, Atomic Duplicate-Goal Hygiene & Rich Inbox Telemetry**: Combines `stdout+stderr` with Node `DeprecationWarning` filtering and line-by-line secret redaction; atomically supersedes untouched 0-attempt duplicate goals in `from-spec`; surfaces final-review blocking/escalation findings directly in `kapi inbox` and persists full timing/convergence metrics to `gate_sessions.db` and `gate.run` telemetry.
+- **`v3.1.2` Verifier Resilience, Strictly Read-Only Inbox & Smart Panel Default**:
+  - **Transient Verifier Self-Healing & Accurate Accounting**: Automatically retries transient network/routing errors once within a single shared monotonic deadline (never doubling hard `rc=124` timeouts, with `daemon` retaining single-reservation `max_transient_retries=0`), strips `ClaudeEngine` prompt echoes & `item.*` JSONL noise, redacts generic URL basic-auth credentials globally, records accurate `infra_blocked` + `review_duration_ms`, and prevents `kapi converge` from dispatching writable fixers on infra/review failures.
+  - **Strictly Read-Only `kapi inbox` (`mode=ro`)**: Prevents read-only inbox scans from mutating historical `kapi-v3.db` mtimes, supports `0o555` non-writable directories safely via resolved-target `immutable=1`, tolerates missing historical `checkpoints` tables, and surfaces discovery errors in `node_health`.
+  - **Smart `--panel auto` Default**: `kapi gate --review <engine>`, `kapi converge --review <engine>`, and MCP `kapi_gate_run` now default `panel` to `auto` when review is enabled (zero overhead on `low`/`medium` risk, automatic Tier-B heterogeneous panel on `high`-risk diffs; pass `--panel off` to opt out).
 
 ```bash
 # Parallel Oracle + Cross-Vendor Panel with scannable Markdown report

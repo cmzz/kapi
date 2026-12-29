@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import sqlite3
 import time
@@ -255,8 +256,15 @@ class KapiStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self._read_only:
+            resolved_db = self.db_path.resolve()
+            uri = f"{resolved_db.as_uri()}?mode=ro"
+            # In a non-writable directory with no -wal sidecar present on the resolved target,
+            # SQLite cannot create -shm; use immutable=1 strictly for that read-only directory case.
+            wal_path = Path(f"{resolved_db}-wal")
+            if not os.access(str(resolved_db.parent), os.W_OK) and not wal_path.exists():
+                uri += "&immutable=1"
             conn = sqlite3.connect(
-                f"{self.db_path.resolve().as_uri()}?mode=ro",
+                uri,
                 uri=True,
                 timeout=10.0,
                 isolation_level=None,

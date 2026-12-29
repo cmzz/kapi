@@ -174,7 +174,11 @@ GATE_TOOLS: list[dict[str, Any]] = [
                 "verify_config": {"type": "string"},
                 "auto_deps": {"type": "boolean", "default": False},
                 "review_engine": {"type": "string", "enum": ["off", "codex", "claude", "agy"], "default": "off"},
-                "panel": {"type": "string", "enum": ["off", "auto", "heterogeneous"], "default": "off"},
+                "panel": {
+                    "type": "string",
+                    "enum": ["off", "auto", "heterogeneous"],
+                    "description": "Risk-gated heterogeneous review panel (defaults to 'auto' when review_engine != 'off', 'off' otherwise)",
+                },
                 "author_vendor": {"type": "string"},
                 "preflight": {"type": "boolean", "default": False},
                 "review_only": {"type": "boolean", "default": False},
@@ -882,14 +886,17 @@ def _tool_gate_run(arguments: dict[str, Any]) -> dict[str, Any]:
         },
     )
     repo_root = Path(_optional_str(arguments, "repo_root") or str(Path.cwd())).expanduser().resolve()
+    eff_review = _optional_str(arguments, "review_engine") or "off"
+    raw_panel = _optional_str(arguments, "panel")
+    eff_panel = raw_panel if raw_panel is not None else ("auto" if eff_review != "off" else "off")
     try:
         res = _gate.run_gate(
             repo_root,
             base_ref=_optional_str(arguments, "base_ref"),
             verify_config_rel=_optional_str(arguments, "verify_config"),
             auto_deps=_optional_bool(arguments, "auto_deps", False),
-            review_engine=_optional_str(arguments, "review_engine") or "off",
-            panel_mode=_optional_str(arguments, "panel") or "off",
+            review_engine=eff_review,
+            panel_mode=eff_panel,
             author_vendor=_optional_str(arguments, "author_vendor"),
             preflight=_optional_bool(arguments, "preflight", False),
             review_only=_optional_bool(arguments, "review_only", False),

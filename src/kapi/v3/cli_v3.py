@@ -634,8 +634,8 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gate.add_argument("--auto-deps", action="store_true", help="Auto-enable isolated CoW dep cache for JS/TS lockfiles")
     p_gate.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude", "agy"], default="off",
                         help="Optional cross-vendor read-only review on clean checkout (off|codex|claude|agy)")
-    p_gate.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default="off",
-                        help="Risk-gated heterogeneous cross-model review panel (off|auto|heterogeneous; auto escalates to 2 orthogonal model families on high-risk diffs)")
+    p_gate.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default=None,
+                        help="Risk-gated heterogeneous cross-model review panel (off|auto|heterogeneous; defaults to auto when --review is enabled, off otherwise)")
     p_gate.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto",
                         help="Reasoning effort for cross-vendor reviewer (auto escalates to high on high-risk security/storage/auth diffs)")
     p_gate.add_argument("--deep", dest="deep_review", action="store_true",
@@ -674,7 +674,8 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_conv.add_argument("--test-cmd", default=None, help="Fallback verification command")
     p_conv.add_argument("--auto-deps", action="store_true")
     p_conv.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude", "agy"], default="off")
-    p_conv.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default="off")
+    p_conv.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default=None,
+                        help="Risk-gated heterogeneous cross-model review panel (off|auto|heterogeneous; defaults to auto when --review is enabled, off otherwise)")
     p_conv.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto")
     p_conv.add_argument("--sequential-review", dest="sequential_review", action="store_true")
     p_conv.add_argument("--deep", dest="deep_review", action="store_true")
@@ -2093,14 +2094,17 @@ def cmd_gate(args: argparse.Namespace) -> None:
     from . import gate_format as _gate_format
 
     try:
+        eff_review = str(args.review_engine or "off")
+        raw_panel = getattr(args, "panel_mode", None)
+        eff_panel = str(raw_panel) if raw_panel is not None else ("auto" if eff_review != "off" else "off")
         res = _gate.run_gate(
             args.repo,
             base_ref=args.base_ref,
             verify_config_rel=args.verify_config,
             test_cmd=args.test_cmd,
             auto_deps=bool(args.auto_deps),
-            review_engine=str(args.review_engine or "off"),
-            panel_mode=str(getattr(args, "panel_mode", "off") or "off"),
+            review_engine=eff_review,
+            panel_mode=eff_panel,
             author_vendor=args.author_vendor,
             protected_paths=list(args.protected_path or []),
             allow_kapi_source_edits=bool(args.allow_kapi_source_edits),
@@ -2133,6 +2137,9 @@ def cmd_converge(args: argparse.Namespace) -> None:
 
     try:
         raw_max_rounds = getattr(args, "max_rounds", None)
+        eff_review = str(args.review_engine or "off")
+        raw_panel = getattr(args, "panel_mode", None)
+        eff_panel = str(raw_panel) if raw_panel is not None else ("auto" if eff_review != "off" else "off")
         res = _convergence.run_convergence(
             args.repo,
             fixer=getattr(args, "fixer", None),
@@ -2142,8 +2149,8 @@ def cmd_converge(args: argparse.Namespace) -> None:
             verify_config_rel=args.verify_config,
             test_cmd=args.test_cmd,
             auto_deps=bool(args.auto_deps),
-            review_engine=str(args.review_engine or "off"),
-            panel_mode=str(getattr(args, "panel_mode", "off") or "off"),
+            review_engine=eff_review,
+            panel_mode=eff_panel,
             author_vendor=args.author_vendor,
             protected_paths=list(args.protected_path or []),
             allow_kapi_source_edits=bool(args.allow_kapi_source_edits),

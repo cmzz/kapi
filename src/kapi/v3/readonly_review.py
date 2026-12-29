@@ -95,7 +95,112 @@ _STYLE_ISSUE_RE = re.compile(r"(?i)\b(style|formatting|naming convention|nit|nit
 
 
 class ReadonlyReviewError(ValueError):
-    """Raised when readonly sandboxed review configuration violates Kapi invariants."""
+    """Raised when readonly sandboxed review configuration or execution fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        infra_blocked: bool = False,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.infra_blocked = bool(infra_blocked)
+        self.retryable = bool(retryable)
+
+
+_TRANSIENT_ENGINE_ERROR_RE = re.compile(
+    r"(?i)(?:workspace routing discovery failed|Reconnecting\.\.\.|Connection failed|"
+    r"error sending request|stream disconnected|ECONNRESET|ETIMEDOUT|EAI_AGAIN|"
+    r"502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|HTTP/?\d?\.?\d?\s*(?:429|502|503|504)|"
+    r"rate.?limit|overloaded|temporarily unavailable|socket hang up|unexpected EOF)"
+)
+_PLAIN_ERROR_LINE_RE = re.compile(
+    r"(?i)(?:\bERROR\b|\bfatal:|\bException\b|Connection failed|timed out|workspace routing|"
+    r"Reconnecting\.\.\.|error sending request|rate.?limit|overloaded|unavailable)"
+)
+
+
+_URL_CREDS_RE = re.compile(r"(?i)(https?://[^/\s:@]*:)([^/\s@]+)(@)")
+
+
+def _extract_engine_error_summary(events_text: str, rc: int) -> tuple[bool, str]:
+    """Classify verifier engine failure and return ``(is_transient, clean_redacted_summary)``.
+
+    Strips echoed ClaudeEngine prompts, extracts structured JSONL error messages
+    (`type=='error'`, `type=='turn.failed'`) or plain-text error lines while filtering out
+    verbose JSONL tool-call noise, and redacts secrets including generic URL basic-auth credentials.
+    """
+    text = events_text or ""
+    # Strip ClaudeEngine prompt echo header (`# --- prompt below --- ... # --- claude stdout below ---`)
+    claude_marker = "# --- claude stdout below ---"
+    if claude_marker in text:
+        text = text.rsplit(claude_marker, 1)[-1]
+
+    extracted: list[str] = []
+    plain_fallback: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(("# cmd:", "# ---", "# exit_code=")):
+            continue
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            etype = str(obj.get("type") or "").lower()
+            if etype == "error" and obj.get("message"):
+                extracted.append(str(obj["message"]).strip())
+            elif etype == "turn.failed":
+                err_obj = obj.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    extracted.append(str(err_obj["message"]).strip())
+                elif isinstance(err_obj, str) and err_obj.strip():
+                    extracted.append(err_obj.strip())
+            elif "error" in obj and not etype.startswith("item."):
+                err_val = obj.get("error")
+                if isinstance(err_val, dict) and err_val.get("message"):
+                    extracted.append(str(err_val["message"]).strip())
+                elif isinstance(err_val, str) and err_val.strip():
+                    extracted.append(err_val.strip())
+            continue
+        if _PLAIN_ERROR_LINE_RE.search(line):
+            extracted.append(line)
+        else:
+            plain_fallback.append(line)
+
+    # Deduplicate while preserving order, keeping the most informative recent messages
+    deduped: list[str] = []
+    for msg in extracted:
+        if msg and msg not in deduped:
+            deduped.append(msg)
+    if deduped:
+        raw_detail = " | ".join(deduped[-3:])
+    elif plain_fallback:
+        raw_detail = " | ".join(plain_fallback[-2:])
+    else:
+        raw_detail = f"exit_code={rc}"
+
+    def _scrub(part: str) -> str:
+        s = _URL_CREDS_RE.sub(r"\1[redacted]\3", part)
+        return _oracle._redact(s)
+
+    redacted_parts = [_scrub(part) for part in raw_detail.split(" | ") if part.strip()]
+    clean_detail = " | ".join(redacted_parts).strip() or f"exit_code={rc}"
+    if len(clean_detail) > 260:
+        clean_detail = clean_detail[-260:]
+
+    # Build haystack strictly from extracted / plain lines (NEVER re-ingest skipped JSONL item.* payloads)
+    haystack = "\n".join(deduped[-5:] if deduped else plain_fallback[-5:])
+    if rc == 124:
+        return True, f"review_engine_timeout:rc=124:{clean_detail}"
+    if haystack and _TRANSIENT_ENGINE_ERROR_RE.search(haystack):
+        return True, f"review_engine_transient_error:rc={rc}:{clean_detail}"
+    return False, f"readonly_review_engine_failed:rc={rc}:{clean_detail}"
 
 
 @dataclass(frozen=True)
@@ -315,7 +420,7 @@ def _validate_verifier_policy(
 def _extract_json_object(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     if not text:
-        raise ReadonlyReviewError("readonly_review_empty_output")
+        raise ReadonlyReviewError("readonly_review_empty_output", infra_blocked=True)
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
     if fence:
         text = fence.group(1).strip()
@@ -325,11 +430,14 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
         start = text.find("{")
         end = text.rfind("}")
         if start != -1 and end > start:
-            parsed = json.loads(text[start : end + 1])
+            try:
+                parsed = json.loads(text[start : end + 1])
+            except json.JSONDecodeError as inner_exc:
+                raise ReadonlyReviewError(f"readonly_review_invalid_json:{inner_exc}", infra_blocked=True) from inner_exc
         else:
-            raise ReadonlyReviewError(f"readonly_review_invalid_json:{exc}") from exc
+            raise ReadonlyReviewError(f"readonly_review_invalid_json:{exc}", infra_blocked=True) from exc
     if not isinstance(parsed, dict):
-        raise ReadonlyReviewError("readonly_review_non_object_json")
+        raise ReadonlyReviewError("readonly_review_non_object_json", infra_blocked=True)
     return parsed
 
 
@@ -746,6 +854,8 @@ def _default_engine_runner(
     empirical_scratch: Path | None = None,
     reasoning_effort: str = "medium",
     readonly_runtime: dict[str, Any] | None = None,
+    max_transient_retries: int | None = None,
+    retry_backoff_sec: float = 2.0,
 ) -> str:
     """Invoke the REAL CodexEngine or ClaudeEngine (L1 strict read-only, or L2 empirical scratch)."""
     vendor_l = verifier_profile.vendor.lower()
@@ -758,7 +868,7 @@ def _default_engine_runner(
         raw_bin = verifier_profile.cli_bin or "codex"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
         if not resolved_bin:
-            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
+            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
         strict_schema = _schema.to_codex_strict_schema(READONLY_REVIEW_SCHEMA)
         schema_path.write_text(json.dumps(strict_schema, ensure_ascii=False), encoding="utf-8")
         engine: _engines.ReviewEngine = _engines.CodexEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort=eff_effort)
@@ -766,37 +876,76 @@ def _default_engine_runner(
         raw_bin = verifier_profile.cli_bin or "claude"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
         if not resolved_bin:
-            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
+            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
         engine = _engines.ClaudeEngine(resolved_bin, model=verifier_profile.model or None)
     elif "google" in vendor_l or "agy" in bin_l:
         raw_bin = verifier_profile.cli_bin or "agy"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
         if not resolved_bin:
-            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}")
+            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
         engine = _engines.AgyEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort=eff_effort)
     else:
         raise ReadonlyReviewError(f"readonly_review_unsupported_engine:{verifier_profile.name}")
 
-    inputs = _engines.ReviewRunInputs(
-        repo_root=primary_checkout,
-        schema_path=schema_path,
-        focus_text=prompt,
-        review_out=output_path,
-        events_out=events_path,
-        timeout_sec=timeout_sec,
-        portable_timeout=pt,
-        extra_dirs=extra_checkouts,
-        readonly=True,
-        empirical_scratch=empirical_scratch,
-        readonly_runtime=readonly_runtime,
-    )
-    rc = engine.run(inputs)
-    if rc != 0:
-        tail = events_path.read_text(encoding="utf-8", errors="replace")[-400:] if events_path.is_file() else ""
-        raise ReadonlyReviewError(f"readonly_review_engine_failed:rc={rc}:{tail}")
-    if not output_path.is_file():
-        raise ReadonlyReviewError("readonly_review_missing_output_file")
-    return output_path.read_text(encoding="utf-8", errors="replace")
+    if max_transient_retries is None:
+        raw_env_retries = (os.environ.get("KAPI_REVIEW_MAX_RETRIES") or "").strip()
+        try:
+            eff_retries = max(0, min(2, int(raw_env_retries))) if raw_env_retries else 1
+        except ValueError:
+            eff_retries = 1
+    else:
+        eff_retries = max(0, min(2, int(max_transient_retries)))
+
+    deadline = time.monotonic() + max(1, int(timeout_sec))
+    last_err: ReadonlyReviewError | None = None
+    for attempt in range(eff_retries + 1):
+        rem_sec = int(deadline - time.monotonic())
+        if attempt > 0:
+            # Never exceed the caller's overall timeout budget (and never retry a full rc=124 timeout)
+            if rem_sec < 15:
+                break
+            output_path.unlink(missing_ok=True)
+            events_path.unlink(missing_ok=True)
+            if empirical_scratch is not None and empirical_scratch.is_dir() and not empirical_scratch.is_symlink():
+                for child in list(empirical_scratch.iterdir()):
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+            if retry_backoff_sec > 0:
+                sleep_s = min(float(retry_backoff_sec), max(0.0, deadline - time.monotonic() - 10.0))
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+            rem_sec = max(1, int(deadline - time.monotonic()))
+        else:
+            rem_sec = max(1, int(timeout_sec))
+
+        inputs = _engines.ReviewRunInputs(
+            repo_root=primary_checkout,
+            schema_path=schema_path,
+            focus_text=prompt,
+            review_out=output_path,
+            events_out=events_path,
+            timeout_sec=rem_sec,
+            portable_timeout=pt,
+            extra_dirs=extra_checkouts,
+            readonly=True,
+            empirical_scratch=empirical_scratch,
+            readonly_runtime=readonly_runtime,
+        )
+        rc = engine.run(inputs)
+        if rc == 0:
+            if not output_path.is_file():
+                raise ReadonlyReviewError("readonly_review_missing_output_file", infra_blocked=True)
+            return output_path.read_text(encoding="utf-8", errors="replace")
+        events_text = events_path.read_text(encoding="utf-8", errors="replace") if events_path.is_file() else ""
+        is_transient, clean_err = _extract_engine_error_summary(events_text, rc)
+        last_err = ReadonlyReviewError(clean_err, infra_blocked=True, retryable=is_transient)
+        # Hard timeout (rc=124) already spent the timeout budget — fail cleanly instead of doubling wall-clock
+        if rc == 124 or not is_transient or attempt >= eff_retries:
+            raise last_err
+    assert last_err is not None
+    raise last_err
 
 
 def run_readonly_review(
@@ -820,6 +969,7 @@ def run_readonly_review(
     focus_checklist: str = "",
     probe_results: dict[str, dict[str, Any]] | None = None,
     require_corroboration_for_high: bool = False,
+    max_transient_retries: int | None = None,
 ) -> ReadonlyReviewResult:
     """Mount 1..N clean detached candidate checkouts read-only and run cross-vendor review."""
     t0 = time.monotonic()
@@ -1003,6 +1153,7 @@ def run_readonly_review(
                     empirical_scratch=lens_scratch,
                     reasoning_effort=eff_effort,
                     readonly_runtime=runtime_info,
+                    max_transient_retries=max_transient_retries,
                 )
 
             if len(lenses) == 1:
@@ -1084,7 +1235,7 @@ def run_readonly_review(
                 try:
                     jsonschema.validate(parsed, READONLY_REVIEW_SCHEMA)
                 except jsonschema.ValidationError as exc:
-                    raise ReadonlyReviewError(f"readonly_review_schema_invalid:{exc.message}") from exc
+                    raise ReadonlyReviewError(f"readonly_review_schema_invalid:{exc.message}", infra_blocked=True) from exc
                 lv_raw = str(parsed["verdict"]).lower()
                 if lv_raw == "reject":
                     any_raw_reject = True

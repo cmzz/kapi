@@ -365,6 +365,9 @@ def run_convergence(
             if gres.get("passed"):
                 converged = True
                 break
+            if gres.get("infra_blocked") or str(gres.get("rejection_reason") or "").startswith("gate_review_failed:"):
+                escalation_reason = str(gres.get("rejection_reason") or "gate_infra_blocked")
+                break
             if rnd >= rounds_cap:
                 escalation_reason = "max_convergence_rounds_reached"
                 break

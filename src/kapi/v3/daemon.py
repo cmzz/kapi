@@ -3398,6 +3398,7 @@ def _run_independent_evidence_review(
                         timeout_sec=ro_timeout,
                         scenario_ids=list(contract_obj.get("scenario_ids") or []),
                         remediation_context=_rem_ctx,
+                        max_transient_retries=0,
                     )
                     # Conservative reservation settlement for opaque CLI reviews (never fake $0.00 reported)
                     aux_actual_usd = None

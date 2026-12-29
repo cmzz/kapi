@@ -249,7 +249,8 @@ def discover_local_stores(
     registry_path: Path | None = None,
     v3_root: Path | None = None,
     include_v3_scan: bool = True,
-    read_only: bool = False,
+    read_only: bool = True,
+    errors_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge explicit `hub.toml` entries with non-ephemeral `~/.kapi/v3/*/kapi-v3.db` stores."""
     target = Path(registry_path).expanduser() if registry_path is not None else DEFAULT_HUB_REGISTRY_PATH
@@ -293,7 +294,9 @@ def discover_local_stores(
                     continue
                 try:
                     goals = KapiStore(db_resolved, read_only=read_only).list_goals()
-                except Exception:
+                except Exception as exc:
+                    if errors_out is not None:
+                        errors_out.append(_oracle._redact(f"{child.name}/{db_resolved.name}: {exc}")[:160])
                     continue
                 if not goals:
                     continue
@@ -591,7 +594,14 @@ def _project_store_inbox(
         snap = store.get_budget_snapshot(gid)
         pending_aprs = store.list_approvals(gid, status="pending")
         tasks = store.list_tasks(gid)
-        latest_cp = (store.get_latest_checkpoint(gid) if hasattr(store, "get_latest_checkpoint") else (store.list_checkpoints(gid)[-1] if store.list_checkpoints(gid) else None))
+        try:
+            latest_cp = (
+                store.get_latest_checkpoint(gid)
+                if hasattr(store, "get_latest_checkpoint")
+                else (store.list_checkpoints(gid)[-1] if store.list_checkpoints(gid) else None)
+            )
+        except Exception:
+            latest_cp = None
         repo_root_str = str(g.get("repo_root") or "")
         label = (store_label or (Path(repo_root_str).name if repo_root_str else "") or Path(store.db_path).parent.name or sid)
         spend_summary = f"${snap.total_used_usd:.2f} / ${snap.total_budget_usd:.2f}"
@@ -844,7 +854,7 @@ def collect_inbox(
     remote_timeout_sec: float = 8.0,
     transport_factory: Callable[..., Any] | None = None,
     goal_id: str | None = None,
-    read_only: bool = False,
+    read_only: bool = True,
 ) -> dict[str, Any]:
     """Scan local stores and optionally remote nodes into a prioritized Attention Inbox."""
     items: list[dict[str, Any]] = []
@@ -854,6 +864,8 @@ def collect_inbox(
 
     store_specs: list[dict[str, Any]] = []
     seen_dbs: set[str] = set()
+    local_scanned = 0
+    local_errors: list[str] = []
     if local_stores is not None:
         for p in local_stores:
             db_p = Path(p).expanduser().resolve()
@@ -864,15 +876,17 @@ def collect_inbox(
             if db_p.is_file():
                 store_specs.append({"store_id": _store_id_for_path(db_p), "db_path": key, "label": db_p.parent.name})
     else:
-        for entry in discover_local_stores(registry_path=registry_path, include_v3_scan=True, read_only=read_only):
+        for entry in discover_local_stores(
+            registry_path=registry_path,
+            include_v3_scan=True,
+            read_only=read_only,
+            errors_out=local_errors,
+        ):
             key = str(Path(entry["db_path"]).expanduser().resolve())
             if key in seen_dbs or not entry.get("exists"):
                 continue
             seen_dbs.add(key)
             store_specs.append(entry)
-
-    local_scanned = 0
-    local_errors: list[str] = []
     for spec in store_specs:
         db_p = Path(spec["db_path"])
         try:
@@ -1031,7 +1045,7 @@ def _resolve_local_db_for_goal(
         owning: list[Path] = []
         for cand in store_matches:
             try:
-                KapiStore(cand).get_goal(goal_id)
+                KapiStore(cand, read_only=True).get_goal(goal_id)
                 owning.append(cand)
             except Exception:
                 continue
@@ -1044,7 +1058,7 @@ def _resolve_local_db_for_goal(
     owning_all: list[Path] = []
     for cand in candidates:
         try:
-            KapiStore(cand).get_goal(goal_id)
+            KapiStore(cand, read_only=True).get_goal(goal_id)
             owning_all.append(cand)
         except NotFoundError:
             continue
@@ -1218,7 +1232,7 @@ def execute_hub_decision(
             replay_out["command_digest"] = command_digest
             return replay_out
 
-        ro_store = KapiStore(resolved_db)
+        ro_store = KapiStore(resolved_db, read_only=True)
         goal = ro_store.get_goal(clean_goal_id)
 
         # Durable SQLite-transactional idempotency lookup (database-wide across goals & approvals;
@@ -1528,7 +1542,7 @@ def make_hub_server(
                         registry_path=registry_path,
                         allowed_dbs=allowed_dbs,
                     )
-                    st = KapiStore(resolved_db)
+                    st = KapiStore(resolved_db, read_only=True)
                     g = st.get_goal(wb_goal_id)
                     tasks = st.list_tasks(wb_goal_id)
                     aprs = st.list_approvals(wb_goal_id, status="pending")
