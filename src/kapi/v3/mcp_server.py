@@ -208,6 +208,24 @@ GATE_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "kapi_project_pulse",
+        "description": (
+            "Return a fast, strictly read-only, 0-LLM-token live project pulse across all sibling git worktrees "
+            "(base branch freshness vs origin, active worktrees, unmerged branches, OpenSpec changes, and recent gate receipts)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_root": {"type": "string"},
+                "base_branch": {"type": "string"},
+                "days": {"type": "integer", "minimum": 1, "default": 7},
+                "max_branches": {"type": "integer", "minimum": 1, "default": 12},
+                "format": {"type": "string", "enum": ["json", "markdown"], "default": "json"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 MAX_OPEN_ADVISORIES_PER_GOAL = 50
 
@@ -926,6 +944,28 @@ def _tool_gate_status(arguments: dict[str, Any]) -> dict[str, Any]:
     return _tool_json_result(res, is_error=False)
 
 
+def _tool_project_pulse(arguments: dict[str, Any]) -> dict[str, Any]:
+    from . import lifecycle as _lifecycle
+
+    _check_extra_keys(arguments, {"repo_root", "base_branch", "days", "max_branches", "format"})
+    repo_raw = _optional_str(arguments, "repo_root") or str(Path.cwd())
+    fmt = (_optional_str(arguments, "format") or "json").lower()
+    if fmt not in ("json", "markdown"):
+        raise _InvalidParamsError("argument 'format' must be 'json' or 'markdown'")
+    try:
+        pulse = _lifecycle.build_project_pulse(
+            Path(repo_raw).expanduser().resolve(),
+            base_branch=_optional_str(arguments, "base_branch"),
+            days=_optional_pos_int(arguments, "days") or 7,
+            max_branches=_optional_pos_int(arguments, "max_branches") or 12,
+        )
+    except ValueError as exc:
+        return _tool_json_result({"ok": False, "error": str(exc)}, is_error=True)
+    if fmt == "markdown":
+        return _tool_text_result(_lifecycle.format_pulse_markdown(pulse), is_error=False)
+    return _tool_json_result(pulse, is_error=False)
+
+
 def handle_jsonrpc_message(
     msg: dict[str, Any],
     *,
@@ -973,7 +1013,7 @@ def handle_jsonrpc_message(
         mode_desc = "Ultra-thin Kapi read/propose MCP bridge (5 tools). "
     if include_gate:
         if readonly or advisor:
-            active_tools.extend([t for t in GATE_TOOLS if t["name"] == "kapi_gate_status"])
+            active_tools.extend([t for t in GATE_TOOLS if t["name"] in ("kapi_gate_status", "kapi_project_pulse")])
         else:
             active_tools.extend(GATE_TOOLS)
     active_names = frozenset(t["name"] for t in active_tools)
@@ -1074,6 +1114,8 @@ def handle_jsonrpc_message(
                 res = _tool_gate_run(arguments)
             elif tool_name == "kapi_gate_status":
                 res = _tool_gate_status(arguments)
+            elif tool_name == "kapi_project_pulse":
+                res = _tool_project_pulse(arguments)
             else:  # pragma: no cover - guarded by active_names
                 return _jsonrpc_error(req_id, _ERR_METHOD_NOT_FOUND, f"tool_not_found_or_forbidden: {tool_name}")
         except _InvalidParamsError as exc:

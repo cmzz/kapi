@@ -140,6 +140,14 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
         "remediation_round", "blocking_count", "deferred_count", "duration_ms",
         "oracle_duration_ms", "review_duration_ms", "rejection_reason", "verifier_profile",
     }),
+    # Branch & Worktree Lifecycle（kapi start / kapi land）：新开拉最新与合并清场闭环事件
+    "workspace.started": frozenset({
+        "proj_key", "canonical_proj_key", "branch", "base_branch", "base_updated", "worktree_name",
+    }),
+    "workspace.landed": frozenset({
+        "proj_key", "canonical_proj_key", "branch", "base_branch", "strategy",
+        "already_merged", "worktree_removed", "branch_deleted", "pushed", "gate_verified",
+    }),
 }
 
 # token 估算系数：bytes / 4 ≈ tokens（OpenAI/Anthropic tokenizer 在中英混合文本上的中位数）。

@@ -2,15 +2,15 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v3.1
+# Kapi v3.2
 
-**零信任验证与收敛内核 —— 快到连热会话里的 AI Agent 都会第一时间主动调用。**
+**零信任验证、收敛与分支全生命周期内核 —— 从最新基线开工、0-Token 防失忆态势感知到验收合入清理一气呵成。**
 
-Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收敛内核**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层提供：**Oracle 与跨厂商审稿默认双路并行（墙钟耗时砍半）**、`--format markdown` 直读报告、`--review-only` + `--focus` 定向快审、开箱即用的 `kapi converge --fixer codex|claude|agy` 内置预设、0-Token 攻击面调用图（`impact_map`）、风险分级跨模型异构面板与 `E0–E4` 证据裁决器，以及缺陷自动棘轮化复利飞轮（`kapi checks draft`）。
+Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收敛内核**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层打通全生命周期闭环：**0-Token 跨 worktree 态势感知卡（`kapi pulse` / MCP `kapi_project_pulse`）**、**开工前自动拉最新基线（`kapi start <branch>`）**、**Oracle 与跨厂商审稿默认双路并行（`kapi gate` 墙钟耗时砍半、`E0–E4` 异构评审面板）**、**Fail-Closed 验收收口（`kapi land` 校验全区间最新 Gate 回执 → 同步基线 → 安全合入 → 自动清理 worktree 与分支，绝不默认 push）**，以及缺陷自动棘轮化复利飞轮（`kapi checks draft`）。
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.1.2"><img src="https://img.shields.io/badge/version-3.1.2-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/version-3.2.0-2563eb" alt="Version"></a>
   <a href="#v30-零信任验证与收敛内核五大支柱"><img src="https://img.shields.io/badge/验证内核-E0--E4%20异构面板-dc2626" alt="E0-E4 异构面板"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
@@ -99,12 +99,15 @@ Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收�
 
 ### 四种实战配合方式
 
-1. **配合方式 A · 一键零信任快车道（`kapi gate`，适合 `< 30 min` 单会话日常需求，零冷启动税）**
-   在原生热会话里 100% 满速写完并提交，收口时**一步 `kapi gate`** 完成零信任验收：
+1. **配合方式 A · 全生命周期零信任快车道（`kapi pulse` → `kapi start` → `kapi gate` → `kapi land`，适合 `< 30 min` 日常需求，零跨会话失忆、零孤儿 worktree）**
+   开干前 0-Token 看清全部 sibling worktree 与未合入分支、自动拉最新上游基线开工、热会话满速写完后一步零信任验收、验收通过后一键合入并清理 worktree 与分支：
    ```bash
-   kapi gate --auto-deps --review codex --author-vendor google
+   kapi pulse --format markdown                                 # 0-Token 态势卡：基线落后数、全部 worktree、未合并分支与近期 Gate 回执
+   kapi start feat/my-feature                                   # fetch + --ff-only 更新基线 + 创建隔离 sibling worktree
+   kapi gate --auto-deps --review codex --author-vendor google  # 干净检出 Oracle + 防篡改 + 跨厂商异构审稿
+   kapi land                                                    # 验明全区间最新 Gate 回执 → 同步基线 → 安全合入 → 清理 worktree 与分支（需推远端才加 --push）
    ```
-   脏工作区、基线等于 HEAD、仓库 hooks、篡改 `.kapi/verify.toml` 或 `.kapi/v3-router.toml`、删弱测试（`Kapi-Test-Refactor:` 零自动豁免）全部 Fail-Closed 拦截；在全新隔离检出跑全量 `final` 验收（可选 CoW 依赖缓存与 OS-readonly 异源复审），用完自动清理零残留 worktree。
+   脏/分叉基线、缩窄 `--base` 或被新失败覆盖的旧回执、残留合并状态、含 `.env` 等被忽略用户文件的 worktree、合并冲突全部 Fail-Closed 保护，绝不静默丢代码或自动 push。
 2. **配合方式 B · 控制反转（`kapi task`，适合 Antigravity / Claude Code / Codex 会话内多路并行）**
    用 `kapi goal from-spec --change <id> --batch-by-section --auto-deps --yes` 将同章节紧耦合步骤合并为热会话大任务，并利用两级分层 Oracle（`tier = "stage"` vs `tier = "final"`）跳过中间提交的重型 E2E：
    - `kapi task next`：查看当前 DAG 就绪且写范围不相交的任务；

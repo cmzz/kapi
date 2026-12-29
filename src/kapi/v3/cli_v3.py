@@ -149,6 +149,11 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gfs.add_argument("--nodes-file", default=None, help="Override ~/.kapi/nodes.toml path")
     p_gfs.add_argument("--receipts-file", default=None, help="Override ~/.kapi/remote-receipts.json path")
     p_gfs.add_argument("--submission-id", default=None, help="Explicit idempotency submission_id for remote replay safety")
+    p_gfs.add_argument(
+        "--sync-base",
+        action="store_true",
+        help="Fetch origin and fast-forward local base branch (--ff-only) before compiling contract",
+    )
     p_gfs.add_argument("--yes", action="store_true", help="Confirm preview and atomically create + import DAG + start goal")
     p_gfs.add_argument("--run", action="store_true", help="Also run one daemon tick immediately after launch (implies --yes)")
     p_gfs.set_defaults(handler=cmd_goal_from_spec, _cmd_path="goal from-spec")
@@ -856,8 +861,43 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_mcp.add_argument("--readonly", action="store_true", help="Strict zero-write read-only MCP mode (lists advisories only; forbids all SQLite writes)")
     p_mcp.add_argument("--advisor", action="store_true", help="Scoped Layer-5 advisor MCP mode (read + kapi_goal_advise write with pinned source; forbids kapi_task_submit)")
     p_mcp.add_argument("--advisor-source", default=None, help="Pinned advisory source identity in --advisor mode (default: advisor-mcp)")
-    p_mcp.add_argument("--gate", action="store_true", help="Opt-in expose `kapi_gate_run` and `kapi_gate_status` MCP tools (default server stays at 5 core tools)")
+    p_mcp.add_argument("--gate", action="store_true", help="Opt-in expose `kapi_gate_run`, `kapi_gate_status`, and `kapi_project_pulse` MCP tools (default server stays at 5 core tools)")
     p_mcp.set_defaults(handler=cmd_mcp, _cmd_path="mcp")
+
+    # ===== pulse (0-Token Live Project Situational Awareness Card, v3.2.0) =====
+    p_pulse = sub.add_parser("pulse", help="Read-only 0-token live project pulse (base freshness, sibling worktrees, unmerged branches, OpenSpec changes, recent gate receipts)")
+    p_pulse.add_argument("--repo", default=".", help="Repository or worktree path (default: cwd)")
+    p_pulse.add_argument("--base", dest="base_branch", default=None, help="Override base branch name (default: auto-detect origin/HEAD or main/master)")
+    p_pulse.add_argument("--days", type=int, default=7, help="Lookback window in days for recent gate receipts (default: 7)")
+    p_pulse.add_argument("--max-branches", dest="max_branches", type=int, default=12, help="Max recent local branches to list (default: 12)")
+    p_pulse.add_argument("--format", dest="output_format", choices=["json", "markdown"], default="json", help="Output format (default: json)")
+    p_pulse.set_defaults(handler=cmd_pulse, _cmd_path="pulse")
+
+    # ===== start (Fresh-Base Sync + Isolated Worktree Creation, v3.2.0) =====
+    p_ws_start = sub.add_parser("start", help="Fetch & fast-forward base branch (--ff-only), then create an isolated sibling worktree + branch rooted on latest base")
+    p_ws_start.add_argument("branch", help="New feature/fix branch name to create")
+    p_ws_start.add_argument("--repo", default=".", help="Repository or worktree path (default: cwd)")
+    p_ws_start.add_argument("--base", dest="base_branch", default=None, help="Override base branch name (default: auto-detect)")
+    p_ws_start.add_argument("--path", dest="worktree_path", default=None, help="Explicit worktree directory path (default: sibling <repo>-<branch-slug>)")
+    p_ws_start.add_argument("--no-fetch", dest="no_fetch", action="store_true", help="Skip `git fetch --prune origin` (offline mode)")
+    p_ws_start.add_argument("--no-pull-base", dest="no_pull_base", action="store_true", help="Skip updating local base branch before branching")
+    p_ws_start.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview branch/worktree plan and pulse without mutating git state")
+    p_ws_start.add_argument("--format", dest="output_format", choices=["json", "markdown"], default="json", help="Output format (default: json)")
+    p_ws_start.set_defaults(handler=cmd_start, _cmd_path="start")
+
+    # ===== land (Gate-Verified Merge, Base Sync & Worktree/Branch Cleanup, v3.2.0) =====
+    p_land = sub.add_parser("land", help="Land a gate-verified branch into base: sync base (--ff-only), merge safely, remove secondary worktree, and delete merged branch")
+    p_land.add_argument("--repo", default=".", help="Repository or worktree path (default: cwd)")
+    p_land.add_argument("--branch", dest="target_branch", default=None, help="Target branch to land (default: current checked-out branch)")
+    p_land.add_argument("--base", dest="base_branch", default=None, help="Target base branch (default: auto-detect main/master)")
+    p_land.add_argument("--strategy", choices=["auto", "ff-only", "merge", "squash"], default="auto", help="Merge strategy (default: auto -> ff-only else --no-ff)")
+    p_land.add_argument("--no-fetch", dest="no_fetch", action="store_true", help="Skip `git fetch --prune origin` (offline mode)")
+    p_land.add_argument("--skip-gate-check", dest="skip_gate_check", action="store_true", help="Explicitly bypass passing merge_eligible `kapi gate` receipt check")
+    p_land.add_argument("--keep-worktree", dest="keep_worktree", action="store_true", help="Keep secondary worktree directory after landing")
+    p_land.add_argument("--keep-branch", dest="keep_branch", action="store_true", help="Keep local feature branch ref after landing")
+    p_land.add_argument("--push", action="store_true", help="Push updated base branch to origin after landing (OFF by default)")
+    p_land.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview landing eligibility and cleanup plan without mutating git state")
+    p_land.set_defaults(handler=cmd_land, _cmd_path="land")
 
 
 # ============================================================
@@ -1042,6 +1082,7 @@ def cmd_goal_from_spec(args: argparse.Namespace) -> None:
             section_barriers=not bool(getattr(args, "no_section_barriers", False)),
             batch_by_section=bool(getattr(args, "batch_by_section", False)),
             auto_deps=bool(getattr(args, "auto_deps", False)),
+            sync_base=bool(getattr(args, "sync_base", False)),
         )
         if not result.get("ok"):
             _io.emit(result)
@@ -2663,3 +2704,74 @@ def cmd_mcp(args: argparse.Namespace) -> None:
     )
     if rc:
         raise SystemExit(rc)
+
+
+def cmd_pulse(args: argparse.Namespace) -> None:
+    from . import lifecycle as _lifecycle
+
+    try:
+        res = _lifecycle.build_project_pulse(
+            args.repo,
+            base_branch=getattr(args, "base_branch", None),
+            days=int(getattr(args, "days", 7) or 7),
+            max_branches=int(getattr(args, "max_branches", 12) or 12),
+        )
+        if str(getattr(args, "output_format", "json") or "json") == "markdown":
+            print(_lifecycle.format_pulse_markdown(res), end="")
+        else:
+            _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("pulse_failed", str(exc), exit_code=1)
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    from . import lifecycle as _lifecycle
+
+    try:
+        res = _lifecycle.start_workspace(
+            args.repo,
+            branch_name=args.branch,
+            base_branch=getattr(args, "base_branch", None),
+            worktree_path=getattr(args, "worktree_path", None),
+            fetch=not bool(getattr(args, "no_fetch", False)),
+            pull_base=not bool(getattr(args, "no_pull_base", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if str(getattr(args, "output_format", "json") or "json") == "markdown":
+            sync = res.get("sync") or {}
+            sync_tag = "updated" if sync.get("base_updated") else "up-to-date"
+            print(
+                f"# Kapi Start — `{res['branch']}`\n\n"
+                f"- **Worktree**: `{res['worktree_path']}`\n"
+                f"- **Base**: `{res['base_branch']}` @ `{str(res.get('base_sha') or '')[:12]}` ({sync_tag})\n"
+                f"- **Dry Run**: `{str(bool(res.get('dry_run'))).lower()}`\n\n"
+                + _lifecycle.format_pulse_markdown(res["pulse"]),
+                end="",
+            )
+        else:
+            _io.emit(res)
+    except Exception as exc:
+        _io.emit_error("start_failed", str(exc), exit_code=1)
+
+
+def cmd_land(args: argparse.Namespace) -> None:
+    from . import lifecycle as _lifecycle
+
+    try:
+        res = _lifecycle.land_branch(
+            args.repo,
+            target_branch=getattr(args, "target_branch", None),
+            base_branch=getattr(args, "base_branch", None),
+            strategy=str(getattr(args, "strategy", "auto") or "auto"),
+            fetch=not bool(getattr(args, "no_fetch", False)),
+            require_gate=not bool(getattr(args, "skip_gate_check", False)),
+            cleanup_worktree=not bool(getattr(args, "keep_worktree", False)),
+            delete_branch=not bool(getattr(args, "keep_branch", False)),
+            push=bool(getattr(args, "push", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        _io.emit(res)
+        if not res.get("ok"):
+            sys.exit(1)
+    except Exception as exc:
+        _io.emit_error("land_failed", str(exc), exit_code=1)

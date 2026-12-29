@@ -1143,6 +1143,25 @@ def run_gate(
                     else "none"
                 )
             )
+            base_behind_remote = 0
+            try:
+                from . import lifecycle as _lifecycle
+
+                bname_chk: str | None = None
+                if base_ref and base_ref.strip():
+                    cand_b = base_ref.strip()
+                    if not cand_b.startswith("-"):
+                        rc_lb, _, _ = _git_out(repo, ["show-ref", "--verify", f"refs/heads/{cand_b}"])
+                        if rc_lb == 0:
+                            bname_chk = cand_b
+                else:
+                    bname_chk = _lifecycle._detect_base_branch(repo, allow_head_fallback=False)
+                if bname_chk:
+                    fresh_chk = _lifecycle._branch_behind_ahead(repo, bname_chk)
+                    base_behind_remote = int(fresh_chk.get("behind") or 0)
+            except Exception:
+                base_behind_remote = 0
+
             result: dict[str, Any] = {
                 "ok": passed,
                 "passed": passed,
@@ -1151,6 +1170,7 @@ def run_gate(
                 "parallel_review": bool(did_parallel_review),
                 "merge_eligible": bool(passed and not is_advisory),
                 **({"advisory_only": True} if is_advisory else {}),
+                **({"base_behind_remote": base_behind_remote} if base_behind_remote > 0 else {}),
                 "infra_blocked": bool(oracle_res.get("infra_blocked")) or bool((review_out or {}).get("infra_blocked")),
                 "base_sha": base_sha,
                 "head_sha": head_sha,

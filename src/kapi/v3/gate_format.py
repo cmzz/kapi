@@ -56,6 +56,10 @@ def format_gate_markdown(result: dict[str, Any]) -> str:
         + (f" | **Session**: `{sid}`" if sid else "")
         + (f" | **Digest**: `{digest}`" if digest else ""),
     ]
+    if int(result.get("base_behind_remote") or 0) > 0:
+        lines.append(
+            f"- **Base Freshness Warning**: local base branch is `{int(result['base_behind_remote'])}` commit(s) behind remote; run `kapi land` or pull latest before merging."
+        )
     if result.get("remediation_aware"):
         rem_round = int(result.get("remediation_round") or 0)
         rev_val = result.get("review")

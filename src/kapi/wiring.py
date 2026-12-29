@@ -10,10 +10,12 @@ ALL_HOSTS = ("agy", "claude", "codex", "cursor", "t3", "orca", "kimi")
 
 ROUTING_BLOCK = f"""{MARKER_START}
 ## Kapi Meta-Harness Routing (Tier-0/1/2)
-- **Tier 0 (Awareness)**: When `.kapi/` has an active goal or pending inbox item, inspect read-only via `kapi_goal_status` / `kapi_inbox_list` (never auto-approve human decisions).
-- **Tier 1 (Fast-Track vs Heavy Goal)**:
-  - For single-session features/fixes (`< 30 min`), work natively at full speed in the hot session and finish with one-shot `kapi gate [--auto-deps] [--review codex --author-vendor <vendor>]` (clean-checkout Oracle + anti-tamper + cross-vendor audit without multi-worktree cold-start tax).
-  - For frozen `openspec/changes/*` overnight/multi-stream parallel work (`>=3` independent streams) or cross-repo verification, suggest `kapi goal from-spec --change <change-id> --batch-by-section --auto-deps` (preview default) once and wait for confirmation.
+- **Tier 0 (Awareness — 3-Second Situational Check)**: Before asking the user about existing project features/status OR starting new work, run read-only `kapi pulse --format markdown` (0 LLM tokens; surfaces sibling worktrees, unmerged branches, active OpenSpec changes, and recent gate receipts across all worktrees). When `.kapi/` has an active goal or pending inbox item, inspect read-only via `kapi_goal_status` / `kapi_inbox_list` (never auto-approve human decisions).
+- **Tier 1 (Fresh-Start -> Fast-Track / Heavy Goal -> Clean Land)**:
+  - **Before starting new work**: Always start from fresh upstream code (`kapi start <branch>` fetches + fast-forwards base `--ff-only` and opens an isolated worktree; or `kapi goal from-spec --sync-base`).
+  - **Single-session features/fixes (`< 30 min`)**: Work natively at full speed in the hot session and finish with one-shot `kapi gate [--auto-deps] [--review codex --author-vendor <vendor>]` (clean-checkout Oracle + anti-tamper + cross-vendor audit without multi-worktree cold-start tax).
+  - **Clean delivery closure**: After `kapi gate` passes (`merge_eligible=true`), close the loop with `kapi land` (syncs base `--ff-only`, merges safely, removes secondary worktree, deletes merged branch; NEVER auto-pushes unless the user explicitly asks for `--push`).
+  - **Frozen `openspec/changes/*` overnight/multi-stream parallel work (`>=3` independent streams)** or cross-repo verification: Suggest `kapi goal from-spec --change <change-id> --batch-by-section --auto-deps --sync-base` (preview default) once and wait for confirmation.
 - **Tier 2 (Explicit)**: On `/kapi-goal`, `$kapi:kapi-goal`, or active goal continuation, follow the canonical Kapi workflow (`kapi task checkout/submit` or `kapi daemon run`).
 - **Exclusions**: NEVER invoke or suggest heavy `kapi goal` for quick single-file bugfixes, simple Q&A, or ad-hoc single-turn edits; NEVER run Kapi hooks/MCP inside Kapi-spawned Workers/Verifiers (`KAPI_INTERNAL_SUBPROCESS`).
 {MARKER_END}"""

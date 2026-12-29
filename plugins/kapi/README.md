@@ -1,4 +1,4 @@
-# Kapi Host Plugin (`v3.1.2`)
+# Kapi Host Plugin (`v3.2.0`)
 
 One plugin bundle supporting **Claude Code**, **Codex**, **Antigravity**, and **Kimi Code** — all sharing the same `kapi` CLI and SQLite goal store.
 

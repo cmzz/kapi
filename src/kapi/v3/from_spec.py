@@ -660,6 +660,7 @@ def launch_from_spec(
     section_barriers: bool = True,
     batch_by_section: bool = False,
     auto_deps: bool = False,
+    sync_base: bool = False,
 ) -> dict[str, Any]:
     """Preview (default) or atomically launch (`yes=True`) a durable Goal from an OpenSpec change."""
     if not isinstance(change, str) or not contracts._NAME.fullmatch(change) or ".." in change:
@@ -676,14 +677,28 @@ def launch_from_spec(
     eff_branch = (base_ref or "").strip() or base_branch or _detect_current_branch(root)
     explicit_ref = bool((base_ref or "").strip() or (base_branch and base_branch.startswith("refs/")))
 
+    base_sync_info: dict[str, Any] | None = None
+    if sync_base:
+        if explicit_ref:
+            raise ValueError(f"from_spec_sync_base_incompatible_with_explicit_ref:{eff_branch}")
+        from . import lifecycle as _lifecycle
+
+        topo = _lifecycle._resolve_repo_topology(root)
+        base_sync_info = _lifecycle._sync_base_branch_ff_only(topo["main_wt"], topo["worktrees"], eff_branch, fetch=True)
+
     with ExitStack() as stack:
         inspect_root = root
         compile_base = eff_branch
         change_dir = root / "openspec" / "changes" / change
-        if explicit_ref or not change_dir.is_dir():
-            target_sha = _resolve_commit_sha(root, eff_branch)
+        force_synced_checkout = bool(sync_base and base_sync_info is not None)
+        if explicit_ref or force_synced_checkout or not change_dir.is_dir():
+            target_sha = (
+                str(base_sync_info["after_sha"])
+                if (force_synced_checkout and base_sync_info and base_sync_info.get("after_sha"))
+                else _resolve_commit_sha(root, eff_branch)
+            )
             head_sha = _resolve_commit_sha(root, "HEAD")
-            if target_sha and (not change_dir.is_dir() or (explicit_ref and target_sha != head_sha)):
+            if target_sha and (not change_dir.is_dir() or ((explicit_ref or force_synced_checkout) and target_sha != head_sha)):
                 tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kapi-from-spec-ref-"))).resolve()
                 clean = tmp_dir / "repo"
                 clone_proc = subprocess.run(
@@ -702,6 +717,10 @@ def launch_from_spec(
                     if co_proc.returncode == 0:
                         inspect_root = clean
                         compile_base = target_sha
+                    elif explicit_ref or force_synced_checkout:
+                        raise RuntimeError(f"from_spec_ref_checkout_failed:{target_sha[:12]}")
+                elif explicit_ref or force_synced_checkout:
+                    raise RuntimeError(f"from_spec_ref_clone_failed:{target_sha[:12]}")
 
         change_dir = inspect_root / "openspec" / "changes" / change
         if not change_dir.is_dir():
@@ -839,6 +858,28 @@ def launch_from_spec(
         parallelism=parallelism,
         verify_commands=verify_cmd_list,
     )
+    if not explicit_ref:
+        try:
+            from . import lifecycle as _lifecycle
+
+            fresh = _lifecycle._branch_behind_ahead(root, eff_branch)
+            if int(fresh.get("behind") or 0) > 0:
+                warnings.append(
+                    {
+                        "code": "base_branch_behind_remote",
+                        "severity": "warning",
+                        "base_branch": eff_branch,
+                        "behind_commits": int(fresh["behind"]),
+                        "remote_ref": fresh.get("remote_ref"),
+                        "message": (
+                            f"Local base branch `{eff_branch}` is {int(fresh['behind'])} commit(s) behind "
+                            f"`{fresh.get('remote_ref')}`."
+                        ),
+                        "hint": "Re-run with `--sync-base` (or `git pull --ff-only`) to start from latest upstream code.",
+                    }
+                )
+        except Exception:
+            pass
 
     preview = {
         "change": change,
@@ -873,6 +914,7 @@ def launch_from_spec(
         ],
         "contract_digest": contract["contract_digest"],
         "preflight": preflight,
+        **({"base_sync": base_sync_info} if base_sync_info is not None else {}),
     }
 
     if not yes:
