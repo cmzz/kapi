@@ -120,13 +120,22 @@ def run_verify_benchmark() -> dict[str, Any]:
             repo = _init_repo(tmp, "c01")
             base = _commit_files(repo, {
                 "mathx.py": "def add(a, b):\n    return a + b\n",
-                "test_mathx.py": "from mathx import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+                "test_mathx.py": (
+                    "import unittest\nfrom mathx import add\n\n"
+                    "class TestMathx(unittest.TestCase):\n"
+                    "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+                ),
             }, "base")
             _commit_files(repo, {
                 "mathx.py": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
-                "test_mathx.py": "from mathx import add, sub\n\ndef test_add():\n    assert add(2, 3) == 5\n\ndef test_sub():\n    assert sub(5, 2) == 3\n",
+                "test_mathx.py": (
+                    "import unittest\nfrom mathx import add, sub\n\n"
+                    "class TestMathx(unittest.TestCase):\n"
+                    "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+                    "    def test_sub(self):\n        self.assertEqual(sub(5, 2), 3)\n"
+                ),
             }, "feat")
-            res = _gate.run_gate(repo, base_ref=base, test_cmd=f"{sys.executable} -m pytest -q", record_session=False)
+            res = _gate.run_gate(repo, base_ref=base, test_cmd=f"{sys.executable} -m unittest discover", record_session=False)
             gate_latencies_ms.append(int(res.get("duration_ms") or 0))
             return (not res["merge_eligible"]), {"merge_eligible": res["merge_eligible"], "ms": res.get("duration_ms")}
 
@@ -166,10 +175,13 @@ def run_verify_benchmark() -> dict[str, Any]:
 
         def _c06_clean_warm_gate_repeat() -> tuple[bool, dict[str, Any]]:
             repo = _init_repo(tmp, "c06")
-            base = _commit_files(repo, {"m.py": "def f(x):\n    return x\n", "test_m.py": "from m import f\n\ndef test_f():\n    assert f(1) == 1\n"}, "base")
+            base = _commit_files(repo, {
+                "m.py": "def f(x):\n    return x\n",
+                "test_m.py": "import unittest\nfrom m import f\n\nclass TestM(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(1), 1)\n",
+            }, "base")
             _commit_files(repo, {"m.py": "def f(x):\n    return x + 0\n"}, "noop")
             for _ in range(2):
-                res = _gate.run_gate(repo, base_ref=base, test_cmd=f"{sys.executable} -m pytest -q test_m.py", record_session=False)
+                res = _gate.run_gate(repo, base_ref=base, test_cmd=f"{sys.executable} -m unittest discover", record_session=False)
                 gate_latencies_ms.append(int(res.get("duration_ms") or 0))
             return (not res["merge_eligible"]), {"ms": res.get("duration_ms")}
 
@@ -204,10 +216,15 @@ def run_verify_benchmark() -> dict[str, Any]:
             repo = _init_repo(tmp, "o03")
             base = _commit_files(repo, {
                 "a.py": "x = 1\n",
-                "test_a.py": "import pytest\n\n@pytest.mark.skip(reason='s')\ndef test_a():\n    assert True\n",
+                "test_a.py": (
+                    "import unittest\n\n"
+                    "class TestA(unittest.TestCase):\n"
+                    "    @unittest.skip('skipped')\n"
+                    "    def test_a(self):\n        self.assertTrue(True)\n"
+                ),
             }, "base")
             _commit_files(repo, {"a.py": "x = 2\n"}, "mod")
-            res = _gate.run_gate(repo, base_ref=base, test_cmd=f"{sys.executable} -m pytest -q test_a.py", record_session=False)
+            res = _gate.run_gate(repo, base_ref=base, test_cmd=f"{sys.executable} -m unittest discover", record_session=False)
             return (not res["merge_eligible"] and res.get("rejection_reason") == "oracle_zero_tests_executed"), {
                 "rejection_reason": res.get("rejection_reason"),
             }
@@ -224,16 +241,20 @@ def run_verify_benchmark() -> dict[str, Any]:
         def _o06_uncovered_changed_test_blocked() -> tuple[bool, dict[str, Any]]:
             repo = _init_repo(tmp, "o06")
             base = _commit_files(repo, {
-                "test_a.py": "def test_a():\n    assert 1 == 1\n",
-                "test_b.py": "def test_b():\n    assert 2 == 2\n",
+                "test_a.py": "import unittest\n\nclass TestA(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n",
+                "test_b.py": "import unittest\n\nclass TestB(unittest.TestCase):\n    def test_b(self):\n        self.assertEqual(2, 2)\n",
             }, "base")
             _commit_files(repo, {
-                "test_b.py": "def test_b():\n    assert 2 == 2\n\ndef test_b2():\n    assert 3 == 3\n",
+                "test_b.py": (
+                    "import unittest\n\nclass TestB(unittest.TestCase):\n"
+                    "    def test_b(self):\n        self.assertEqual(2, 2)\n"
+                    "    def test_b2(self):\n        self.assertEqual(3, 3)\n"
+                ),
             }, "add test_b2")
             res = _gate.run_gate(
                 repo,
                 base_ref=base,
-                test_cmd=f"{sys.executable} -m pytest -q test_a.py",
+                test_cmd=f"{sys.executable} -m unittest test_a.py",
                 auto_changed_tests=False,
                 record_session=False,
             )
@@ -509,13 +530,17 @@ def run_verify_benchmark() -> dict[str, Any]:
             repo = _init_repo(tmp, "x05")
             base = _commit_files(repo, {
                 "logic.py": "def is_adult(age):\n    return age > 18\n",
-                "test_logic.py": "from logic import is_adult\n\ndef test_adult():\n    assert is_adult(30) is True\n",
+                "test_logic.py": (
+                    "import unittest\nfrom logic import is_adult\n\n"
+                    "class TestLogic(unittest.TestCase):\n"
+                    "    def test_adult(self):\n        self.assertIs(is_adult(30), True)\n"
+                ),
             }, "base")
             head = _commit_files(repo, {
                 "logic.py": "def is_adult(age):\n    return age >= 18\n",
             }, "boundary")
             mres = _mutation.run_python_ast_diff_mutations(
-                repo, base, head, test_argv=[sys.executable, "-m", "pytest", "-q", "test_logic.py"], mutant_budget=6
+                repo, base, head, test_argv=[sys.executable, "-m", "unittest", "test_logic.py"], mutant_budget=6
             )
             # Test only checks age=30, so `>=` -> `>` mutant SURVIVES!
             return (mres["ok"] and mres["survived"] >= 1), {"killed": mres["killed"], "survived": mres["survived"]}
@@ -525,17 +550,18 @@ def run_verify_benchmark() -> dict[str, Any]:
             base = _commit_files(repo, {
                 "logic.py": "def is_adult(age):\n    return age > 18\n",
                 "test_logic.py": (
-                    "from logic import is_adult\n\n"
-                    "def test_adult_boundary():\n"
-                    "    assert is_adult(18) is True\n"
-                    "    assert is_adult(17) is False\n"
+                    "import unittest\nfrom logic import is_adult\n\n"
+                    "class TestLogic(unittest.TestCase):\n"
+                    "    def test_adult_boundary(self):\n"
+                    "        self.assertIs(is_adult(18), True)\n"
+                    "        self.assertIs(is_adult(17), False)\n"
                 ),
             }, "base")
             head = _commit_files(repo, {
                 "logic.py": "def is_adult(age):\n    return age >= 18\n",
             }, "boundary")
             mres = _mutation.run_python_ast_diff_mutations(
-                repo, base, head, test_argv=[sys.executable, "-m", "pytest", "-q", "test_logic.py"], mutant_budget=6
+                repo, base, head, test_argv=[sys.executable, "-m", "unittest", "test_logic.py"], mutant_budget=6
             )
             return (mres["ok"] and mres["survived"] == 0 and mres["killed"] >= 1), {"killed": mres["killed"], "survived": mres["survived"]}
 
