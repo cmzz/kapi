@@ -117,7 +117,15 @@ def _extract_python_symbols(
             e_ln = int(getattr(node, "end_lineno", s_ln) or s_ln)
             all_top.append((node.name, "function", s_ln, e_ln))
             if _overlaps(s_ln, e_ln, ranges):
-                changed.append({"file": rel_path, "symbol": node.name, "kind": "function", "line": s_ln})
+                changed.append({
+                    "file": rel_path,
+                    "symbol": node.name,
+                    "kind": "function",
+                    "line": s_ln,
+                    "end_line": e_ln,
+                    "resolution": "python_ast",
+                    "confidence": "resolved",
+                })
         elif isinstance(node, ast.ClassDef):
             c_start = int(node.lineno)
             c_end = int(getattr(node, "end_lineno", c_start) or c_start)
@@ -136,28 +144,40 @@ def _extract_python_symbols(
                             "symbol": f"{node.name}.{sub.name}",
                             "kind": "method",
                             "line": ms,
+                            "end_line": me,
+                            "resolution": "python_ast",
+                            "confidence": "resolved",
                         })
             class_methods[node.name] = methods
             if class_hit or _overlaps(c_start, c_end, ranges):
                 changed_classes.add(node.name)
                 if not class_hit:
-                    changed.append({"file": rel_path, "symbol": node.name, "kind": "class", "line": c_start})
+                    changed.append({
+                        "file": rel_path,
+                        "symbol": node.name,
+                        "kind": "class",
+                        "line": c_start,
+                        "end_line": c_end,
+                        "resolution": "python_ast",
+                        "confidence": "resolved",
+                    })
 
     # Siblings: (a) untouched peer classes in the SAME file (e.g. KbListDocsTool -> KbGetOutlineTool!)
     #           (b) untouched peer methods inside changed classes
     changed_sym_names = {c["symbol"] for c in changed}
     if changed_classes:
-        for name, kind, s_ln, _ in all_top:
+        for name, kind, s_ln, e_ln in all_top:
             if kind == "class" and name not in changed_classes:
                 siblings.append({
                     "file": rel_path,
                     "symbol": name,
                     "kind": "sibling_class",
                     "line": s_ln,
+                    "end_line": e_ln,
                     "relation": f"peer_class_of:{','.join(sorted(changed_classes)[:3])}",
                 })
         for cname in sorted(changed_classes):
-            for mname, ms, _ in class_methods.get(cname, ()):
+            for mname, ms, me in class_methods.get(cname, ()):
                 fq = f"{cname}.{mname}"
                 if fq not in changed_sym_names and not mname.startswith("__"):
                     siblings.append({
@@ -165,12 +185,13 @@ def _extract_python_symbols(
                         "symbol": fq,
                         "kind": "sibling_method",
                         "line": ms,
+                        "end_line": me,
                         "relation": f"peer_method_in:{cname}",
                     })
     elif changed:
         # Top-level function changed -> list untouched peer functions in same module with shared prefix
         prefixes = {c["symbol"].split("_", 1)[0] for c in changed if "_" in c["symbol"]}
-        for name, kind, s_ln, _ in all_top:
+        for name, kind, s_ln, e_ln in all_top:
             if kind == "function" and name not in changed_sym_names:
                 if not prefixes or name.split("_", 1)[0] in prefixes:
                     siblings.append({
@@ -178,16 +199,36 @@ def _extract_python_symbols(
                         "symbol": name,
                         "kind": "sibling_function",
                         "line": s_ln,
+                        "end_line": e_ln,
                         "relation": "same_module_peer",
                     })
     return changed, siblings
 
 
+def _find_brace_block_end_line(lines: list[str], start_1based: int, max_line: int) -> int:
+    """Compute brace-balanced block end line for JS/TS/Go/Rust definitions (far more accurate than `start + 80`)."""
+    depth = 0
+    saw_open = False
+    limit = min(len(lines), max_line)
+    for ln_no in range(start_1based, limit + 1):
+        txt = lines[ln_no - 1]
+        for ch in txt:
+            if ch == "{":
+                depth += 1
+                saw_open = True
+            elif ch == "}":
+                depth -= 1
+                if saw_open and depth <= 0:
+                    return ln_no
+    return min(limit, start_1based + 80)
+
+
 def _extract_regex_symbols(
     rel_path: str, source: str, ranges: list[tuple[int, int]], pat: re.Pattern[str]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    src_lines = source.splitlines()
     defs: list[tuple[str, int]] = []
-    for idx, ln in enumerate(source.splitlines(), start=1):
+    for idx, ln in enumerate(src_lines, start=1):
         m = pat.match(ln)
         if m:
             sym = next((g for g in m.groups() if g), "")
@@ -196,12 +237,139 @@ def _extract_regex_symbols(
     changed: list[dict[str, Any]] = []
     siblings: list[dict[str, Any]] = []
     for i, (sym, start) in enumerate(defs):
-        end = (defs[i + 1][1] - 1) if (i + 1 < len(defs)) else (start + 80)
+        next_start = (defs[i + 1][1] - 1) if (i + 1 < len(defs)) else len(src_lines)
+        end = _find_brace_block_end_line(src_lines, start, max(start, next_start))
         if _overlaps(start, end, ranges):
-            changed.append({"file": rel_path, "symbol": sym, "kind": "symbol", "line": start})
+            changed.append({
+                "file": rel_path,
+                "symbol": sym,
+                "kind": "symbol",
+                "line": start,
+                "end_line": end,
+                "resolution": "brace_heuristic",
+                "confidence": "heuristic",
+            })
         else:
-            siblings.append({"file": rel_path, "symbol": sym, "kind": "sibling_symbol", "line": start, "relation": "same_file_peer"})
+            siblings.append({
+                "file": rel_path,
+                "symbol": sym,
+                "kind": "sibling_symbol",
+                "line": start,
+                "end_line": end,
+                "relation": "same_file_peer",
+            })
     return changed, siblings if changed else []
+
+
+def _extract_python_same_file_callers(
+    rel_path: str, source: str, changed_symbols: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Find direct same-file Python AST calls to changed symbols (with import/alias tracking)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    targets: dict[str, tuple[str, int, int]] = {}
+    for s in changed_symbols:
+        if s.get("file") != rel_path:
+            continue
+        raw_sym = str(s.get("symbol") or "")
+        leaf = raw_sym.split(".")[-1]
+        if leaf and len(leaf) >= 4 and not leaf.startswith("__"):
+            targets[leaf] = (raw_sym, int(s.get("line") or 0), int(s.get("end_line") or s.get("line") or 0))
+    if not targets:
+        return []
+    src_lines = source.splitlines()
+    found: list[dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = ""
+        if isinstance(node.func, ast.Name):
+            callee = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            callee = node.func.attr
+        if callee not in targets:
+            continue
+        raw_sym, s_ln, e_ln = targets[callee]
+        c_ln = int(getattr(node, "lineno", 0) or 0)
+        # Exclude recursive self-calls inside the symbol's own body
+        if s_ln <= c_ln <= e_ln:
+            continue
+        snippet = src_lines[c_ln - 1].strip()[:120] if 1 <= c_ln <= len(src_lines) else callee
+        found.append({
+            "symbol": raw_sym,
+            "caller_file": rel_path,
+            "caller_line": c_ln,
+            "snippet": snippet,
+            "resolution": "python_ast_same_file",
+            "confidence": "resolved",
+        })
+    return found
+
+
+def _verify_python_ast_callsite(source: str, leaf: str, target_line: int) -> tuple[str, str]:
+    """Verify whether a grep hit in a Python caller file is a genuine AST Call (with import/alias awareness)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return "text_callsite", "heuristic"
+    aliases: set[str] = {leaf}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for al in node.names:
+                if al.name == leaf:
+                    aliases.add(al.asname or al.name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and int(getattr(node, "lineno", 0) or 0) == target_line:
+            callee = ""
+            if isinstance(node.func, ast.Name):
+                callee = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                callee = node.func.attr
+            if callee in aliases:
+                return "python_ast_callsite", "resolved"
+    return "text_callsite", "heuristic"
+
+
+def _load_optional_scip_callers(
+    repo_root: Path, candidate_sha: str, changed_symbols: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Consume optional pre-generated `.kapi/scip.json` index if present and matching candidate_sha."""
+    scip_path = repo_root / ".kapi" / "scip.json"
+    if scip_path.is_symlink() or not scip_path.is_file() or not scip_path.resolve().is_relative_to(repo_root.resolve()):
+        return []
+    try:
+        import json as _json
+
+        data = _json.loads(scip_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    idx_sha = str(data.get("commit_sha") or "").strip()
+    if idx_sha and candidate_sha and not candidate_sha.startswith(idx_sha):
+        return []
+    sym_names = {str(s.get("symbol") or "").split(".")[-1] for s in changed_symbols if s.get("symbol")}
+    out: list[dict[str, Any]] = []
+    for ref in data.get("references") or ():
+        if not isinstance(ref, dict):
+            continue
+        sym = str(ref.get("symbol") or "")
+        leaf = sym.split(".")[-1]
+        if leaf in sym_names:
+            cf = normalize_finding_path(ref.get("caller_file") or ref.get("file"))
+            cln = int(ref.get("caller_line") or ref.get("line") or 0)
+            if cf and cln >= 1:
+                out.append({
+                    "symbol": sym,
+                    "caller_file": cf,
+                    "caller_line": cln,
+                    "snippet": str(ref.get("snippet") or sym)[:120],
+                    "resolution": "scip_index",
+                    "confidence": "resolved",
+                })
+    return out[:_MAX_CALLERS]
 
 
 def _find_reverse_callers(
@@ -246,12 +414,19 @@ def _find_reverse_callers(
             # Ignore definition lines (`def foo(`, `function foo(`)
             if re.match(rf"^(?:async\s+)?(?:def|function|func|fn)\s+{re.escape(leaf)}\s*\(", snippet):
                 continue
+            res_kind = "text_callsite"
+            conf = "heuristic"
+            if c_file.endswith(".py"):
+                c_src = _git_show_file(repo_root, candidate_sha, c_file)
+                if c_src is not None:
+                    res_kind, conf = _verify_python_ast_callsite(c_src, leaf, c_line)
             callers.append({
                 "symbol": raw_sym,
                 "caller_file": c_file,
                 "caller_line": c_line,
                 "snippet": snippet,
-                "confidence": "text_callsite",
+                "resolution": res_kind,
+                "confidence": conf,
             })
             caller_files.add(c_file)
             per_sym += 1
@@ -293,6 +468,7 @@ def build_impact_map(
     siblings: list[dict[str, Any]] = []
     hazards: list[dict[str, Any]] = []
     analysis_gaps: list[str] = []
+    same_file_callers: list[dict[str, Any]] = []
 
     for rel in files[:40]:
         if rel.startswith(("docs/", "openspec/", ".kapi/")) or rel.endswith((".md", ".lock", ".json", ".toml", ".yaml", ".yml")):
@@ -323,6 +499,8 @@ def build_impact_map(
             cs, sibs = _extract_python_symbols(rel, source, ranges)
             changed_symbols.extend(cs)
             siblings.extend(sibs)
+            if cs:
+                same_file_callers.extend(_extract_python_same_file_callers(rel, source, cs))
         elif rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
             cs, sibs = _extract_regex_symbols(rel, source, ranges, _TS_JS_SYMBOL_RE)
             changed_symbols.extend(cs)
@@ -343,6 +521,17 @@ def build_impact_map(
     siblings = siblings[:_MAX_SIBLINGS]
     hazards = hazards[:_MAX_HAZARDS]
     direct_callers, caller_files = _find_reverse_callers(root, candidate_sha, changed_symbols)
+    scip_callers = _load_optional_scip_callers(root, candidate_sha, changed_symbols)
+    if same_file_callers or scip_callers:
+        seen_c = {(c["symbol"], c["caller_file"], c["caller_line"]) for c in direct_callers}
+        for extra_c in (*scip_callers, *same_file_callers):
+            ck = (extra_c["symbol"], extra_c["caller_file"], extra_c["caller_line"])
+            if ck not in seen_c and len(direct_callers) < _MAX_CALLERS:
+                direct_callers.append(extra_c)
+                seen_c.add(ck)
+                if extra_c["caller_file"] not in caller_files:
+                    caller_files.append(extra_c["caller_file"])
+        caller_files = sorted(set(caller_files))
 
     from . import domain_signals as _domain_signals
 

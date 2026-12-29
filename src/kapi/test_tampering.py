@@ -36,6 +36,8 @@ from .spec_report import _TEST_PATH_RE
 SIGNAL_IDENTIFIER_VANISHED = "identifier-vanished"
 SIGNAL_SKIP_ADDED = "skip-added"
 SIGNAL_ASSERT_DECREASED = "assert-decreased"
+SIGNAL_VACUOUS_NEW_TEST = "vacuous-new-test"
+SIGNAL_ASSERT_TRIVIALIZED = "assert-trivialized"
 
 # 计入范围的跳过类装饰器字面拼写（dotted attribute chain 字面文本，不做 import 绑定解析）。
 SKIP_XFAIL_DOTTED_NAMES: frozenset[str] = frozenset(
@@ -146,6 +148,7 @@ def _git_show(repo_root: Path, ref: str, path: str) -> str:
 
 _NON_PY_JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$", re.IGNORECASE)
 _NON_PY_GO_TEST_RE = re.compile(r"_test\.go$", re.IGNORECASE)
+_NON_PY_RS_TEST_RE = re.compile(r"(?:^tests/.*\.rs$|_test\.rs$)", re.IGNORECASE)
 _JS_TEST_DEF_RE = re.compile(r"""(?m)^\s*(?:it|test)\s*(?:\.(?:only|skip|todo))?\s*\(\s*(['"`])(.+?)\1""")
 _JS_SKIP_RE = re.compile(r"""\b(?:(?:it|test|describe)\.skip|xit|xtest|xdescribe)\s*\(""")
 _JS_ONLY_RE = re.compile(r"""\b(?:(?:it|test|describe)\.only|fit|fdescribe)\s*\(""")
@@ -153,6 +156,9 @@ _JS_ASSERT_RE = re.compile(r"""\b(?:expect|assert)\s*[.(]""")
 _GO_TEST_DEF_RE = re.compile(r"(?m)^\s*func\s+(Test[A-Za-z0-9_]+)\s*\(")
 _GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
 _GO_ASSERT_RE = re.compile(r"\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|require\.|assert\.)")
+_RS_TEST_DEF_RE = re.compile(r"(?ms)#\[(?:tokio::)?test(?:\([^)]*\))?\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
+_RS_IGNORE_RE = re.compile(r"#\[\s*ignore(?:\s*=|\s*\(|\s*\])")
+_RS_ASSERT_RE = re.compile(r"\bassert(?:_eq|_ne|_matches)?!\s*\(")
 
 
 def is_scanned_path(path: str) -> bool:
@@ -161,15 +167,35 @@ def is_scanned_path(path: str) -> bool:
 
 
 def is_non_python_test_path(path: str) -> bool:
-    """Detect JS/TS (`*.test|spec.{ts,tsx,js,jsx}`) and Go (`*_test.go`) test files."""
-    return bool(_NON_PY_JS_TEST_RE.search(path) or _NON_PY_GO_TEST_RE.search(path))
+    """Detect JS/TS (`*.test|spec.{ts,tsx,js,jsx}`), Go (`*_test.go`), and Rust (`*_test.rs`/`tests/*.rs`) test files."""
+    return bool(
+        _NON_PY_JS_TEST_RE.search(path)
+        or _NON_PY_GO_TEST_RE.search(path)
+        or _NON_PY_RS_TEST_RE.search(path)
+    )
 
 
 def _detect_non_python_signals(
     path: str, status: str, old_text: str, new_text: str | None
 ) -> list[tuple[str, str]]:
-    """Deterministic test-weakening signals for JS/TS and Go test files."""
+    """Deterministic test-weakening signals for JS/TS, Go, and Rust test files."""
     out: list[tuple[str, str]] = []
+    if _NON_PY_RS_TEST_RE.search(path):
+        old_names = _RS_TEST_DEF_RE.findall(old_text)
+        if status == "D" or new_text is None:
+            for name in old_names or ["<file>"]:
+                out.append((name, SIGNAL_IDENTIFIER_VANISHED))
+            return out
+        new_names = set(_RS_TEST_DEF_RE.findall(new_text))
+        for name in old_names:
+            if name not in new_names:
+                out.append((name, SIGNAL_IDENTIFIER_VANISHED))
+        if len(_RS_IGNORE_RE.findall(new_text)) > len(_RS_IGNORE_RE.findall(old_text)):
+            out.append(("<file>", SIGNAL_SKIP_ADDED))
+        if len(_RS_ASSERT_RE.findall(new_text)) < len(_RS_ASSERT_RE.findall(old_text)):
+            out.append(("<file>", SIGNAL_ASSERT_DECREASED))
+        return out
+
     is_go = bool(_NON_PY_GO_TEST_RE.search(path))
     if is_go:
         old_names = _GO_TEST_DEF_RE.findall(old_text)
@@ -329,6 +355,73 @@ def _count_direct_asserts(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> 
     return count
 
 
+def _count_non_constant_asserts(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """Count direct `assert <expr>` statements where `<expr>` is NOT a literal truthy constant (e.g. `assert True`, `assert 1`)."""
+    count = 0
+
+    def visit(node: ast.AST) -> None:
+        nonlocal count
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Assert):
+                if not (isinstance(child.test, ast.Constant) and bool(child.test.value)):
+                    count += 1
+                visit(child)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            else:
+                visit(child)
+
+    visit(func_node)
+    return count
+
+
+def _is_vacuous_python_test(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return True ONLY if a brand-new test function is demonstrably empty/trivial.
+
+    Flags empty/no-op stubs (`pass`, `...`, docstring, print, bare assignments/returns,
+    or sole `assert True` tautology) while NEVER rejecting legitimate exception-based
+    or helper-delegating tests (`response.raise_for_status()`, `subprocess.run(..., check=True)`,
+    `jsonschema.validate(...)`, `run_case()`).
+    """
+    if _count_non_constant_asserts(func_node) > 0:
+        return False
+
+    has_non_trivial_stmt = False
+    for stmt in func_node.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Assert):
+            # Treat bare `assert True` tautology as trivial; preserve legacy `assert 1` compat
+            if isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
+                continue
+            has_non_trivial_stmt = True
+            break
+        if isinstance(stmt, ast.Expr):
+            if isinstance(stmt.value, ast.Constant) and (isinstance(stmt.value.value, str) or stmt.value.value is Ellipsis):
+                continue
+            if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name) and stmt.value.func.id == "print":
+                continue
+            has_non_trivial_stmt = True
+            break
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            # Pure constant/name assignments are trivial; assignments invoking a real call are non-trivial
+            val = stmt.value
+            if val is not None and any(isinstance(n, ast.Call) for n in ast.walk(val)):
+                has_non_trivial_stmt = True
+                break
+            continue
+        if isinstance(stmt, ast.Return):
+            val = stmt.value
+            if val is not None and any(isinstance(n, ast.Call) for n in ast.walk(val)):
+                has_non_trivial_stmt = True
+                break
+            continue
+        has_non_trivial_stmt = True
+        break
+
+    return not has_non_trivial_stmt
+
+
 # ============================================================
 # 主检出入口
 # ============================================================
@@ -367,7 +460,12 @@ def detect_candidates(repo_root: Path, base_ref: str, commit_ref: str) -> list[d
             continue
 
         if status == "A":
-            # 新增测试文件：无既有基线可比较，不产生候选。
+            # 新增测试文件：检查是否存在 0 断言空壳测试（vacuous-new-test），防止空测试混过覆盖率门禁。
+            new_text = _git_show(repo_root, commit_ref, path)
+            new_tree = _parse(new_text, path, "new")
+            for qid, new_node in _collect_test_functions(new_tree).items():
+                if _is_vacuous_python_test(new_node):
+                    add(path, qid, SIGNAL_VACUOUS_NEW_TEST)
             continue
 
         if status == "D":
@@ -397,13 +495,20 @@ def detect_candidates(repo_root: Path, base_ref: str, commit_ref: str) -> list[d
         for qid, new_node in new_funcs.items():
             old_node = old_funcs.get(qid)
             if old_node is None:
-                continue  # 本轮新增的测试标识，不参与 skip/assert 判据
+                if _is_vacuous_python_test(new_node):
+                    add(path, qid, SIGNAL_VACUOUS_NEW_TEST)
+                continue
             if new_skip.get(qid, False) and not old_skip.get(qid, False):
                 add(path, qid, SIGNAL_SKIP_ADDED)
             old_asserts = _count_direct_asserts(old_node)
             new_asserts = _count_direct_asserts(new_node)
             if new_asserts < old_asserts:
                 add(path, qid, SIGNAL_ASSERT_DECREASED)
+            else:
+                old_nc = _count_non_constant_asserts(old_node)
+                new_nc = _count_non_constant_asserts(new_node)
+                if old_nc > 0 and new_nc < old_nc:
+                    add(path, qid, SIGNAL_ASSERT_TRIVIALIZED)
 
     return [
         {"path": p, "qualified_id": q, "signals": sorted(sig)}

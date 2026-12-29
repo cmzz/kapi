@@ -454,10 +454,12 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_rtrp.set_defaults(handler=cmd_router_probe, _cmd_path="router probe")
 
     # ===== bench =====
-    p_bn = sub.add_parser("bench", help="Run Kapi v2.0 dual-speed Meta-Harness diagnostic benchmark slice")
+    p_bn = sub.add_parser("bench", help="Run Kapi diagnostic & verification calibration benchmarks")
     sub_bn = p_bn.add_subparsers(dest="bench_cmd", required=True)
     p_bnr = sub_bn.add_parser("run", help="Execute deterministic local sandbox diagnostic slice")
     p_bnr.set_defaults(handler=cmd_bench_run, _cmd_path="bench run")
+    p_bnv = sub_bn.add_parser("verify", help="Execute >=36-case offline Verification & Adjudication Calibration Benchmark (precision/recall/false-green/p95)")
+    p_bnv.set_defaults(handler=cmd_bench_verify, _cmd_path="bench verify")
 
     # ===== workspace =====
     p_ws = sub.add_parser("workspace", help="Multi-repo virtual project workspace coordinator (Arch A)")
@@ -637,8 +639,10 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gate.add_argument("--verify-config", default=None, help="Repo-relative path to `.kapi/verify.toml`")
     p_gate.add_argument("--test-cmd", default=None, help="Fallback verification command")
     p_gate.add_argument("--auto-deps", action="store_true", help="Auto-enable isolated CoW dep cache for JS/TS lockfiles")
-    p_gate.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude", "agy"], default="off",
-                        help="Optional cross-vendor read-only review on clean checkout (off|codex|claude|agy)")
+    p_gate.add_argument("--review", dest="review_engine", default="off",
+                        help="Optional cross-vendor read-only review profile (off|codex|claude|agy|agy-claude or custom v3-router.toml profile)")
+    p_gate.add_argument("--review-model", dest="review_model", default=None,
+                        help="Optional explicit model override for --review profile (e.g. claude-opus-5-5-high, gemini-4-carbon-high, gpt-6.2)")
     p_gate.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default=None,
                         help="Risk-gated heterogeneous cross-model review panel (off|auto|heterogeneous; defaults to auto when --review is enabled, off otherwise)")
     p_gate.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto",
@@ -646,7 +650,13 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gate.add_argument("--deep", dest="deep_review", action="store_true",
                         help="Run parallel dual-lens read-only review (correctness + adversarial security/fail-open/sibling sweep)")
     p_gate.add_argument("--empirical", action="store_true",
-                        help="Enable L2 empirical verification scratchpad with shared read-only runtime for Codex reviewer")
+                        help="Enable L2/E3 empirical verification scratchpad & bounded controlled probes for disputed high findings")
+    p_gate.add_argument("--no-secret-scan", dest="no_secret_scan", action="store_true",
+                        help="Disable default diff-scoped secret scan gate (enabled by default)")
+    p_gate.add_argument("--mutate", dest="mutate_mode", choices=["off", "sampled", "full"], default="off",
+                        help="Opt-in deep-lane diff-scoped mutation testing (off|sampled|full; advisory + Ratchet hardening candidates)")
+    p_gate.add_argument("--mutant-budget", dest="mutant_budget", type=int, default=12,
+                        help="Max mutants per run in --mutate sampled mode (default: 12)")
     p_gate.add_argument("--preflight", action="store_true",
                         help="Non-mutating advisory verification on dirty working tree (ephemeral snapshot; permanently stamped merge_eligible=false)")
     p_gate.add_argument("--review-only", dest="review_only", action="store_true",
@@ -678,7 +688,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_conv.add_argument("--verify-config", default=None, help="Repo-relative path to `.kapi/verify.toml`")
     p_conv.add_argument("--test-cmd", default=None, help="Fallback verification command")
     p_conv.add_argument("--auto-deps", action="store_true")
-    p_conv.add_argument("--review", dest="review_engine", choices=["off", "codex", "claude", "agy"], default="off")
+    p_conv.add_argument("--review", dest="review_engine", default="off")
     p_conv.add_argument("--panel", dest="panel_mode", choices=["off", "auto", "heterogeneous"], default=None,
                         help="Risk-gated heterogeneous cross-model review panel (off|auto|heterogeneous; defaults to auto when --review is enabled, off otherwise)")
     p_conv.add_argument("--review-effort", dest="review_effort", choices=["auto", "low", "medium", "high"], default="auto")
@@ -1578,6 +1588,15 @@ def cmd_bench_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_bench_verify(args: argparse.Namespace) -> None:
+    from . import bench_verify as _bench_verify
+
+    res = _bench_verify.run_verify_benchmark()
+    _io.emit(res)
+    if not res.get("passed"):
+        sys.exit(1)
+
+
 def cmd_goal_dashboard(args: argparse.Namespace) -> None:
     store = _store_from_args(args)
     server = _digest.make_dashboard_server(store, host=args.host, port=args.port)
@@ -2145,6 +2164,7 @@ def cmd_gate(args: argparse.Namespace) -> None:
             test_cmd=args.test_cmd,
             auto_deps=bool(args.auto_deps),
             review_engine=eff_review,
+            review_model=getattr(args, "review_model", None),
             panel_mode=eff_panel,
             author_vendor=args.author_vendor,
             protected_paths=list(args.protected_path or []),
@@ -2161,6 +2181,9 @@ def cmd_gate(args: argparse.Namespace) -> None:
             preflight=bool(getattr(args, "preflight", False)),
             review_only=bool(getattr(args, "review_only", False)),
             parallel_review=not bool(getattr(args, "sequential_review", False)),
+            secret_scan=not bool(getattr(args, "no_secret_scan", False)),
+            mutate_mode=str(getattr(args, "mutate_mode", "off") or "off"),
+            mutant_budget=int(getattr(args, "mutant_budget", 12) or 12),
         )
         if str(getattr(args, "output_format", "json") or "json") == "markdown":
             print(_gate_format.format_gate_markdown(res), end="")

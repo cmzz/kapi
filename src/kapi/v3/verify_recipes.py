@@ -63,6 +63,7 @@ class VerifyCheck:
     preflight_argv: tuple[str, ...] | None = None
     protect_paths: tuple[str, ...] = ()
     tier: str = "both"  # "stage" | "final" | "both"
+    origin: str = "primary"  # "primary" | "ratchet" | "supplemental"
 
     def applies_to_scope(self, scope: str | None) -> bool:
         if scope == "stage":
@@ -83,6 +84,8 @@ class VerifyCheck:
         }
         if self.tier != "both":
             out["tier"] = self.tier
+        if self.origin != "primary":
+            out["origin"] = self.origin
         return out
 
 
@@ -121,6 +124,10 @@ class VerifyConfig:
     protected_paths: tuple[str, ...] = ()
     detected_stack: str | None = None
     deps: DepsConfig | None = None
+    replace_baseline: bool = False
+    allow_uncovered_changed_tests: bool = False
+    scanners: tuple[dict[str, Any], ...] = ()
+    baseline_preserved: bool = False
 
     def required_recipe_ids(self, scope: str | None = None) -> list[str]:
         return sorted(f"recipe:{c.name}" for c in self.checks if c.required and c.applies_to_scope(scope))
@@ -139,6 +146,14 @@ class VerifyConfig:
             out["prepare"] = [c.to_dict() for c in self.prepare_checks]
         if self.deps is not None:
             out["deps"] = self.deps.to_dict()
+        if self.replace_baseline:
+            out["replace_baseline"] = True
+        if self.allow_uncovered_changed_tests:
+            out["allow_uncovered_changed_tests"] = True
+        if self.scanners:
+            out["scanners"] = [dict(s) for s in self.scanners]
+        if self.baseline_preserved:
+            out["baseline_preserved"] = True
         return out
 
 
@@ -530,6 +545,10 @@ def _parse_check_table(
     if tier not in _VALID_TIERS:
         raise VerifyRecipeError(f"verify_invalid_tier:{name}:{tier!r}")
 
+    origin = str(raw.get("origin") or ("ratchet" if name.startswith("ratchet-") else "primary")).strip().lower()
+    if origin not in ("primary", "ratchet", "supplemental"):
+        origin = "primary"
+
     return VerifyCheck(
         name=name,
         argv=argv,
@@ -541,6 +560,7 @@ def _parse_check_table(
         preflight_argv=preflight_argv,
         protect_paths=protect_paths,
         tier=tier,
+        origin=origin,
     )
 
 
@@ -639,6 +659,53 @@ def parse_verify_data(
                 mode=d_mode, paths=d_paths, lockfiles=d_locks, install_argv=d_install, timeout_sec=d_to, workspaces=d_ws
             )
 
+    raw_replace = data.get("replace_baseline", False)
+    if not isinstance(raw_replace, bool):
+        raise VerifyRecipeError("verify_invalid_replace_baseline_bool")
+    replace_baseline = raw_replace
+    raw_allow_uncov = data.get("allow_uncovered_changed_tests", False)
+    if not isinstance(raw_allow_uncov, bool):
+        raise VerifyRecipeError("verify_invalid_allow_uncovered_changed_tests_bool")
+    allow_uncovered = raw_allow_uncov
+    raw_scanners = data.get("scanner") or data.get("scanners") or []
+    if not isinstance(raw_scanners, list):
+        raise VerifyRecipeError("verify_invalid_scanner_section")
+    scanners_out: list[dict[str, Any]] = []
+    for s_idx, s_raw in enumerate(raw_scanners):
+        if not isinstance(s_raw, dict):
+            raise VerifyRecipeError(f"verify_invalid_scanner_entry:{s_idx}")
+        s_tool = str(s_raw.get("tool") or "").strip().lower()
+        if not s_tool:
+            raise VerifyRecipeError(f"verify_scanner_missing_tool:{s_idx}")
+        s_entry: dict[str, Any] = {
+            "tool": s_tool,
+            "name": str(s_raw.get("name") or s_tool).strip(),
+            "format": str(s_raw.get("format") or "").strip().lower(),
+            "scope": str(s_raw.get("scope") or "diff").strip().lower(),
+            "required": bool(s_raw.get("required", False)),
+            "enabled": bool(s_raw.get("enabled", True)),
+            "timeout_sec": int(s_raw.get("timeout_sec") or 60),
+            "cwd": _clean_rel_path(str(s_raw.get("cwd", ".")), allow_dot=True),
+        }
+        _resolve_inside(root, s_entry["cwd"], allow_dot=True)
+        if s_raw.get("argv") is not None:
+            s_argv = list(_validate_argv(s_raw["argv"], f"scanner.{s_tool}.argv"))
+            s_entry["argv"] = s_argv
+            # Protect any repo-local scanner scripts so candidate PRs cannot tamper with scanners!
+            protected.update(discover_referenced_scripts(s_argv, root, s_entry["cwd"]))
+        if s_raw.get("sarif_path") is not None:
+            s_entry["sarif_path"] = _clean_rel_path(str(s_raw["sarif_path"]))
+            _resolve_inside(root, s_entry["sarif_path"])
+        if s_raw.get("blocking_severities") is not None:
+            s_entry["blocking_severities"] = list(
+                _validate_str_list(s_raw["blocking_severities"], f"scanner.{s_tool}.blocking_severities")
+            )
+        if s_raw.get("config") is not None:
+            s_entry["config"] = _clean_rel_path(str(s_raw["config"]))
+            _resolve_inside(root, s_entry["config"])
+            protected.add(s_entry["config"])
+        scanners_out.append(s_entry)
+
     return VerifyConfig(
         version=version,
         source_path=source_path,
@@ -648,6 +715,9 @@ def parse_verify_data(
         prepare_checks=prep_checks,
         protected_paths=tuple(sorted(protected)),
         deps=deps_cfg,
+        replace_baseline=replace_baseline,
+        allow_uncovered_changed_tests=allow_uncovered,
+        scanners=tuple(scanners_out),
     )
 
 
@@ -751,25 +821,111 @@ def _parse_kapi_config_verify_section(
     )
 
 
+def is_ratchet_only_verify_config(cfg: VerifyConfig) -> bool:
+    """Return True when a verify config holds ONLY promoted Ratchet checks without explicit baseline replacement."""
+    if cfg.replace_baseline or not cfg.checks:
+        return False
+    return all(c.origin == "ratchet" or c.name.startswith("ratchet-") for c in cfg.checks)
+
+
+def _detect_baseline_without_verify_toml(
+    root: Path,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> VerifyConfig | None:
+    """Detect repository baseline verification config from `.kapi/config.toml` or stack markers."""
+    if (root / ".kapi" / "config.toml").is_file():
+        try:
+            return load_verify_config(root, ".kapi/config.toml")
+        except VerifyRecipeError as exc:
+            if not str(exc).startswith("verify_config_no_verify_commands:"):
+                raise
+    return _detect_stack_verify_config(root, which_fn=which_fn)
+
+
+def compose_verify_configs(
+    baseline: VerifyConfig,
+    overlay: VerifyConfig,
+) -> VerifyConfig:
+    """Compose primary baseline checks with Ratchet-only `.kapi/verify.toml` checks (deduplicated)."""
+    merged_checks: list[VerifyCheck] = []
+    seen_names: set[str] = set()
+    seen_cmds: set[tuple[str, str]] = set()
+
+    def _cmd_key(c: VerifyCheck) -> tuple[str, str]:
+        cmd = " ".join(c.argv) if c.argv is not None else (c.shell_cmd or "")
+        return (c.cwd, " ".join(cmd.split()))
+
+    for c in baseline.checks:
+        ck = _cmd_key(c)
+        if c.name not in seen_names and ck not in seen_cmds:
+            merged_checks.append(c)
+            seen_names.add(c.name)
+            seen_cmds.add(ck)
+    for c in overlay.checks:
+        ck = _cmd_key(c)
+        if ck in seen_cmds:
+            continue
+        name = c.name if c.name not in seen_names else f"overlay-{c.name}"
+        merged_checks.append(
+            VerifyCheck(
+                name=name,
+                argv=c.argv,
+                shell_cmd=c.shell_cmd,
+                cwd=c.cwd,
+                timeout_sec=c.timeout_sec,
+                required=c.required,
+                requires_bin=c.requires_bin,
+                preflight_argv=c.preflight_argv,
+                protect_paths=c.protect_paths,
+                tier=c.tier,
+                origin=c.origin,
+            )
+        )
+        seen_names.add(name)
+        seen_cmds.add(ck)
+
+    return VerifyConfig(
+        version=overlay.version,
+        source_path=overlay.source_path or baseline.source_path,
+        checks=tuple(merged_checks),
+        preflight_requires_bin=tuple(dict.fromkeys((*baseline.preflight_requires_bin, *overlay.preflight_requires_bin))),
+        preflight_checks=tuple((*baseline.preflight_checks, *overlay.preflight_checks)),
+        prepare_checks=tuple((*baseline.prepare_checks, *overlay.prepare_checks)),
+        protected_paths=tuple(sorted(set((*baseline.protected_paths, *overlay.protected_paths)))),
+        detected_stack=overlay.detected_stack or baseline.detected_stack,
+        deps=overlay.deps or baseline.deps,
+        replace_baseline=overlay.replace_baseline,
+        allow_uncovered_changed_tests=overlay.allow_uncovered_changed_tests or baseline.allow_uncovered_changed_tests,
+        scanners=tuple((*baseline.scanners, *overlay.scanners)),
+        baseline_preserved=True,
+    )
+
+
 def detect_default_verify_config(
     repo_root: Path,
     *,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> VerifyConfig | None:
-    """Zero-config verification stack detector when `.kapi/verify.toml` is absent."""
+    """Zero-config verification stack detector that preserves primary baseline even after Ratchet promotions."""
     root = Path(repo_root).resolve()
 
     if (root / ".kapi" / "verify.toml").is_file():
-        return load_verify_config(root, ".kapi/verify.toml")
+        vt_cfg = load_verify_config(root, ".kapi/verify.toml")
+        if is_ratchet_only_verify_config(vt_cfg):
+            baseline = _detect_baseline_without_verify_toml(root, which_fn=which_fn)
+            if baseline is not None:
+                return compose_verify_configs(baseline, vt_cfg)
+        return vt_cfg
 
-    if (root / ".kapi" / "config.toml").is_file():
-        try:
-            return load_verify_config(root, ".kapi/config.toml")
-        except VerifyRecipeError as exc:
-            # Only fall through to stack auto-detection when `.kapi/config.toml` has no `[verify]` commands.
-            # Any validation/security failure (secrets, symlinks, invalid TOML) MUST fail closed!
-            if not str(exc).startswith("verify_config_no_verify_commands:"):
-                raise
+    return _detect_baseline_without_verify_toml(root, which_fn=which_fn)
+
+
+def _detect_stack_verify_config(
+    root: Path,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> VerifyConfig | None:
 
     if (root / "go.mod").is_file():
         return VerifyConfig(
@@ -1724,6 +1880,9 @@ def _run_verify_recipes_inner(
     results: list[dict[str, Any]] = []
     all_required_passed = True
     required_executed = 0
+    zero_executed_recipes: list[str] = []
+
+    from . import test_evidence as _test_evidence
 
     active_checks = [c for c in config.checks if c.applies_to_scope(scope)]
     for idx, chk in enumerate(active_checks, start=1):
@@ -1846,15 +2005,32 @@ def _run_verify_recipes_inner(
             exit_code = 127
             error_note = str(exc)
 
-        passed = exit_code == 0
+        cmd_desc = " ".join(chk.argv) if chk.argv is not None else (chk.shell_cmd or "")
+        te = _test_evidence.extract_test_evidence(
+            cmd_desc,
+            stdout_text,
+            stderr_text,
+            exit_code=exit_code,
+            cwd=cwd,
+        )
+        zero_exec_fail = bool(
+            chk.required
+            and exit_code == 0
+            and te.get("is_test_runner")
+            and te.get("zero_executed")
+        )
+        passed = (exit_code == 0) and not zero_exec_fail
+        if zero_exec_fail:
+            zero_executed_recipes.append(chk.name)
+            error_note = (error_note + "; " if error_note else "") + "zero_tests_executed_fake_green"
         if chk.required:
             required_executed += 1
             if not passed:
                 all_required_passed = False
 
-        cmd_desc = " ".join(chk.argv) if chk.argv is not None else (chk.shell_cmd or "")
         header = (
             f"recipe={chk.name}\n"
+            f"origin={chk.origin}\n"
             f"required={chk.required}\n"
             f"cwd={chk.cwd}\n"
             f"command={cmd_desc}\n"
@@ -1869,6 +2045,7 @@ def _run_verify_recipes_inner(
         results.append({
             "id": f"recipe:{chk.name}",
             "name": chk.name,
+            "origin": chk.origin,
             "passed": passed,
             "required": chk.required,
             "skipped": False,
@@ -1876,6 +2053,7 @@ def _run_verify_recipes_inner(
             "duration_ms": int((time.monotonic() - c0) * 1000),
             "evidence": evidence_name,
             "sha256": sha,
+            "test_evidence": te,
         })
 
     if required_executed == 0:
@@ -1888,12 +2066,17 @@ def _run_verify_recipes_inner(
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
+    rej_reason: str | None = None
+    if not all_required_passed:
+        rej_reason = "oracle_zero_tests_executed" if zero_executed_recipes else "verify_recipes_failed"
+
     out: dict[str, Any] = {
         "passed": all_required_passed,
         "infra_blocked": False,
-        "rejection_reason": None if all_required_passed else "verify_recipes_failed",
+        "rejection_reason": rej_reason,
         "preflight": preflight,
         "checks": results,
+        "zero_executed_recipes": zero_executed_recipes,
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }
     if deps_meta is not None:

@@ -2,15 +2,15 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v3.3
+# Kapi v3.6
 
-**零信任验证、收敛与分支全生命周期内核 —— 内置 0-Token SQL/DDL/读写兄弟雷达、Diff 触发领域审稿包与 `base_sha` 冻结仓库审查清单。**
+**零信任验证、收敛与分支全生命周期内核 —— 证据完整性（裁决器 v2 + 类型化测试收据 + 默认 Diff 密钥门禁 + 统一 SARIF/JSON 扫描器桥）、工具 × 模型跨厂商自由正交、受控 E3 实证探针、可选 Diff 变异测试 → 棘轮加固、语义影响图与 36 例 `kapi bench verify` 校准基准。**
 
-Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收敛内核**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层打通全生命周期闭环：**0-Token 跨 worktree 态势感知卡（`kapi pulse` / MCP `kapi_project_pulse`）**、**开工前自动拉最新基线（`kapi start <branch>`）**、**Diff 触发式领域审稿包（`read-write-parity` 四态边界与全链路读写一致、`sql-rdbms` 真实 DDL 索引/锁序/RC-RR 事务快照、`orm-tx-test` ORM 与单测框架真实行为；非 SQL 仓库 0 Token 税）+ `base_sha` 冻结防篡改 `.kapi/review-focus.md`**、**Oracle 与跨厂商审稿默认双路并行（`kapi gate`、`E0–E4` 异构评审面板）**、**Fail-Closed 验收收口（`kapi land`）**，以及缺陷自动棘轮化复利飞轮（`kapi checks draft`）。
+Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收敛内核**。内层编码完全放权给原生客户端（**Claude Code、Antigravity、Codex、Cursor、Orca、T3Code、MiniMax Code**），外层打通全生命周期闭环：**工具 × 模型正交路由**（仅需 **AGY + Codex 2 套订阅** 即可通过 `--review agy-claude` / `--review-model` 跑满 Google ⊥ OpenAI ⊥ Anthropic 三大异源 Tier-B 终审面板，同时保留 MiMo/DeepSeek/mcode 等廉价牛马专职搬砖、严禁进终审）、**Ratchet 晋升基线保留 + 类型化测试收据**（彻底击杀 0 执行/全跳过/空壳断言假绿测试）、**裁决器 v2 + 零明文泄露 Diff 密钥门禁 + 纯标准库 SARIF 2.1.0 / Gitleaks / ast-grep / Squawk / Semgrep / golangci-lint 统一证据桥**、**受控 E3 探针 + 可选 `--mutate` / `kapi checks harden` Diff 变异测试直通棘轮**、**Python AST / SCIP 语义影响图**，以及 **36 例离线校准基准 `kapi bench verify`**。
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.3.0"><img src="https://img.shields.io/badge/version-3.3.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.6.0"><img src="https://img.shields.io/badge/version-3.6.0-2563eb" alt="Version"></a>
   <a href="#v30-零信任验证与收敛内核五大支柱"><img src="https://img.shields.io/badge/验证内核-E0--E4%20异构面板-dc2626" alt="E0-E4 异构面板"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>

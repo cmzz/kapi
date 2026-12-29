@@ -152,6 +152,14 @@ def detect_test_coverage_gaps(
                     toks = _shlex.split(seg)
                 except ValueError:
                     toks = seg.split()
+                # Strip interpreter-level `python -m <module>` prefix BEFORE inspecting runner
+                # filter flags so `-m pytest` / `-m unittest` is NEVER misclassified as pytest `-m <marker>`!
+                runner_toks = list(toks)
+                for idx_m in range(len(runner_toks) - 2):
+                    base_exe = Path(runner_toks[idx_m]).name.lower()
+                    if (base_exe.startswith("python") or base_exe.startswith("pypy")) and runner_toks[idx_m + 1] == "-m":
+                        runner_toks = runner_toks[idx_m + 2 :]
+                        break
                 has_filter_flag = any(
                     t in (
                         "-k",
@@ -184,7 +192,7 @@ def detect_test_coverage_gaps(
                         "--ignore-glob=",
                         "--deselect=",
                     ))
-                    for t in toks
+                    for t in runner_toks
                 )
                 if fam == "go":
                     go_pkg_args: list[str] = []
@@ -236,9 +244,9 @@ def detect_test_coverage_gaps(
                 skip_next = False
                 _RUNNER_NON_PATH_TOKS = {
                     "uv", "run", "pytest", "vitest", "jest", "mocha", "npm", "pnpm", "bun", "yarn",
-                    "npx", "go", "cargo", "test", "python", "python3", "exec", "watch", "ci", "unittest",
+                    "npx", "go", "cargo", "test", "python", "python3", "exec", "watch", "ci", "unittest", "discover",
                 }
-                for tok in toks:
+                for tok in runner_toks:
                     if skip_next:
                         skip_next = False
                         continue

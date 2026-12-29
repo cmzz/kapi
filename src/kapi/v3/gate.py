@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -81,6 +82,10 @@ def _resolve_gate_verify_config(
     cfg: _vr.VerifyConfig | None
     if verify_config_rel:
         cfg = _vr.load_verify_config(worktree, verify_config_rel)
+        if _vr.is_ratchet_only_verify_config(cfg):
+            baseline = _vr._detect_baseline_without_verify_toml(worktree)
+            if baseline is not None:
+                cfg = _vr.compose_verify_configs(baseline, cfg)
     elif test_cmd:
         cfg = _oracle_adapter.resolve_config_for_adapter(
             worktree,
@@ -94,17 +99,7 @@ def _resolve_gate_verify_config(
     if auto_deps and cfg.deps is None:
         detected_deps = _vr.detect_auto_deps(worktree)
         if detected_deps is not None:
-            cfg = _vr.VerifyConfig(
-                version=cfg.version,
-                source_path=cfg.source_path,
-                checks=cfg.checks,
-                preflight_requires_bin=cfg.preflight_requires_bin,
-                preflight_checks=cfg.preflight_checks,
-                prepare_checks=cfg.prepare_checks,
-                protected_paths=cfg.protected_paths,
-                detected_stack=cfg.detected_stack,
-                deps=detected_deps,
-            )
+            cfg = _dc_replace(cfg, deps=detected_deps)
     return cfg
 
 
@@ -266,6 +261,7 @@ def run_gate(
     test_cmd: str | None = None,
     auto_deps: bool = False,
     review_engine: str = "off",
+    review_model: str | None = None,
     panel_mode: str = "off",
     author_vendor: str | None = None,
     extra_author_identities: list[str] | None = None,
@@ -284,6 +280,9 @@ def run_gate(
     preflight: bool = False,
     review_only: bool = False,
     parallel_review: bool = True,
+    secret_scan: bool = True,
+    mutate_mode: str = "off",
+    mutant_budget: int = 12,
     gate_db_path: Path | None = None,
     record_session: bool = True,
     session_repo_root: Path | None = None,
@@ -291,16 +290,19 @@ def run_gate(
     """Execute one-shot zero-trust verification on committed HEAD (or ephemeral --preflight snapshot)."""
     t0 = time.monotonic()
     raw_repo = Path(repo_root).resolve()
-    if review_engine not in ("off", "codex", "claude", "agy"):
+    eff_review_engine = str(review_engine or "off").strip()
+    if not eff_review_engine:
         raise ValueError(f"gate_invalid_review_engine:{review_engine!r}")
     if panel_mode not in ("off", "auto", "heterogeneous"):
         raise ValueError(f"gate_invalid_panel_mode:{panel_mode!r}")
-    if deep_review and review_engine == "off":
-        raise ValueError("gate_deep_review_requires_review_engine: pass --review codex|claude|agy")
-    if panel_mode != "off" and review_engine == "off":
-        raise ValueError("gate_panel_requires_review_engine: pass --review codex|claude|agy")
-    if review_only and review_engine == "off":
-        raise ValueError("gate_review_only_requires_review_engine: pass --review codex|claude|agy")
+    if mutate_mode not in ("off", "sampled", "full"):
+        raise ValueError(f"gate_invalid_mutate_mode:{mutate_mode!r}")
+    if deep_review and eff_review_engine == "off":
+        raise ValueError("gate_deep_review_requires_review_engine: pass --review <profile>")
+    if panel_mode != "off" and eff_review_engine == "off":
+        raise ValueError("gate_panel_requires_review_engine: pass --review <profile>")
+    if review_only and eff_review_engine == "off":
+        raise ValueError("gate_review_only_requires_review_engine: pass --review <profile>")
     focus_checklist = _load_focus_checklist(focus_text, None)
 
     is_advisory_mode = bool(preflight or review_only)
@@ -434,12 +436,16 @@ def run_gate(
                     "duration_ms": int((time.monotonic() - t0) * 1000),
                 }
             try:
-                if review_engine != "off":
+                if eff_review_engine != "off":
                     try:
                         base_profiles = _router.load_goal_profiles(base_wt)
-                        ver_prof = _router.resolve_profile(review_engine, base_profiles)
+                        ver_prof = _router.resolve_profile(eff_review_engine, base_profiles)
+                        if review_model:
+                            ver_prof = _router.with_model_override(ver_prof, review_model)
+                        if not _ro_review.supports_readonly_review(ver_prof):
+                            raise ValueError(f"gate_invalid_review_engine:{eff_review_engine!r}")
                         _ro_review._validate_verifier_policy([], ver_prof, generator_identities=gen_idents)
-                    except (_ro_review.ReadonlyReviewError, ValueError, KeyError) as exc:
+                    except (_router.RouterError, _ro_review.ReadonlyReviewError, ValueError, KeyError) as exc:
                         return {
                             "ok": False,
                             "passed": False,
@@ -624,17 +630,7 @@ def run_gate(
 
             cfg = base_cfg
             if cfg is not None and ratchet_checks_extra:
-                cfg = _vr.VerifyConfig(
-                    version=cfg.version,
-                    source_path=cfg.source_path,
-                    checks=(*cfg.checks, *ratchet_checks_extra),
-                    preflight_requires_bin=cfg.preflight_requires_bin,
-                    preflight_checks=cfg.preflight_checks,
-                    prepare_checks=cfg.prepare_checks,
-                    protected_paths=cfg.protected_paths,
-                    detected_stack=cfg.detected_stack,
-                    deps=cfg.deps,
-                )
+                cfg = _dc_replace(cfg, checks=(*cfg.checks, *ratchet_checks_extra))
 
             # Verify protected hashes, absent-path immutability, router-config immutability & kernel self-edit boundary
             tamper_violations = _oracle.verify_protected_hashes(
@@ -733,9 +729,73 @@ def run_gate(
             # Surpass #1: Multi-Language Changed-Test Coverage Guard + Truthful Coverage Receipt
             from . import impact_map as _impact_map_mod
             from . import review_plan as _review_plan
+            from . import scanner_evidence as _scanner_ev
 
             risk_level, high_risk_files = _review_plan.classify_diff_risk(changed_files)
-            impact = _impact_map_mod.build_impact_map(repo, base_sha, head_sha, changed_files=changed_files)
+            # Fast-path optimization: only build the impact map when review is enabled!
+            if ver_prof is not None:
+                impact = _impact_map_mod.build_impact_map(repo, base_sha, head_sha, changed_files=changed_files)
+            else:
+                impact = {
+                    "changed_files_count": len(changed_files),
+                    "changed_symbols": [],
+                    "direct_callers": [],
+                    "caller_files": [],
+                    "sibling_implementations": [],
+                    "fail_open_hazards": [],
+                    "analysis_gaps": ["skipped_review_off"],
+                }
+
+            # Diff-scoped deterministic secret gate (always-on by default, strictly redacted!)
+            # + optional base-configured SARIF/JSON scanners.
+            diff_added_lines = _scanner_ev.extract_added_diff_lines(repo, base_sha, head_sha)
+            secret_scan_res: dict[str, Any] = (
+                _scanner_ev.run_diff_secret_scan(repo, base_sha, head_sha, diff_lines=diff_added_lines)
+                if secret_scan
+                else {"tool": "secret-gate", "engine": "disabled", "status": "skipped", "passed": True, "findings": [], "duration_ms": 0}
+            )
+            declared_scanners = tuple(getattr(cfg, "scanners", ()) or ()) if cfg is not None else ()
+            configured_scanner_res: dict[str, Any] = (
+                _scanner_ev.run_configured_scanners(
+                    verify_wt,
+                    base_sha,
+                    head_sha,
+                    declared_scanners,
+                    changed_files=changed_files,
+                    diff_lines=diff_added_lines,
+                )
+                if declared_scanners
+                else {"passed": True, "infra_blocked": False, "rejection_reason": None, "scanners": [], "findings": [], "blocking_findings": [], "duration_ms": 0}
+            )
+            all_scanner_findings: list[dict[str, Any]] = [
+                *(secret_scan_res.get("findings") or []),
+                *(configured_scanner_res.get("findings") or []),
+            ]
+            if not secret_scan_res.get("passed", True):
+                return _early_fail(
+                    {
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "changed_files_count": len(changed_files),
+                        "risk_level": risk_level,
+                        "rejection_reason": "secret_leak_detected",
+                        "secret_scan": secret_scan_res,
+                        "scanner_evidence": configured_scanner_res,
+                    }
+                )
+            if not configured_scanner_res.get("passed", True):
+                return _early_fail(
+                    {
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "changed_files_count": len(changed_files),
+                        "risk_level": risk_level,
+                        "infra_blocked": bool(configured_scanner_res.get("infra_blocked")),
+                        "rejection_reason": configured_scanner_res.get("rejection_reason") or "scanner_blocking_findings",
+                        "secret_scan": secret_scan_res,
+                        "scanner_evidence": configured_scanner_res,
+                    }
+                )
             cfg_cmd_strings: list[str] = []
             cfg_cmd_cwds: list[str] = []
             pytest_prefix_argv: tuple[str, ...] | None = None
@@ -890,17 +950,7 @@ def run_gate(
                         planned_auto_changed_tests.extend(go_repo)
 
                 if extra_checks and cfg is not None:
-                    cfg = _vr.VerifyConfig(
-                        version=cfg.version,
-                        source_path=cfg.source_path,
-                        checks=(*cfg.checks, *extra_checks),
-                        preflight_requires_bin=cfg.preflight_requires_bin,
-                        preflight_checks=cfg.preflight_checks,
-                        prepare_checks=cfg.prepare_checks,
-                        protected_paths=cfg.protected_paths,
-                        detected_stack=cfg.detected_stack,
-                        deps=cfg.deps,
-                    )
+                    cfg = _dc_replace(cfg, checks=(*cfg.checks, *extra_checks))
                     ran_set = set(planned_auto_changed_tests)
                     uncovered_changed_tests = [tf for tf in uncovered_changed_tests if tf not in ran_set]
 
@@ -966,6 +1016,7 @@ def run_gate(
                             intent_brief=intent_brief,
                             focus_checklist=focus_checklist,
                             remediation_context=rem_ctx,
+                            scanner_findings=all_scanner_findings,
                             empirical=empirical,
                         )
                         ok_rev = out_d.get("verdict") == "approve"
@@ -987,6 +1038,7 @@ def run_gate(
                         intent_brief=intent_brief,
                         focus_checklist=focus_checklist,
                         remediation_context=rem_ctx,
+                        scanner_findings=all_scanner_findings,
                         empirical=empirical,
                     )
                     out_d = rr.to_dict()
@@ -1173,6 +1225,43 @@ def run_gate(
             for rec_id, tfiles in planned_auto_tests_by_recipe.items():
                 if rec_id in executed_recipe_ids:
                     executed_auto_changed_tests.extend(tfiles)
+            if executed_auto_changed_tests:
+                auto_ran_set = set(executed_auto_changed_tests)
+                executed_uncovered = [tf for tf in executed_uncovered if tf not in auto_ran_set]
+
+            allow_uncovered = bool(getattr(cfg, "allow_uncovered_changed_tests", False)) if cfg is not None else False
+            uncovered_fail = bool((not review_only) and executed_uncovered and (not allow_uncovered))
+            if uncovered_fail and passed:
+                passed = False
+                rej_reason = "uncovered_changed_tests"
+
+            # v3.5.0 Opt-in Diff-Scoped Mutation Adequacy Deep Lane (never taxes default gate!)
+            mutation_res: dict[str, Any] | None = None
+            if mutate_mode != "off" and not review_only and oracle_passed:
+                from . import mutation as _mutation_mod
+
+                mut_argv: list[str] | None = None
+                mut_cwd: str = "."
+                if pytest_prefix_argv is not None:
+                    mut_argv = list(pytest_prefix_argv)
+                    mut_cwd = pytest_cwd
+                elif cfg is not None:
+                    for chk in cfg.checks:
+                        if chk.argv and any("pytest" in tok for tok in chk.argv):
+                            mut_argv = list(chk.argv)
+                            mut_cwd = chk.cwd
+                            break
+                mutation_res = _mutation_mod.run_diff_mutation_suite(
+                    repo,
+                    base_sha,
+                    head_sha,
+                    mode=mutate_mode,
+                    mutant_budget=mutant_budget,
+                    test_argv=mut_argv,
+                    test_cwd=mut_cwd,
+                )
+                if mutation_res.get("survivors"):
+                    mutation_res["ratchet_hardening_candidates"] = _mutation_mod.draft_ratchet_candidates_from_mutants(mutation_res)
 
             is_advisory = bool(preflight or review_only)
             verify_src = (
@@ -1219,6 +1308,9 @@ def run_gate(
                 "risk_level": risk_level,
                 "high_risk_files": high_risk_files,
                 "impact_map": impact,
+                "secret_scan": secret_scan_res,
+                "scanner_evidence": configured_scanner_res,
+                **({"mutation_adequacy": mutation_res} if mutation_res is not None else {}),
                 "remediation_aware": bool(rem_ctx),
                 "remediation_round": int((rem_ctx or {}).get("remediation_round") or 0),
                 "auto_ran_changed_tests": executed_auto_changed_tests,

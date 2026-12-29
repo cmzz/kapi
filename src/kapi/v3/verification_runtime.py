@@ -195,13 +195,17 @@ def run_controlled_probe(
     finding_id: str = "",
     timeout_sec: int = 30,
     runtime_info: dict[str, Any] | None = None,
+    claim_bound: bool = False,
+    allow_refute_on_pass: bool = True,
 ) -> dict[str, Any]:
     """Execute one allow-listed, env-scrubbed empirical probe inside `scratch_dir` against read-only `checkout_dir`.
 
     Returns a structured Evidence Receipt:
-    - `probe_status`: `"CONFIRMED"` (probe exited non-zero cleanly, confirming bug),
-      `"REFUTED"` (probe exited 0, disproving suspected defect),
-      `"INCONCLUSIVE"` (timeout or disallowed command), or `"MUTATED"` (checkout modified!).
+    - `probe_status`: `"CONFIRMED"` (probe exited non-zero with positive assertion/test failure),
+      `"REFUTED"` (only when `allow_refute_on_pass=True` AND exit 0 is backed by actual executed
+      assertions/tests — NEVER from a bare no-op exit 0 or 0-test pytest run!),
+      `"INCONCLUSIVE"` (timeout, disallowed command, infra error, or unverified exit 0),
+      or `"MUTATED"` (checkout modified!).
     """
     t0 = time.monotonic()
     co = Path(checkout_dir).resolve()
@@ -281,24 +285,26 @@ def run_controlled_probe(
         stderr_tail = _oracle._redact((proc.stderr or "")[-800:])
     except subprocess.TimeoutExpired:
         post_hash = _snapshot_tree_hash(co)
+        immutable = post_hash == pre_hash
         return {
             "ok": False,
             "finding_id": finding_id,
-            "probe_status": "INCONCLUSIVE",
-            "evidence_level": "E1",
-            "reason": f"probe_timed_out:{timeout_sec}s",
-            "checkout_immutable": post_hash == pre_hash,
+            "probe_status": "MUTATED" if not immutable else "INCONCLUSIVE",
+            "evidence_level": "E0" if not immutable else "E1",
+            "reason": "probe_mutated_checkout_before_timeout" if not immutable else f"probe_timed_out:{timeout_sec}s",
+            "checkout_immutable": immutable,
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
     except OSError as exc:
         post_hash = _snapshot_tree_hash(co)
+        immutable = post_hash == pre_hash
         return {
             "ok": False,
             "finding_id": finding_id,
-            "probe_status": "INCONCLUSIVE",
-            "evidence_level": "E1",
-            "reason": f"probe_os_error:{exc}",
-            "checkout_immutable": post_hash == pre_hash,
+            "probe_status": "MUTATED" if not immutable else "INCONCLUSIVE",
+            "evidence_level": "E0" if not immutable else "E1",
+            "reason": "probe_mutated_checkout_before_os_error" if not immutable else f"probe_os_error:{exc}",
+            "checkout_immutable": immutable,
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -333,6 +339,7 @@ def run_controlled_probe(
         "IndentationError:",
         "FileNotFoundError:",
         "PermissionError:",
+        "NameError:",
         "command not found",
         "No such file or directory",
         "ERROR collecting ",
@@ -347,13 +354,37 @@ def run_controlled_probe(
         "Assertion failed",
         "Expected ",
         "KAPI_PROBE_REPRODUCED",
-        "Traceback (most recent call last):",
     )
     is_pytest_cmd = exe_name == "pytest" or ("-m" in probe_cmd and "pytest" in probe_cmd)
+    cmd_str = " ".join(str(x) for x in probe_cmd)
+    has_inline_assert = ("assert " in cmd_str) or ("KAPI_PROBE_REFUTED" in combined_out)
+
+    from . import test_evidence as _test_ev
+
+    te = _test_ev.extract_test_evidence(cmd_str, stdout_tail, stderr_tail, exit_code=rc)
+    eff_claim_bound = bool(claim_bound)
+
     if rc == 0:
-        status = "REFUTED"
-        ev_level = "E1"
-        reason = None
+        if not allow_refute_on_pass:
+            status = "INCONCLUSIVE"
+            ev_level = "E1"
+            reason = "probe_pass_does_not_refute_claim"
+            eff_claim_bound = False
+        elif te.get("is_test_runner") and te.get("zero_executed"):
+            status = "INCONCLUSIVE"
+            ev_level = "E1"
+            reason = "probe_exit_zero_no_tests_executed"
+            eff_claim_bound = False
+        elif not (has_inline_assert or (te.get("is_test_runner") and (te.get("executed") or 0) > 0)):
+            status = "INCONCLUSIVE"
+            ev_level = "E1"
+            reason = "probe_exit_zero_unverified_claim"
+            eff_claim_bound = False
+        else:
+            status = "REFUTED"
+            ev_level = "E1"
+            reason = None
+            eff_claim_bound = bool(claim_bound or ("KAPI_PROBE_REFUTED" in combined_out) or has_inline_assert)
     elif (
         rc < 0
         or rc >= 126
@@ -364,15 +395,18 @@ def run_controlled_probe(
         status = "INCONCLUSIVE"
         ev_level = "E1"
         reason = f"probe_infra_or_unverified_exit:rc={rc}"
+        eff_claim_bound = False
     else:
         status = "CONFIRMED"
         ev_level = "E3"
         reason = None
+        eff_claim_bound = True
     return {
         "ok": status in ("CONFIRMED", "REFUTED"),
         "finding_id": finding_id,
         "probe_status": status,
         "evidence_level": ev_level,
+        "claim_bound": eff_claim_bound,
         **({"reason": reason} if reason else {}),
         "exit_code": rc,
         "checkout_immutable": True,
@@ -380,3 +414,76 @@ def run_controlled_probe(
         "stderr_tail": stderr_tail,
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }
+
+
+def _find_related_python_tests(checkout_dir: Path, target_rel: str) -> list[str]:
+    """Find trusted existing pytest test file(s) matching a target source file."""
+    stem = Path(target_rel).stem
+    if not stem or stem == "__init__":
+        return []
+    candidates: list[str] = []
+    for pattern in (f"test_{stem}.py", f"{stem}_test.py"):
+        for hit in sorted(checkout_dir.rglob(pattern)):
+            if hit.is_file() and ".git" not in hit.parts:
+                candidates.append(hit.relative_to(checkout_dir).as_posix())
+                if len(candidates) >= 2:
+                    return candidates
+    return candidates
+
+
+def run_disputed_finding_probes(
+    *,
+    repo_root: Path,
+    checkout_dir: Path,
+    scratch_dir: Path,
+    findings: list[dict[str, Any]],
+    max_probes: int = 2,
+    timeout_sec: int = 20,
+) -> dict[str, dict[str, Any]]:
+    """Run bounded trusted test-selector probes for disputed uncorroborated high-impact findings.
+
+    NEVER executes arbitrary reviewer-supplied command strings. Only runs trusted existing
+    test files mapped from the finding's anchored file path. Existing passing tests return
+    `INCONCLUSIVE` (`allow_refute_on_pass=False`) so they NEVER silently erase an unexercised bug!
+    """
+    if not findings or max_probes <= 0:
+        return {}
+    co = Path(checkout_dir).resolve()
+    sc = Path(scratch_dir).resolve()
+    sc.mkdir(parents=True, exist_ok=True)
+    rt = prepare_shared_readonly_runtime(Path(repo_root).resolve(), co, sc)
+    py_bin = str(rt.get("python_bin") or "")
+    if not py_bin:
+        return {}
+
+    receipts: dict[str, dict[str, Any]] = {}
+    ran = 0
+    seen_targets: set[str] = set()
+    for f in findings:
+        if ran >= max_probes:
+            break
+        if not isinstance(f, dict):
+            continue
+        rel = str(f.get("file") or "").strip()
+        if not rel or not rel.endswith(".py") or rel in seen_targets:
+            continue
+        tests = _find_related_python_tests(co, rel)
+        if not tests:
+            continue
+        seen_targets.add(rel)
+        fid = str(f.get("finding_id") or "")
+        test_paths = [str((co / t).resolve()) for t in tests]
+        rec = run_controlled_probe(
+            checkout_dir=co,
+            scratch_dir=sc,
+            probe_cmd=[py_bin, "-m", "pytest", "-q", *test_paths],
+            finding_id=fid,
+            timeout_sec=timeout_sec,
+            runtime_info=rt,
+            claim_bound=True,
+            allow_refute_on_pass=False,
+        )
+        key = fid or f"{rel}:{f.get('line', 0)}"
+        receipts[key] = rec
+        ran += 1
+    return receipts

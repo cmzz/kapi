@@ -409,9 +409,11 @@ def _validate_verifier_policy(
     verifier_profile: _router.ModelProfile,
     generator_identities: list[str] | None = None,
 ) -> None:
-    """Enforce Generation ⊥ Verification (canonical upstream) and forbid cheap/MiMo verifiers."""
+    """Enforce Generation ⊥ Verification (canonical upstream) and forbid cheap/MiMo/unpinned verifiers."""
     if is_cheap_or_mimo_verifier(verifier_profile):
         raise ReadonlyReviewError(f"readonly_verifier_cheap_forbidden:{verifier_profile.name} (tier={verifier_profile.tier})")
+    if _router.infer_underlying_vendor(verifier_profile) is None:
+        raise ReadonlyReviewError(f"readonly_verifier_unpinned_vendor:{verifier_profile.name}")
     for gp in generator_profiles:
         gen_ident = _router.canonical_profile_identity(gp)
         if _router.identities_conflict(gen_ident, verifier_profile):
@@ -832,7 +834,10 @@ def _build_review_prompt(
             "\n## Specialized Review Lens: Adversarial Security, Fail-Open & Sibling-Invariant Sweep\n"
             "Adopt an adversarial Red-Team mindset. Hunt for auth/tenant bypasses, revoked-data leaks on fallback "
             "paths, fail-open `if store is not None:` checks, spoofing/tampering vectors, and sweep EVERY sibling "
-            "handler/tool in the same file and module for identical defects."
+            "handler/tool in the same file and module for identical defects.\n"
+            "False-Positive Exclusion Discipline: Do NOT emit blocking findings for purely theoretical DoS on "
+            "trusted local CLI inputs, style/naming nits, already-validated/sanitized values, or test-only dummy "
+            "fixtures unless a concrete exploitability or bypass path exists in production code."
         )
     lines.append("")
     lines.append(
@@ -877,26 +882,49 @@ def _default_engine_runner(
     pt = portable_timeout or _proc_mod._portable_timeout_bin(None)
     eff_effort = reasoning_effort if reasoning_effort in ("low", "medium", "high") else "medium"
 
-    if "codex" in vendor_l or "codex" in bin_l:
+    # Check explicit CLI binary FIRST so multi-model host profiles (e.g. `agy-claude`
+    # with cli_bin="agy" and model="claude-opus-5-5-high") always route to the right CLI engine.
+    eff_model = _router._model(verifier_profile) or None
+    if "agy" in bin_l:
+        raw_bin = verifier_profile.cli_bin or "agy"
+        resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
+        if not resolved_bin:
+            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
+        engine: _engines.ReviewEngine = _engines.AgyEngine(resolved_bin, model=eff_model, reasoning_effort=eff_effort)
+    elif "codex" in bin_l:
         raw_bin = verifier_profile.cli_bin or "codex"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
         if not resolved_bin:
             raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
         strict_schema = _schema.to_codex_strict_schema(READONLY_REVIEW_SCHEMA)
         schema_path.write_text(json.dumps(strict_schema, ensure_ascii=False), encoding="utf-8")
-        engine: _engines.ReviewEngine = _engines.CodexEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort=eff_effort)
-    elif "anthropic" in vendor_l or "claude" in bin_l:
+        engine = _engines.CodexEngine(resolved_bin, model=eff_model, reasoning_effort=eff_effort)
+    elif "claude" in bin_l:
         raw_bin = verifier_profile.cli_bin or "claude"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
         if not resolved_bin:
             raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
-        engine = _engines.ClaudeEngine(resolved_bin, model=verifier_profile.model or None)
-    elif "google" in vendor_l or "agy" in bin_l:
+        engine = _engines.ClaudeEngine(resolved_bin, model=eff_model)
+    elif "codex" in vendor_l or "openai" in vendor_l:
+        raw_bin = verifier_profile.cli_bin or "codex"
+        resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
+        if not resolved_bin:
+            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
+        strict_schema = _schema.to_codex_strict_schema(READONLY_REVIEW_SCHEMA)
+        schema_path.write_text(json.dumps(strict_schema, ensure_ascii=False), encoding="utf-8")
+        engine = _engines.CodexEngine(resolved_bin, model=eff_model, reasoning_effort=eff_effort)
+    elif "anthropic" in vendor_l:
+        raw_bin = verifier_profile.cli_bin or "claude"
+        resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
+        if not resolved_bin:
+            raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
+        engine = _engines.ClaudeEngine(resolved_bin, model=eff_model)
+    elif "google" in vendor_l:
         raw_bin = verifier_profile.cli_bin or "agy"
         resolved_bin = shutil.which(raw_bin) or (raw_bin if Path(raw_bin).is_file() else None)
         if not resolved_bin:
             raise ReadonlyReviewError(f"readonly_review_binary_missing:{raw_bin}", infra_blocked=True)
-        engine = _engines.AgyEngine(resolved_bin, model=verifier_profile.model or None, reasoning_effort=eff_effort)
+        engine = _engines.AgyEngine(resolved_bin, model=eff_model, reasoning_effort=eff_effort)
     else:
         raise ReadonlyReviewError(f"readonly_review_unsupported_engine:{verifier_profile.name}")
 
@@ -981,6 +1009,7 @@ def run_readonly_review(
     intent_brief: dict[str, Any] | None = None,
     focus_checklist: str = "",
     probe_results: dict[str, dict[str, Any]] | None = None,
+    scanner_findings: list[dict[str, Any]] | None = None,
     require_corroboration_for_high: bool = False,
     max_transient_retries: int | None = None,
 ) -> ReadonlyReviewResult:
@@ -1075,8 +1104,14 @@ def run_readonly_review(
                             mounted[c0.repo_key], c0.base_sha, c0.candidate_sha, changed_files=changed_by_repo.get(c0.repo_key)
                         )
                 else:
-                    # Multi-repo workspace review: compute per-repo domain_context safely and qualify paths!
+                    # Multi-repo workspace review: merge symbols, callers, siblings, hazards AND domain_context!
                     merged_dc: dict[str, Any] = {}
+                    merged_syms: list[dict[str, Any]] = []
+                    merged_callers: list[dict[str, Any]] = []
+                    merged_caller_files: set[str] = set()
+                    merged_sibs: list[dict[str, Any]] = []
+                    merged_hazards: list[dict[str, Any]] = []
+                    merged_gaps: set[str] = set()
                     for cand in candidates:
                         if not (cand.base_sha and cand.candidate_sha and cand.base_sha != cand.candidate_sha):
                             continue
@@ -1086,6 +1121,23 @@ def run_readonly_review(
                             cand.candidate_sha,
                             changed_files=changed_by_repo.get(cand.repo_key),
                         )
+                        rk_prefix = cand.repo_key
+                        for s_item in (sub_imp.get("changed_symbols") or ()):
+                            if isinstance(s_item, dict):
+                                merged_syms.append({**s_item, "repo": rk_prefix, "file": f"{rk_prefix}/{s_item.get('file', '')}"})
+                        for c_item in (sub_imp.get("direct_callers") or ()):
+                            if isinstance(c_item, dict):
+                                cf = f"{rk_prefix}/{c_item.get('caller_file', '')}"
+                                merged_callers.append({**c_item, "repo": rk_prefix, "caller_file": cf})
+                                merged_caller_files.add(cf)
+                        for sib_item in (sub_imp.get("sibling_implementations") or ()):
+                            if isinstance(sib_item, dict):
+                                merged_sibs.append({**sib_item, "repo": rk_prefix, "file": f"{rk_prefix}/{sib_item.get('file', '')}"})
+                        for h_item in (sub_imp.get("fail_open_hazards") or ()):
+                            if isinstance(h_item, dict):
+                                merged_hazards.append({**h_item, "repo": rk_prefix, "file": f"{rk_prefix}/{h_item.get('file', '')}"})
+                        for gap in (sub_imp.get("analysis_gaps") or ()):
+                            merged_gaps.add(f"{rk_prefix}:{gap}")
                         sub_dc = sub_imp.get("domain_context")
                         if isinstance(sub_dc, dict) and sub_dc:
                             if not merged_dc:
@@ -1115,16 +1167,16 @@ def run_readonly_review(
                                 for entry in (sub_dc.get(key_list) or ()):
                                     if isinstance(entry, dict):
                                         merged_dc[key_list].append({**entry, "file": f"{cand.repo_key}/{entry.get('file', '')}"})
-                    if merged_dc:
+                    if merged_dc or merged_syms or merged_callers or merged_sibs or merged_hazards:
                         eff_impact = {
                             "changed_files_count": len(all_changed_files),
-                            "changed_symbols": [],
-                            "direct_callers": [],
-                            "caller_files": [],
-                            "sibling_implementations": [],
-                            "fail_open_hazards": [],
-                            "analysis_gaps": [],
-                            "domain_context": merged_dc,
+                            "changed_symbols": merged_syms[:40],
+                            "direct_callers": merged_callers[:30],
+                            "caller_files": sorted(merged_caller_files)[:30],
+                            "sibling_implementations": merged_sibs[:24],
+                            "fail_open_hazards": merged_hazards[:24],
+                            "analysis_gaps": sorted(merged_gaps)[:12],
+                            **({"domain_context": merged_dc} if merged_dc else {}),
                         }
 
             raw_dc_val = eff_impact.get("domain_context") if isinstance(eff_impact, dict) else None
@@ -1189,6 +1241,10 @@ def run_readonly_review(
                     candidates[0].repo_root, mounted[primary_key], verifier_scratch
                 )
 
+            from . import scanner_evidence as _scanner_ev
+
+            scanner_brief_str = _scanner_ev.format_scanner_findings_for_prompt(scanner_findings)
+
             def _make_prompt(lens: str) -> str:
                 p_txt = _build_review_prompt(
                     title=title,
@@ -1205,6 +1261,8 @@ def run_readonly_review(
                     domain_packs_text=domain_packs_str,
                     repo_focus_text=repo_focus_str,
                 )
+                if scanner_brief_str:
+                    p_txt = p_txt + "\n\n" + scanner_brief_str + "\n"
                 if verifier_scratch is not None:
                     rt_lines = ""
                     if runtime_info:
@@ -1394,6 +1452,7 @@ def run_readonly_review(
                 reviewer_buckets,
                 impact_map=eff_impact,
                 probe_results=probe_results,
+                scanner_findings=scanner_findings,
                 require_corroboration_for_high=require_corroboration_for_high,
             )
             final_verdict = str(adj["verdict"])
@@ -1418,7 +1477,7 @@ def run_readonly_review(
                 mutated_repos=[],
                 rejection_reason=final_rej,
                 verifier_profile=verifier_profile.name,
-                verifier_vendor=verifier_profile.vendor,
+                verifier_vendor=_router.infer_underlying_vendor(verifier_profile) or verifier_profile.vendor,
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 candidate_commits=candidate_commits,
                 raw_verdict="reject" if any_raw_reject else "approve",

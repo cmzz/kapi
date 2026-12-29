@@ -291,6 +291,12 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
         cli_args=("--mode", "auto", "--sandbox", "--output-format", "json", "--print"),
         input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
     ),
+    "agy-claude": ModelProfile(
+        name="agy-claude", vendor="anthropic", adapter="cli", tier="premium",
+        model="claude-opus-5-5-high", cli_bin="agy",
+        cli_args=("--mode", "auto", "--sandbox", "--output-format", "json", "--print"),
+        input_usd_per_1m=0, output_usd_per_1m=0, reservation_usd=0.5,
+    ),
     "qoder": ModelProfile(
         name="qoder", vendor="qoder", adapter="cli", tier="mid",
         model="", cli_bin="qoder", cli_args=("--permission-mode", "accept_edits", "--output-format", "json", "-p"),
@@ -465,6 +471,55 @@ def _is_valid_http_url(url: str) -> bool:
 
 _AGGREGATOR_VENDORS = {"opencode", "aider", "qoder", "t3", "cursor"}
 
+# Multi-model host CLIs whose binary can authentically invoke genuinely orthogonal
+# upstream model families (e.g., `agy --model gemini-4-neon-high` [google] vs
+# `agy --model claude-opus-5-5-high` [anthropic]). Same upstream vendor ALWAYS conflicts!
+_MULTI_MODEL_HOST_BINS = frozenset({"agy", "cursor", "cursor-agent", "opencode"})
+
+# Single-vendor CLIs whose binary ONLY serves one upstream vendor (cannot be spoofed via --model!).
+_SINGLE_VENDOR_CLI_BINS: dict[str, str] = {
+    "codex": "openai",
+    "claude": "anthropic",
+}
+
+
+def with_model_override(profile: ModelProfile, model: str | None) -> ModelProfile:
+    """Return a profile copy with an explicit `--model` override applied cleanly.
+
+    Fail-closed: rejects model overrides that attempt to spoof an incompatible upstream
+    vendor on a single-vendor CLI (e.g. `codex --model claude-opus-5-5-high`).
+    """
+    override = (model or "").strip()
+    if not override:
+        return profile
+    bin_name = Path(profile.cli_bin or "").name.strip().lower()
+    expected_vendor = _SINGLE_VENDOR_CLI_BINS.get(bin_name)
+    if expected_vendor:
+        parts = [p for p in override.lower().replace(":", "/").split("/") if p]
+        inferred: str | None = None
+        for tok in reversed(parts):
+            c = _canonicalize_vendor_token(tok)
+            if c:
+                inferred = c
+                break
+        if inferred is not None and inferred != expected_vendor:
+            raise RouterError(
+                f"model_vendor_mismatch:profile={profile.name}(bin={bin_name},vendor={expected_vendor}),model={override}(inferred={inferred})"
+            )
+    cleaned_args: list[str] = []
+    skip_next = False
+    for arg in profile.cli_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("--model", "-m"):
+            skip_next = True
+            continue
+        if arg.startswith("--model="):
+            continue
+        cleaned_args.append(arg)
+    return replace(profile, model=override, cli_args=tuple(cleaned_args))
+
 _KNOWN_CANONICAL_VENDORS = {"deepseek", "alibaba", "openai", "anthropic", "xiaomi", "zhipu", "moonshot", "minimax", "local-ollama", "google"}
 
 _MODEL_VENDOR_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -512,7 +567,12 @@ def _model_args(args: tuple[str, ...]) -> list[str]:
 def infer_underlying_vendor(profile: ModelProfile) -> str | None:
     """Infer the upstream behind the actual model selection, not the product."""
     raw_vendor = profile.vendor.strip().lower()
+    bin_name = Path(profile.cli_bin or "").name.strip().lower()
+    # Single-vendor CLIs (`codex`, `claude`) are bound to their native upstream vendor
+    # unless explicitly redirected via an aggregator; prevent model-name spoofing!
+    fixed_vendor = _SINGLE_VENDOR_CLI_BINS.get(bin_name)
     agg = is_aggregator_profile(profile)
+    is_multi_host = bin_name in _MULTI_MODEL_HOST_BINS
     candidates = [c.lower() for c in _model_args(profile.cli_args)]
     m_name = profile.model.strip().lower()
     if m_name and m_name not in ("opencode-default", "aider-default", "default", profile.name.strip().lower()):
@@ -522,9 +582,22 @@ def infer_underlying_vendor(profile: ModelProfile) -> str | None:
         for token in reversed(parts):
             canon = _canonicalize_vendor_token(token)
             if canon:
+                if fixed_vendor and canon != fixed_vendor:
+                    # Refuse spoofing a single-vendor CLI as a different vendor
+                    return fixed_vendor
                 return canon
 
-    if agg and (not candidates or candidates[0] in ("auto", "router-auto", "default")):
+    if fixed_vendor:
+        return fixed_vendor
+    # Multi-model hosts (`agy`, `cursor`, `opencode`) MUST have a pinned recognizable model;
+    # `auto`/`default`/unrecognized model strings fail closed as unpinned!
+    if (agg or is_multi_host) and (not candidates or candidates[0] in ("auto", "router-auto", "default") or is_multi_host):
+        if is_multi_host and not candidates:
+            return None
+        if candidates and candidates[0] in ("auto", "router-auto", "default"):
+            return None
+        if is_multi_host:
+            return None
         return None
     if not agg:
         return _canonicalize_vendor_token(raw_vendor)
@@ -589,9 +662,22 @@ def identities_conflict(gen_ident: str, ver_profile: ModelProfile) -> bool:
     blocked = _AGGREGATOR_VENDORS | {"unpinned-aggregator"}
     if gen[0] in blocked or ver[0] in blocked:
         return True
-    if (_canonicalize_vendor_token(gen[0]) or gen[0]) == ver[0]:
+    gen_canon = _canonicalize_vendor_token(gen[0]) or gen[0]
+    if gen_canon == ver[0]:
         return True
-    return len(gen) >= 3 and bool(gen[2]) and gen[1:3] == ver[1:3]
+    # Allow two profiles sharing a multi-model host CLI binary (e.g. `agy` running
+    # Google Gemini vs `agy` running Anthropic Claude) ONLY when BOTH resolve to
+    # distinct known upstream model vendors (checked above).
+    if len(gen) >= 3 and bool(gen[2]) and gen[1:3] == ver[1:3]:
+        if (
+            gen[1] == "cli"
+            and gen[2] in _MULTI_MODEL_HOST_BINS
+            and gen_canon in _KNOWN_CANONICAL_VENDORS
+            and ver[0] in _KNOWN_CANONICAL_VENDORS
+        ):
+            return False
+        return True
+    return False
 
 
 def assert_cross_vendor(generator_name: str, verifier_name: str, profiles: dict[str, ModelProfile] | None = None) -> tuple[ModelProfile, ModelProfile]:

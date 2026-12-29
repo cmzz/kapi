@@ -113,6 +113,10 @@ def resolve_config_for_adapter(
     cfg: verify_recipes.VerifyConfig
     if verify_config_rel:
         cfg = verify_recipes.load_verify_config(wt, verify_config_rel)
+        if verify_recipes.is_ratchet_only_verify_config(cfg):
+            baseline = verify_recipes._detect_baseline_without_verify_toml(wt)
+            if baseline is not None:
+                cfg = verify_recipes.compose_verify_configs(baseline, cfg)
     elif checks_json:
         cfg = verify_recipes.parse_checks_spec(checks_json, wt)
     elif test_cmd:
@@ -146,17 +150,9 @@ def resolve_config_for_adapter(
     if auto_deps and cfg.deps is None:
         detected = verify_recipes.detect_auto_deps(wt)
         if detected is not None:
-            cfg = verify_recipes.VerifyConfig(
-                version=cfg.version,
-                source_path=cfg.source_path,
-                checks=cfg.checks,
-                preflight_requires_bin=cfg.preflight_requires_bin,
-                preflight_checks=cfg.preflight_checks,
-                prepare_checks=cfg.prepare_checks,
-                protected_paths=cfg.protected_paths,
-                detected_stack=cfg.detected_stack,
-                deps=detected,
-            )
+            from dataclasses import replace as _dc_replace
+
+            cfg = _dc_replace(cfg, deps=detected)
     return cfg
 
 

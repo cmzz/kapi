@@ -361,6 +361,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chk_draft.add_argument("--overwrite", action="store_true", help="允许覆盖已有草稿文件")
     p_chk_draft.set_defaults(handler=_make_handler("ratchet", "cli_draft"), _cmd_path="checks draft")
 
+    p_chk_harden = sub_checks.add_parser("harden", help="Diff 级变异测试探测薄弱测试并生成 Ratchet 加固草稿")
+    p_chk_harden.add_argument("--repo", default=None, help="目标仓库路径（默认当前 git 根）")
+    p_chk_harden.add_argument("--base", default=None, help="基线 commit/分支（默认 merge-base with main 或 HEAD~1）")
+    p_chk_harden.add_argument("--head", default="HEAD", help="候选 commit（默认 HEAD）")
+    p_chk_harden.add_argument("--mode", choices=["sampled", "full"], default="sampled")
+    p_chk_harden.add_argument("--mutant-budget", dest="mutant_budget", type=int, default=12)
+    p_chk_harden.add_argument("--test-cmd", dest="test_cmd", default=None, help="可选测试命令（空格分词，无 shell）")
+    p_chk_harden.set_defaults(handler=_make_handler("ratchet", "cli_harden"), _cmd_path="checks harden")
+
     # ===== Kapi 3.0 =====
     from .v3.cli_v3 import register_v3_parsers
 

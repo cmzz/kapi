@@ -69,7 +69,8 @@ def select_panel_verifiers(
 
     prim_ident = _router.canonical_profile_identity(primary_profile)
     # Preferred deterministic order for selecting a second orthogonal premium verifier
-    preferred_order = ("claude", "codex", "agy")
+    # (includes `agy-claude` so users with only `agy` + `codex` still get full 3-vendor orthogonality)
+    preferred_order = ("claude", "codex", "agy", "agy-claude")
     ordered_names = [n for n in preferred_order if n in profiles] + [n for n in sorted(profiles) if n not in preferred_order]
 
     secondary: _router.ModelProfile | None = None
@@ -138,6 +139,7 @@ def run_review_panel(
     intent_brief: dict[str, Any] | None = None,
     focus_checklist: str = "",
     probe_results: dict[str, dict[str, Any]] | None = None,
+    scanner_findings: list[dict[str, Any]] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, Any]:
     """Execute 1-verifier Tier-A or 2-vendor parallel Tier-B review panel with E0-E4 adjudication."""
@@ -193,6 +195,7 @@ def run_review_panel(
             intent_brief=intent_brief,
             focus_checklist=focus_checklist,
             probe_results=probe_results,
+            scanner_findings=scanner_findings,
             require_corroboration_for_high=False,
         )
         out = rr.to_dict()
@@ -226,6 +229,7 @@ def run_review_panel(
             intent_brief=intent_brief,
             focus_checklist=focus_checklist,
             probe_results=None,
+            scanner_findings=scanner_findings,
             require_corroboration_for_high=False,
         )
 
@@ -322,8 +326,91 @@ def run_review_panel(
         reviewer_buckets,
         impact_map=impact_map,
         probe_results=probe_results,
+        scanner_findings=scanner_findings,
         require_corroboration_for_high=(len(results) >= 2),
     )
+
+    # v3.5.0 Empirical E3 Probe Wiring: when `empirical=True` and no caller-supplied probes
+    # were given, run up to 2 bounded trusted test probes for disputed uncorroborated high findings.
+    auto_probe_receipts: dict[str, dict[str, Any]] = {}
+    if empirical and not probe_results and candidates:
+        disputed_highs = [
+            nb
+            for nb in (adj.get("non_blocking") or ())
+            if isinstance(nb, dict) and nb.get("adjudication_status") == "INCONCLUSIVE_SINGLE_REVIEWER"
+        ]
+        if disputed_highs:
+            import tempfile as _tempfile
+            from . import verification_runtime as _vr_rt
+
+            cand_by_key = {c.repo_key: c for c in candidates}
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for df in disputed_highs:
+                rk = str(df.get("repo") or candidates[0].repo_key)
+                if rk not in cand_by_key:
+                    rk = candidates[0].repo_key
+                grouped.setdefault(rk, []).append(df)
+
+            remaining_probes = 2
+            for rk, sub_findings in grouped.items():
+                if remaining_probes <= 0:
+                    break
+                target_cand = cand_by_key[rk]
+                with _tempfile.TemporaryDirectory(prefix="kapi-panel-probe-") as p_td:
+                    p_root = Path(p_td)
+                    co_dir = p_root / "co"
+                    sc_dir = p_root / "scratch"
+                    cl = _ro_review._git(target_cand.repo_root, "clone", "--quiet", "--shared", "--no-checkout", "--", str(target_cand.repo_root.resolve()), str(co_dir))
+                    if cl.returncode == 0:
+                        co = _ro_review._git(co_dir, "checkout", "--quiet", "--detach", target_cand.candidate_sha)
+                        if co.returncode == 0:
+                            _ro_review._set_tree_readonly(co_dir, True)
+                            try:
+                                sub_receipts = _vr_rt.run_disputed_finding_probes(
+                                    repo_root=target_cand.repo_root,
+                                    checkout_dir=co_dir,
+                                    scratch_dir=sc_dir,
+                                    findings=sub_findings,
+                                    max_probes=remaining_probes,
+                                    timeout_sec=20,
+                                )
+                                auto_probe_receipts.update(sub_receipts)
+                                remaining_probes -= len(sub_receipts)
+                            finally:
+                                _ro_review._set_tree_readonly(co_dir, False)
+
+            # Fail closed immediately if ANY empirical probe mutated the read-only checkout!
+            if any(
+                isinstance(pr, dict) and (pr.get("probe_status") == "MUTATED" or pr.get("checkout_immutable") is False)
+                for pr in auto_probe_receipts.values()
+            ):
+                return {
+                    "verdict": "reject",
+                    "summary": "Empirical probe mutated read-only candidate checkout",
+                    "blocking": [],
+                    "non_blocking": [],
+                    "noise": [],
+                    "escalation_findings": [],
+                    "mutated_repos": sorted(grouped.keys()),
+                    "rejection_reason": "readonly_review_checkout_mutated",
+                    "verifier_profile": "+".join(r.verifier_profile for r in results),
+                    "verifier_vendor": "+".join(r.verifier_vendor for r in results),
+                    "panel_mode": plan["panel_mode"],
+                    "panel_tier": plan["panel_tier"],
+                    "panel_verifiers": [r.verifier_profile for r in results],
+                    "panel_vendors": sorted({r.verifier_vendor for r in results}),
+                    "panel_degraded_reason": "; ".join(errors) if errors else None,
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "candidate_commits": results[0].candidate_commits,
+                }
+            if auto_probe_receipts:
+                adj = _adjudicator.adjudicate_findings(
+                    reviewer_buckets,
+                    impact_map=impact_map,
+                    probe_results=auto_probe_receipts,
+                    scanner_findings=scanner_findings,
+                    require_corroboration_for_high=(len(results) >= 2),
+                )
 
     final_verdict = str(adj["verdict"])
     final_rej = adj["rejection_reason"]

@@ -1359,3 +1359,50 @@ def cli_audit(args) -> None:
         _io.emit_error("checks_audit_failed", str(exc), exit_code=1)
         return
     _io.emit(out)
+
+
+def cli_harden(args) -> None:
+    import shlex as _shlex
+    from . import _io
+    from .v3 import mutation as _mutation
+
+    try:
+        repo = _resolve_repo_for_cli(args)
+        head_ref = str(getattr(args, "head", "HEAD") or "HEAD").strip()
+        if not head_ref or head_ref.startswith("-"):
+            raise RatchetError(f"invalid_head_ref:{head_ref!r}")
+        head_sha = _git_rev_parse(repo, head_ref)
+        raw_base = getattr(args, "base", None)
+        if raw_base:
+            base_ref = str(raw_base).strip()
+            if not base_ref or base_ref.startswith("-"):
+                raise RatchetError(f"invalid_base_ref:{base_ref!r}")
+            base_sha = _git_rev_parse(repo, base_ref)
+        else:
+            mb = subprocess.run(
+                ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "merge-base", "main", head_sha],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if mb.returncode == 0 and mb.stdout.strip() and mb.stdout.strip() != head_sha:
+                base_sha = mb.stdout.strip()
+            else:
+                base_sha = _git_rev_parse(repo, f"{head_sha}~1")
+        raw_tc = getattr(args, "test_cmd", None)
+        test_argv = _shlex.split(raw_tc) if raw_tc else None
+        mres = _mutation.run_diff_mutation_suite(
+            repo,
+            base_sha,
+            head_sha,
+            mode=str(getattr(args, "mode", "sampled") or "sampled"),
+            mutant_budget=int(getattr(args, "mutant_budget", 12) or 12),
+            test_argv=test_argv,
+        )
+        mres["base_sha"] = base_sha
+        mres["head_sha"] = head_sha
+        mres["ratchet_hardening_candidates"] = _mutation.draft_ratchet_candidates_from_mutants(mres)
+    except Exception as exc:
+        _io.emit_error("checks_harden_failed", str(exc), exit_code=1)
+        return
+    _io.emit(mres)
