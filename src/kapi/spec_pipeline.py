@@ -395,15 +395,18 @@ def _spec_routing_violations(cfg: Config, p: _paths.Paths, *, engine_name: str |
     # runtime_host 不同的显式 writer 配置，静默忽略会让配置与实际身份漂移——
     # 按既有"路由错误可观察"原则显式拒绝。
     explicit_writer = cfg.spec_writer.backend
-    if (p.runtime_host != "claude" and explicit_writer is not None and explicit_writer != p.runtime_host):
+    _host_only_writers = ("agy", "cursor", "t3")
+    if (
+        (p.runtime_host != "claude" and explicit_writer is not None and explicit_writer != p.runtime_host)
+        or (p.runtime_host == "claude" and explicit_writer in _host_only_writers)
+    ):
         violations.append(
             {
                 "rule": "spec_writer_host_mismatch",
                 "detail": (
                     f"[spec_writer].backend={explicit_writer!r} 无法在 "
                     f"{p.runtime_host} runtime 兑现：spec writer 恒为宿主内 "
-                    f"agent（实际身份 {p.runtime_host}）。移除该显式配置或改回 "
-                    "claude runtime。"
+                    f"agent（实际身份 {p.runtime_host}）。移除该显式配置或切换到对应宿主。"
                 ),
             }
         )

@@ -27,6 +27,8 @@ SIGNAL_SEVERITY_DOWNGRADED = "check-severity-downgraded"
 SIGNAL_IGNORE_EXPANDED = "check-ignore-expanded"
 SIGNAL_MANIFEST_TAMPERED = "check-manifest-tampered"
 SIGNAL_VERIFY_WEAKENED = "verify-recipe-weakened"
+SIGNAL_REVIEW_FOCUS_TAMPERED = "review-focus-tampered"
+_REVIEW_FOCUS_REL_LOWER = ".kapi/review-focus.md"
 
 _INLINE_IGNORE_RE = re.compile(
     r"(?:(?:#|//|/\*)\s*(?:ast-grep-ignore|nosemgrep|semgrep-ignore|eslint-disable)\b|#\s*noqa\b)",
@@ -267,6 +269,14 @@ def detect_weakening(repo_root: Path, base_ref: str, head_ref: str) -> list[dict
     findings: list[dict[str, Any]] = []
 
     for status, path in changed:
+        if path.replace("\\", "/").removeprefix("./").casefold() == _REVIEW_FOCUS_REL_LOWER:
+            findings.append({
+                "signal": SIGNAL_REVIEW_FOCUS_TAMPERED,
+                "path": path,
+                "detail": f"protected review-focus policy modified ({status}): {path}",
+            })
+            continue
+
         if path == _ratchet.MANIFEST_REL:
             head_manifest_text = _git_show_text(repo, head_ref, path)
             findings.extend(_check_manifest_tampering(base_manifest_text, head_manifest_text))

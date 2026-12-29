@@ -166,6 +166,24 @@ def format_gate_markdown(result: dict[str, Any]) -> str:
             f"- **Verdict**: `{rev.get('verdict', '?')}` | **Verifier(s)**: `{v_prof}` | "
             f"**Panel Tier**: `{p_tier}` | **Effort**: `{effort}` | **Duration**: `{rdur}`"
         )
+        active_packs = rev.get("active_domain_packs") or []
+        repo_focus = rev.get("repo_focus") if isinstance(rev.get("repo_focus"), dict) else None
+        if active_packs or repo_focus:
+            meta_parts: list[str] = []
+            if active_packs:
+                meta_parts.append(f"**Domain Packs**: `{', '.join(str(p) for p in active_packs)}`")
+            if repo_focus:
+                rf_repos = repo_focus.get("repos")
+                if isinstance(rf_repos, list) and len(rf_repos) > 1:
+                    rf_list = ", ".join(
+                        f"`{e.get('repo', '?')}:{e.get('path', '.kapi/review-focus.md')}@{str(e.get('policy_base_sha') or '')[:10]}`"
+                        for e in rf_repos[:6]
+                        if isinstance(e, dict)
+                    )
+                    meta_parts.append(f"**Repo Focus**: {rf_list}")
+                else:
+                    meta_parts.append(f"**Repo Focus**: `{repo_focus.get('path', '.kapi/review-focus.md')}` @ `{str(repo_focus.get('policy_base_sha') or '')[:10]}`")
+            lines.append("- " + " | ".join(meta_parts))
         if rev.get("disputed_downgraded_count") or rev.get("refuted_count"):
             lines.append(
                 f"- **Adjudication**: downgraded_single_reviewer=`{rev.get('disputed_downgraded_count', 0)}`, "

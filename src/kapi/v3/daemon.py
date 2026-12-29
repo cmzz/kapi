@@ -3391,6 +3391,7 @@ def _run_independent_evidence_review(
                                 ),
                                 frozen_sources=contract_obj.get("sources") or {},
                                 oracle_summary=receipt_summary_json,
+                                policy_base_sha=str(contract_obj.get("base_sha") or "") or _ro_base,
                             )
                         ],
                         verifier_profile=ver_profile,

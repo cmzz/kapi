@@ -213,6 +213,7 @@ class RepoCandidate:
     spec_summary: str = ""
     oracle_summary: str = ""
     frozen_sources: dict[str, str] = field(default_factory=dict)
+    policy_base_sha: str | None = None
 
 
 @dataclass
@@ -239,6 +240,8 @@ class ReadonlyReviewResult:
     remediation_round: int = 0
     empirical_runtime: dict[str, Any] | None = None
     has_unexplained_reject: bool = False
+    active_domain_packs: list[str] = field(default_factory=list)
+    repo_focus: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -262,6 +265,8 @@ class ReadonlyReviewResult:
             "deferred_remediation_count": self.deferred_remediation_count,
             "remediation_round": self.remediation_round,
             "has_unexplained_reject": self.has_unexplained_reject,
+            **({"active_domain_packs": list(self.active_domain_packs)} if self.active_domain_packs else {}),
+            **({"repo_focus": dict(self.repo_focus)} if self.repo_focus else {}),
             **({"empirical_runtime": self.empirical_runtime} if self.empirical_runtime else {}),
         }
 
@@ -702,6 +707,8 @@ def _build_review_prompt(
     impact_brief: str = "",
     intent_brief_text: str = "",
     focus_checklist: str = "",
+    domain_packs_text: str = "",
+    repo_focus_text: str = "",
 ) -> str:
     multi = len(candidates) > 1
     lines = [
@@ -757,6 +764,12 @@ def _build_review_prompt(
             )
             lines.append(clean_focus)
             lines.append("")
+    if repo_focus_text:
+        lines.append(repo_focus_text)
+        lines.append("")
+    if domain_packs_text:
+        lines.append(domain_packs_text)
+        lines.append("")
     if impact_brief:
         lines.append(impact_brief)
         lines.append("")
@@ -1040,24 +1053,125 @@ def run_readonly_review(
             # Risk-adaptive reasoning effort + 0-token deterministic attack-surface impact map
             from . import impact_map as _impact_map_mod
             from . import intent as _intent_mod
+            from . import review_packs as _review_packs
             from . import review_plan as _review_plan
+            from . import review_policy as _review_policy
 
             all_changed_files: list[str] = []
+            changed_by_repo: dict[str, list[str]] = {}
             for cand in candidates:
                 nf_p = _git(mounted[cand.repo_key], "diff", "--no-ext-diff", "--name-only", "-z", f"{cand.base_sha}..{cand.candidate_sha}")
-                if nf_p.returncode == 0:
-                    all_changed_files.extend(p for p in (nf_p.stdout or "").split("\0") if p.strip())
+                r_files = [p for p in (nf_p.stdout or "").split("\0") if p.strip()] if nf_p.returncode == 0 else []
+                changed_by_repo[cand.repo_key] = r_files
+                all_changed_files.extend(r_files)
             risk_level, high_risk_files = _review_plan.classify_diff_risk(all_changed_files)
-            req_effort = str(reasoning_effort or "auto").strip().lower()
-            eff_effort = risk_level if req_effort == "auto" else (req_effort if req_effort in ("low", "medium", "high") else "medium")
 
             eff_impact = impact_map
-            if eff_impact is None and len(candidates) == 1:
-                c0 = candidates[0]
-                if c0.base_sha and c0.candidate_sha and c0.base_sha != c0.candidate_sha:
-                    eff_impact = _impact_map_mod.build_impact_map(
-                        mounted[c0.repo_key], c0.base_sha, c0.candidate_sha, changed_files=all_changed_files
+            if eff_impact is None:
+                if len(candidates) == 1:
+                    c0 = candidates[0]
+                    if c0.base_sha and c0.candidate_sha and c0.base_sha != c0.candidate_sha:
+                        eff_impact = _impact_map_mod.build_impact_map(
+                            mounted[c0.repo_key], c0.base_sha, c0.candidate_sha, changed_files=changed_by_repo.get(c0.repo_key)
+                        )
+                else:
+                    # Multi-repo workspace review: compute per-repo domain_context safely and qualify paths!
+                    merged_dc: dict[str, Any] = {}
+                    for cand in candidates:
+                        if not (cand.base_sha and cand.candidate_sha and cand.base_sha != cand.candidate_sha):
+                            continue
+                        sub_imp = _impact_map_mod.build_impact_map(
+                            mounted[cand.repo_key],
+                            cand.base_sha,
+                            cand.candidate_sha,
+                            changed_files=changed_by_repo.get(cand.repo_key),
+                        )
+                        sub_dc = sub_imp.get("domain_context")
+                        if isinstance(sub_dc, dict) and sub_dc:
+                            if not merged_dc:
+                                merged_dc = {
+                                    "signals": dict(sub_dc.get("signals") or {}),
+                                    "dialects": list(sub_dc.get("dialects") or ()),
+                                    "orms": list(sub_dc.get("orms") or ()),
+                                    "touched_tables": list(sub_dc.get("touched_tables") or ()),
+                                    "ddl_files": [],
+                                    "ddl_omitted": 0,
+                                    "read_write_siblings": [],
+                                    "read_write_omitted": 0,
+                                    "tx_lock_sites": [],
+                                    "orm_test_sites": [],
+                                    "analysis_gaps": list(sub_dc.get("analysis_gaps") or ()),
+                                }
+                            else:
+                                for sk, sv in (sub_dc.get("signals") or {}).items():
+                                    merged_dc["signals"][sk] = bool(merged_dc["signals"].get(sk)) or bool(sv)
+                                merged_dc["dialects"] = sorted(set(merged_dc["dialects"]) | set(sub_dc.get("dialects") or ()))
+                                merged_dc["orms"] = sorted(set(merged_dc["orms"]) | set(sub_dc.get("orms") or ()))
+                                merged_dc["touched_tables"] = list(dict.fromkeys([*merged_dc["touched_tables"], *(sub_dc.get("touched_tables") or ())]))[:8]
+                                merged_dc["analysis_gaps"] = sorted(set(merged_dc["analysis_gaps"]) | set(sub_dc.get("analysis_gaps") or ()))[:8]
+                            merged_dc["ddl_omitted"] += int(sub_dc.get("ddl_omitted") or 0)
+                            merged_dc["read_write_omitted"] += int(sub_dc.get("read_write_omitted") or 0)
+                            for key_list in ("ddl_files", "read_write_siblings", "tx_lock_sites", "orm_test_sites"):
+                                for entry in (sub_dc.get(key_list) or ()):
+                                    if isinstance(entry, dict):
+                                        merged_dc[key_list].append({**entry, "file": f"{cand.repo_key}/{entry.get('file', '')}"})
+                    if merged_dc:
+                        eff_impact = {
+                            "changed_files_count": len(all_changed_files),
+                            "changed_symbols": [],
+                            "direct_callers": [],
+                            "caller_files": [],
+                            "sibling_implementations": [],
+                            "fail_open_hazards": [],
+                            "analysis_gaps": [],
+                            "domain_context": merged_dc,
+                        }
+
+            raw_dc_val = eff_impact.get("domain_context") if isinstance(eff_impact, dict) else None
+            domain_ctx: dict[str, Any] = raw_dc_val if isinstance(raw_dc_val, dict) else {}
+            active_domain_packs = _review_packs.select_domain_packs(domain_ctx)
+            domain_packs_str = _review_packs.format_domain_packs_for_prompt(active_domain_packs, domain_ctx)
+
+            # Escalate reasoning effort (medium -> high) in auto mode when SQL DDL or tx/lock signals fire
+            dc_sigs = domain_ctx.get("signals") if isinstance(domain_ctx.get("signals"), dict) else {}
+            eff_risk = "high" if (risk_level == "high" or dc_sigs.get("has_sql_ddl") or dc_sigs.get("has_tx_or_lock")) else risk_level
+            req_effort = str(reasoning_effort or "auto").strip().lower()
+            eff_effort = eff_risk if req_effort == "auto" else (req_effort if req_effort in ("low", "medium", "high") else "medium")
+
+            # Load base-frozen `.kapi/review-focus.md` strictly from trusted policy_base_sha (never candidate!)
+            repo_focus_blocks: list[str] = []
+            repo_focus_entries: list[dict[str, Any]] = []
+            for cand in candidates:
+                pol_base = str(cand.policy_base_sha or cand.base_sha or "").strip()
+                if not pol_base or pol_base == cand.candidate_sha:
+                    continue
+                try:
+                    rf_info = _review_policy.load_base_review_focus(cand.repo_root, pol_base)
+                except _review_policy.ReviewPolicyError as exc:
+                    raise ReadonlyReviewError(f"invalid_base_review_focus:{cand.repo_key}:{exc}") from exc
+                if rf_info.get("present"):
+                    blk = _review_policy.format_repo_focus_for_prompt(rf_info)
+                    if blk:
+                        repo_focus_blocks.append(f"### Repo `{cand.repo_key}`\n{blk}" if len(candidates) > 1 else blk)
+                    repo_focus_entries.append(
+                        {
+                            "repo": cand.repo_key,
+                            "path": rf_info["path"],
+                            "policy_base_sha": rf_info["policy_base_sha"],
+                            "sha256": rf_info["sha256"],
+                            "truncated": bool(rf_info.get("truncated")),
+                        }
                     )
+            repo_focus_meta: dict[str, Any] | None = None
+            if len(repo_focus_entries) == 1:
+                repo_focus_meta = repo_focus_entries[0]
+            elif len(repo_focus_entries) > 1:
+                repo_focus_meta = {
+                    **repo_focus_entries[0],
+                    "repos": repo_focus_entries,
+                }
+            repo_focus_str = "\n\n".join(repo_focus_blocks)
+
             impact_brief_str = _impact_map_mod.format_impact_map_for_prompt(eff_impact)
             intent_brief_str = _intent_mod.format_intent_for_prompt(intent_brief)
 
@@ -1088,6 +1202,8 @@ def run_readonly_review(
                     impact_brief=impact_brief_str,
                     intent_brief_text=intent_brief_str,
                     focus_checklist=focus_checklist,
+                    domain_packs_text=domain_packs_str,
+                    repo_focus_text=repo_focus_str,
                 )
                 if verifier_scratch is not None:
                     rt_lines = ""
@@ -1315,6 +1431,8 @@ def run_readonly_review(
                 remediation_round=rem_round,
                 empirical_runtime=runtime_info,
                 has_unexplained_reject=has_unexplained,
+                active_domain_packs=active_domain_packs,
+                repo_focus=repo_focus_meta,
             )
         finally:
             for wt in mounted.values():

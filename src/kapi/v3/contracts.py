@@ -222,6 +222,7 @@ def _reserved(contract: dict, path: str) -> bool:
     protected = [
         *([] if allow_self else ["src/kapi"]),
         *_legacy.spec_snapshot_dirs(),
+        ".kapi/review-focus.md",
         *contract["protected_paths"],
         *contract["sources"],
     ]
@@ -906,6 +907,11 @@ def compile_contract(
             if stage_required_recipe_ids is not None and not stage_required_recipe_ids:
                 raise ValueError("contract_command_gate_missing_stage_recipe_ids")
             protected = sorted(expanded_protected)
+        from . import review_policy as _review_policy
+
+        review_focus_meta = _review_policy.load_base_review_focus(clean, sha)
+        if review_focus_meta.get("present") and _review_policy.REVIEW_FOCUS_REL not in protected:
+            protected = sorted(set(protected) | {_review_policy.REVIEW_FOCUS_REL})
         for rel in protected:
             _source_file(clean, rel)
         hashes = oracle.snapshot_protected_hashes(clean, protected)
@@ -953,6 +959,12 @@ def compile_contract(
         }
         if allow_kapi_source_edits:
             contract["allow_kapi_source_edits"] = True
+        if review_focus_meta.get("present"):
+            contract["review_focus"] = {
+                "path": _review_policy.REVIEW_FOCUS_REL,
+                "policy_base_sha": sha,
+                "sha256": review_focus_meta.get("sha256"),
+            }
         if predecessor is not None:
             if contract["oracle_digest"] != parent["oracle_digest"] or (
                 str(holdout or "") != (predecessor.get("holdout_dir") or "")

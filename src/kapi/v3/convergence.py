@@ -298,6 +298,14 @@ def run_convergence(
                     f"converge_panel_infeasible_after_fixer:review={review_engine},excluded={combined_idents}"
                 )
 
+    # Freeze `--focus` + `--focus-file` ONCE in memory BEFORE creating temp directories so invalid
+    # focus files never leak temp dirs and no fixer can mutate external focus files across rounds!
+    frozen_focus_text: str | None = focus_text
+    if focus_file is not None:
+        frozen_focus_text = _gate._load_focus_checklist(
+            focus_text, focus_file, repo_root=repo, policy_base_sha=base_sha
+        ) or None
+
     branch_name = f"kapi/converge-{uuid.uuid4().hex[:8]}"
     tmp_parent = Path(tempfile.mkdtemp(prefix="kapi-converge-"))
     conv_wt = tmp_parent / "worktree"
@@ -332,8 +340,8 @@ def run_convergence(
             intent_text=intent_text,
             intent_file=intent_file,
             spec_change=spec_change,
-            focus_text=focus_text,
-            focus_file=focus_file,
+            focus_text=frozen_focus_text,
+            focus_file=None,
             parallel_review=parallel_review,
             gate_db_path=gate_db_path,
             session_repo_root=repo,

@@ -2,15 +2,15 @@
 
 <img src="docs/assets/kapi-logo.png" alt="Kapi" width="108">
 
-# Kapi v3.2
+# Kapi v3.3
 
-**The Zero-Trust Verification, Convergence & Branch Lifecycle Kernel — from fresh start to clean land, with 0-token cross-worktree awareness.**
+**The Zero-Trust Verification, Convergence & Branch Lifecycle Kernel — with 0-token persistence radar, diff-triggered SQL/ORM review packs, and base-frozen repo checklists.**
 
-Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while compounding outer engineering truth across the entire branch lifecycle: **0-token `kapi pulse` / MCP `kapi_project_pulse`** (live base freshness, sibling worktrees, unmerged branches, OpenSpec changes & cross-worktree gate receipts), **fresh-base `kapi start <branch>`**, **parallel Oracle + cross-vendor review `kapi gate`** (2x faster wall-clock, risk-gated heterogeneous review panels with `E0–E4` evidence adjudication), **fail-closed `kapi land`** (verified merge + base sync + worktree & branch cleanup, never auto-pushing without `--push`), and a compounding Defect-to-Ratchet flywheel (`kapi checks draft`).
+Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI coding agents. It delegates inner-loop coding completely to native clients (**Claude Code, Antigravity, Codex, Cursor, Orca, T3Code, MiniMax Code**) while compounding outer engineering truth across the entire branch lifecycle: **0-token `kapi pulse` / MCP `kapi_project_pulse`**, **fresh-base `kapi start <branch>`**, **diff-triggered Domain Review Packs (`read-write-parity`, `sql-rdbms`, `orm-tx-test`) + 0-token DDL & read/write sibling radar + tamper-proof base-frozen `.kapi/review-focus.md`** (0 extra tokens on non-SQL repos!), **parallel Oracle + cross-vendor `kapi gate`** with `E0–E4` evidence adjudication, **fail-closed `kapi land`**, and a compounding Defect-to-Ratchet flywheel (`kapi checks draft`).
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/version-3.2.0-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.3.0"><img src="https://img.shields.io/badge/version-3.3.0-2563eb" alt="Version"></a>
   <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel"><img src="https://img.shields.io/badge/Verification-E0--E4%20Heterogeneous%20Panel-dc2626" alt="E0-E4 Panel"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>

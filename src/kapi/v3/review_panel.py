@@ -343,6 +343,8 @@ def run_review_panel(
         if isinstance(it, dict) and str(it.get("remediation_scope") or "").endswith("_deferred")
     )
     rem_round = max((int(getattr(r, "remediation_round", 0) or 0) for r in results), default=0)
+    merged_packs = list(dict.fromkeys(p for r in results for p in (getattr(r, "active_domain_packs", None) or ())))
+    merged_rf = next((r.repo_focus for r in results if getattr(r, "repo_focus", None)), None)
 
     return {
         "verdict": final_verdict,
@@ -364,6 +366,8 @@ def run_review_panel(
         "refuted_count": int(adj.get("refuted_count") or 0),
         "deferred_remediation_count": deferred_rem_cnt,
         "remediation_round": rem_round,
+        **({"active_domain_packs": merged_packs} if merged_packs else {}),
+        **({"repo_focus": merged_rf} if merged_rf else {}),
         "panel_mode": plan["panel_mode"],
         "panel_tier": plan["panel_tier"] if not errors else "tier_a_partial_panel_fallback",
         "panel_verifiers": [r.verifier_profile for r in results],

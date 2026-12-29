@@ -230,17 +230,31 @@ def _has_collectible_python_tests(path: Path) -> bool:
     return False
 
 
-def _load_focus_checklist(focus_text: str | None, focus_file: str | Path | None) -> str:
+def _load_focus_checklist(
+    focus_text: str | None,
+    focus_file: str | Path | None,
+    *,
+    repo_root: Path | None = None,
+    policy_base_sha: str | None = None,
+) -> str:
+    from . import review_policy as _review_policy
+
     parts: list[str] = []
     if focus_text and focus_text.strip():
         parts.append(_oracle._redact(focus_text.strip()))
     if focus_file is not None:
-        p = Path(focus_file).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"gate_focus_file_not_found:{p}")
-        body = p.read_text(encoding="utf-8", errors="replace").strip()
-        if body:
-            parts.append(_oracle._redact(body))
+        if repo_root is not None and policy_base_sha:
+            info = _review_policy.resolve_focus_file_trusted(repo_root, policy_base_sha, focus_file)
+            body = str(info.get("text") or "").strip()
+            if body:
+                parts.append(body)
+        else:
+            p = Path(focus_file).expanduser()
+            if not p.is_file():
+                raise FileNotFoundError(f"gate_focus_file_not_found:{p}")
+            body = p.read_text(encoding="utf-8", errors="replace").strip()
+            if body:
+                parts.append(_oracle._redact(body))
     return "\n\n".join(parts)[:8000]
 
 
@@ -287,7 +301,7 @@ def run_gate(
         raise ValueError("gate_panel_requires_review_engine: pass --review codex|claude|agy")
     if review_only and review_engine == "off":
         raise ValueError("gate_review_only_requires_review_engine: pass --review codex|claude|agy")
-    focus_checklist = _load_focus_checklist(focus_text, focus_file)
+    focus_checklist = _load_focus_checklist(focus_text, None)
 
     is_advisory_mode = bool(preflight or review_only)
 
@@ -371,6 +385,12 @@ def run_gate(
         ok_df, changed_files = _oracle._git_changed_files(repo, base_sha, head_sha)
         if not ok_df:
             return {"ok": False, "passed": False, "merge_eligible": False, "preflight": bool(preflight), "rejection_reason": f"gate_git_diff_unreadable:{changed_files}"}
+
+        # Resolve `--focus-file` AFTER base_sha so repo-internal focus files are strictly read from trusted base_sha!
+        if focus_file is not None:
+            focus_checklist = _load_focus_checklist(
+                focus_text, focus_file, repo_root=repo, policy_base_sha=base_sha
+            )
 
         msg_rc, log_msgs, _ = _git_out(repo, ["log", "--format=%B", f"{base_sha}..{head_sha}"])
         log_text = log_msgs if msg_rc == 0 else ""
@@ -556,11 +576,29 @@ def run_gate(
                         "duration_ms": int((time.monotonic() - t0) * 1000),
                     }
 
+                from . import review_policy as _review_policy
+
+                try:
+                    _base_rf = _review_policy.load_base_review_focus(repo, base_sha)
+                except _review_policy.ReviewPolicyError as exc:
+                    return {
+                        "ok": False,
+                        "passed": False,
+                        "merge_eligible": False,
+                        "preflight": bool(preflight),
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "rejection_reason": f"gate_invalid_review_focus:{exc}",
+                        "duration_ms": int((time.monotonic() - t0) * 1000),
+                    }
+
                 for p in (base_cfg.protected_paths if base_cfg is not None else ()):
                     if p not in all_prot:
                         all_prot.append(p)
                 if ".kapi/v3-router.toml" not in all_prot:
                     all_prot.append(".kapi/v3-router.toml")
+                if _review_policy.REVIEW_FOCUS_REL not in all_prot:
+                    all_prot.append(_review_policy.REVIEW_FOCUS_REL)
 
                 for p in all_prot:
                     tp = base_wt / p
@@ -612,6 +650,9 @@ def run_gate(
             if any(cf.replace("\\", "/").removeprefix("./").casefold() == ".kapi/v3-router.toml" for cf in changed_files):
                 if "protected_file_modified:.kapi/v3-router.toml" not in tamper_violations:
                     tamper_violations.append("protected_router_config_tampered:.kapi/v3-router.toml")
+            if any(cf.replace("\\", "/").removeprefix("./").casefold() == ".kapi/review-focus.md" for cf in changed_files):
+                if "protected_file_modified:.kapi/review-focus.md" not in tamper_violations and "protected_file_added:.kapi/review-focus.md" not in tamper_violations:
+                    tamper_violations.append("protected_review_focus_tampered:.kapi/review-focus.md")
 
             # AST test-tampering check across base_sha..head_sha (zero auto-exemption for Kapi-Test-Refactor!)
             test_tamper: list[dict[str, Any]] = []

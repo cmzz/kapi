@@ -354,7 +354,8 @@ def check_routing(
     )
     both_mimo = effective_backend == "mimo" and resolved_engine == "mimo"
     both_codex = effective_backend == "codex" and resolved_engine == "codex"
-    if same_claude_identity or both_mimo or both_codex:
+    same_non_claude = effective_backend != "claude" and effective_backend == resolved_engine
+    if same_claude_identity or both_mimo or both_codex or same_non_claude:
         violations.append(
             {
                 "rule": "gen_not_orthogonal",
@@ -513,7 +514,8 @@ def _check_spec_gen_not_orthogonal(
     )
     both_mimo = effective_backend == "mimo" and resolved_engine == "mimo"
     both_codex = effective_backend == "codex" and resolved_engine == "codex"
-    if same_claude_identity or both_mimo or both_codex:
+    same_non_claude = effective_backend != "claude" and effective_backend == resolved_engine
+    if same_claude_identity or both_mimo or both_codex or same_non_claude:
         violations.append(
             {
                 "rule": "spec_gen_not_orthogonal",

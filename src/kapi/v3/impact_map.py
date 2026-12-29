@@ -51,7 +51,7 @@ _MAX_HAZARDS = 24
 
 def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(repo_root), "-c", "core.hooksPath=/dev/null", *args],
+        ["git", "-C", str(repo_root), "-c", "core.hooksPath=/dev/null", "--literal-pathspecs", *args],
         capture_output=True,
         text=True,
         errors="replace",
@@ -224,7 +224,7 @@ def _find_reverse_callers(
         seen_sym_names.add(leaf)
         src_file = str(sym_info.get("file") or "")
         # Search committed tree at candidate_sha (works even without checkout mutation!)
-        proc = _git(repo_root, "grep", "-n", "-I", "-F", f"{leaf}(", candidate_sha)
+        proc = _git(repo_root, "grep", "-n", "-I", "-F", "-e", f"{leaf}(", candidate_sha, "--")
         if proc.returncode != 0:
             continue
         per_sym = 0
@@ -270,6 +270,16 @@ def build_impact_map(
     changed_files: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compute a deterministic, bounded 0-token attack-surface & impact graph for `base_sha..candidate_sha`."""
+    if (base_sha and base_sha.startswith("-")) or (candidate_sha and candidate_sha.startswith("-")):
+        return {
+            "changed_files_count": 0,
+            "changed_symbols": [],
+            "direct_callers": [],
+            "caller_files": [],
+            "sibling_implementations": [],
+            "fail_open_hazards": [],
+            "analysis_gaps": ["invalid_git_ref_rejected"],
+        }
     root = Path(repo_root).resolve()
     files = list(changed_files or [])
     if not files and base_sha and candidate_sha and base_sha != candidate_sha:
@@ -334,7 +344,11 @@ def build_impact_map(
     hazards = hazards[:_MAX_HAZARDS]
     direct_callers, caller_files = _find_reverse_callers(root, candidate_sha, changed_symbols)
 
-    return {
+    from . import domain_signals as _domain_signals
+
+    domain_ctx = _domain_signals.extract_domain_context(root, base_sha, candidate_sha, changed_files=files)
+
+    result: dict[str, Any] = {
         "changed_files_count": len(files),
         "changed_symbols": changed_symbols,
         "direct_callers": direct_callers,
@@ -343,6 +357,25 @@ def build_impact_map(
         "fail_open_hazards": hazards,
         "analysis_gaps": sorted(set(analysis_gaps))[:12],
     }
+    if domain_ctx:
+        result["domain_context"] = domain_ctx
+    return result
+
+
+def _pack_lines_within_budget(sections: list[list[str]], max_chars: int) -> str:
+    """Pack complete markdown lines across sections without ever mid-line slicing."""
+    out: list[str] = []
+    used = 0
+    for sec in sections:
+        if not sec:
+            continue
+        for ln in sec:
+            add = len(ln) + (1 if out else 0)
+            if used + add > max_chars:
+                return "\n".join(out)
+            out.append(ln)
+            used += add
+    return "\n".join(out)
 
 
 def format_impact_map_for_prompt(impact: dict[str, Any] | None) -> str:
@@ -353,27 +386,98 @@ def format_impact_map_for_prompt(impact: dict[str, Any] | None) -> str:
     callers = impact.get("direct_callers") or []
     sibs = impact.get("sibling_implementations") or []
     hazards = impact.get("fail_open_hazards") or []
-    if not (syms or callers or sibs or hazards):
+    raw_dc = impact.get("domain_context")
+    domain_ctx: dict[str, Any] = raw_dc if isinstance(raw_dc, dict) and raw_dc else {}
+    if not (syms or callers or sibs or hazards or domain_ctx):
         return ""
 
-    lines = ["## Pre-Computed Attack-Surface & Impact Map (0-Token Deterministic Analysis)"]
+    # Non-SQL fast path: byte-identical legacy formatting (0 extra bytes!)
+    if not domain_ctx:
+        lines = ["## Pre-Computed Attack-Surface & Impact Map (0-Token Deterministic Analysis)"]
+        if syms:
+            lines.append("- **Changed Symbols**:")
+            for s in syms[:16]:
+                lines.append(f"  - `{s['file']}:{s['line']}` `{s['symbol']}` ({s['kind']})")
+        if callers:
+            lines.append("- **1-Hop Direct Callers (Check Contract & Regression Parity)**:")
+            for c in callers[:14]:
+                lines.append(f"  - `{c['caller_file']}:{c['caller_line']}` calls `{c['symbol']}` — `{c['snippet']}`")
+        if sibs:
+            lines.append("- **Sibling Implementations Checklist (MANDATORY Same-Invariant Sweep Targets)**:")
+            for sb in sibs[:14]:
+                lines.append(f"  - `{sb['file']}:{sb['line']}` `{sb['symbol']}` ({sb['relation']})")
+        if hazards:
+            lines.append("- **Fail-Open / Silent-Fallback Radar (Audit Every Branch Below)**:")
+            for hz in hazards[:12]:
+                lines.append(f"  - `{hz['file']}:{hz['line']}` [{hz['kind']}] `{hz['snippet']}`")
+        gaps = impact.get("analysis_gaps") or []
+        if gaps:
+            lines.append(f"- **Static Analysis Limits**: {', '.join(gaps[:6])} (dynamic/reflection dispatch requires manual inspection)")
+        return "\n".join(lines)[:3200]
+
+    # Section-budgeted formatter when persistence `domain_context` is active (<= 3600 chars, no mid-line cuts!)
+    sections: list[list[str]] = [["## Pre-Computed Attack-Surface & Impact Map (0-Token Deterministic Analysis)"]]
+
+    # Prioritize persistence/DDL/read-write evidence first so it is NEVER starved by symbol lists
+    dom_lines: list[str] = []
+    tables = domain_ctx.get("touched_tables") or []
+    ddl_files = domain_ctx.get("ddl_files") or []
+    rw_sibs = domain_ctx.get("read_write_siblings") or []
+    tx_sites = domain_ctx.get("tx_lock_sites") or []
+    orm_sites = domain_ctx.get("orm_test_sites") or []
+    if tables:
+        dom_lines.append(f"- **Touched Persistence Tables/Models**: {', '.join(f'`{t}`' for t in tables[:8])}")
+    if ddl_files:
+        dom_lines.append("- **Repo DDL / Schema Entry Points (Inspect Real Indexes & Nullability Here)**:")
+        for d in ddl_files[:6]:
+            tbl_tag = f" [table={d['table']}]" if d.get("table") else ""
+            dom_lines.append(f"  - `{d['file']}:{d['line']}`{tbl_tag} `{str(d.get('snippet') or '')[:90]}`")
+        ddl_om = max(0, len(ddl_files) - 6) + int(domain_ctx.get("ddl_omitted") or 0)
+        if ddl_om > 0:
+            dom_lines.append(f"  - *(+{ddl_om} additional schema/migration file(s) omitted)*")
+    if rw_sibs:
+        dom_lines.append("- **Read/Write Sibling Paths (Advisory Parity Targets — Verify End-to-End Consistency)**:")
+        for rw in rw_sibs[:8]:
+            dom_lines.append(
+                f"  - `{rw['file']}:{rw['line']}` [{rw['relation']}:`{rw['table']}`] `{str(rw.get('snippet') or '')[:85]}`"
+            )
+        rw_om = max(0, len(rw_sibs) - 8) + int(domain_ctx.get("read_write_omitted") or 0)
+        if rw_om > 0:
+            dom_lines.append(f"  - *(+{rw_om} additional reader/cache reference(s) omitted)*")
+    if tx_sites:
+        dom_lines.append("- **Transaction / Lock / Isolation Sites**:")
+        for tx in tx_sites[:6]:
+            dom_lines.append(f"  - `{tx['file']}:{tx['line']}` ({tx.get('side', '+')}) `{str(tx.get('snippet') or '')[:85]}`")
+    if orm_sites:
+        dom_lines.append("- **ORM / Test-Framework Fidelity Sites**:")
+        for osite in orm_sites[:5]:
+            dom_lines.append(f"  - `{osite['file']}:{osite['line']}` ({osite.get('side', '+')}) `{str(osite.get('snippet') or '')[:85]}`")
+    if dom_lines:
+        sections.append(dom_lines)
+
     if syms:
-        lines.append("- **Changed Symbols**:")
-        for s in syms[:16]:
-            lines.append(f"  - `{s['file']}:{s['line']}` `{s['symbol']}` ({s['kind']})")
+        s_lines = ["- **Changed Symbols**:"]
+        for s in syms[:10]:
+            s_lines.append(f"  - `{s['file']}:{s['line']}` `{s['symbol']}` ({s['kind']})")
+        sections.append(s_lines)
     if callers:
-        lines.append("- **1-Hop Direct Callers (Check Contract & Regression Parity)**:")
-        for c in callers[:14]:
-            lines.append(f"  - `{c['caller_file']}:{c['caller_line']}` calls `{c['symbol']}` — `{c['snippet']}`")
+        c_lines = ["- **1-Hop Direct Callers**:"]
+        for c in callers[:8]:
+            c_lines.append(f"  - `{c['caller_file']}:{c['caller_line']}` calls `{c['symbol']}` — `{str(c.get('snippet') or '')[:80]}`")
+        sections.append(c_lines)
     if sibs:
-        lines.append("- **Sibling Implementations Checklist (MANDATORY Same-Invariant Sweep Targets)**:")
-        for sb in sibs[:14]:
-            lines.append(f"  - `{sb['file']}:{sb['line']}` `{sb['symbol']}` ({sb['relation']})")
+        sb_lines = ["- **Sibling Implementations**:"]
+        for sb in sibs[:8]:
+            sb_lines.append(f"  - `{sb['file']}:{sb['line']}` `{sb['symbol']}` ({sb['relation']})")
+        sections.append(sb_lines)
     if hazards:
-        lines.append("- **Fail-Open / Silent-Fallback Radar (Audit Every Branch Below)**:")
-        for hz in hazards[:12]:
-            lines.append(f"  - `{hz['file']}:{hz['line']}` [{hz['kind']}] `{hz['snippet']}`")
-    gaps = impact.get("analysis_gaps") or []
-    if gaps:
-        lines.append(f"- **Static Analysis Limits**: {', '.join(gaps[:6])} (dynamic/reflection dispatch requires manual inspection)")
-    return "\n".join(lines)[:3200]
+        h_lines = ["- **Fail-Open / Silent-Fallback Radar**:"]
+        for hz in hazards[:8]:
+            h_lines.append(f"  - `{hz['file']}:{hz['line']}` [{hz['kind']}] `{str(hz.get('snippet') or '')[:85]}`")
+        sections.append(h_lines)
+
+    all_gaps = list(dict.fromkeys([*(impact.get("analysis_gaps") or ()), *(domain_ctx.get("analysis_gaps") or ())]))
+    if all_gaps:
+        sections.append([f"- **Static Analysis Limits**: {', '.join(all_gaps[:6])}"])
+
+    return _pack_lines_within_budget(sections, 3600)

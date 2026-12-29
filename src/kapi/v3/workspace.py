@@ -1104,6 +1104,7 @@ def verify_workspace(
                     f"- {s['id']}: {s['text'][:240]}" for s in (c_obj.get("scenarios") or [])
                 ),
                 frozen_sources=c_obj.get("sources") or {},
+                policy_base_sha=(str(c_obj.get("base_sha") or "") or (base_sha if base_sha != cand_sha else None)),
             )
         )
 
