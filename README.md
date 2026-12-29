@@ -19,9 +19,9 @@ Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI 
 </p>
 
 <p>
-  <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel">v3.0 Verification Kernel</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v36-evidence-integrity-tool--model-orthogonality-e3-probes-mutation--calibration">v3.6 Verification Kernel</a> &nbsp;&nbsp;
+  <a href="#whats-new-in-v32--v33-branch-lifecycle--diff-triggered-sqlorm-packs">v3.2–v3.3 Lifecycle &amp; SQL</a> &nbsp;&nbsp;
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex">Agent Collaboration</a> &nbsp;&nbsp;
-  <a href="#whats-new-in-v25-convergence-parity--surpass-verifier-release">v2.5 Convergence</a> &nbsp;&nbsp;
   <a href="#whats-new-in-v20-the-meta-harness-pivot">v2.0 Architecture</a> &nbsp;&nbsp;
   <a href="#try-it-in-60-seconds">60s Demo</a> &nbsp;&nbsp;
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane">Dual-Mode &amp; Hub</a> &nbsp;&nbsp;
@@ -125,6 +125,77 @@ Coding clients like **Claude Code**, **Antigravity (AGY)**, **Codex**, **Cursor*
 | --- | :---: | --- |
 | **Multi-file features, refactors, parallel DAG waves, multi-repo changes, overnight delivery** | **Strong `1 + 1 > 2`** | Combines your native agent's full coding speed with zero-trust clean-checkout grading, conflict-free worktree parallelism, cross-vendor bug catches, crash recovery, and 0-token permanent regression checks. |
 | **5-minute one-off script, quick typo fix, or purely subjective UI sketching** | **Use bare agent directly** | Worktree isolation + clean-checkout Oracle adds unnecessary overhead when there is no real merge risk or automatable acceptance contract. |
+
+---
+
+## What's new in v3.6: Evidence Integrity, Tool × Model Orthogonality, E3 Probes, Mutation & Calibration
+
+**Kapi v3.4 → v3.6** hardens every layer of Kapi's zero-trust verification kernel while keeping core runtime dependencies strictly at Python 3.11+ and `jsonschema>=4.0`:
+
+### 1. Tool × Model Orthogonal Routing — 2 Subscriptions Unlock Full 3-Vendor Panels
+- Built-in `agy-claude` profile (`cli_bin="agy"`, `model="claude-opus-5-5-high"`, canonical upstream `anthropic`) + flexible `kapi gate --review <profile> --review-model <model>`.
+- Multi-model host CLIs (`agy`, `cursor`, `opencode`) allow genuinely orthogonal upstream model families (`google ⊥ anthropic`) on the same binary, while **strictly blocking** same-vendor models (`codex 6.3` vs `6.2`), single-vendor CLI model spoofing (`codex --review-model claude-*`), and unpinned `auto` models.
+- Cheap/mid execution profiles (`mimo`, `deepseek`, `qwen`, `glm`, `kimi`, `mcode`, `ollama`, etc.) remain 100% available for `--worker` bulk execution and strictly forbidden from read-only verification.
+
+| Authoring Setup | Primary + Secondary Verifier Panel | Distinct Upstream Vendors | Subscriptions Needed |
+| --- | --- | --- | --- |
+| **AGY** (`gemini-4-neon-high`, `google`) | **Codex** (`openai`) + **`agy-claude`** (`anthropic`) | `google` ⊥ `openai` ⊥ `anthropic` | **2** (AGY + Codex) |
+| **Codex** (`gpt-6.3-astra`, `openai`) | **AGY** (`google`) + **`agy-claude`** (`anthropic`) | `openai` ⊥ `google` ⊥ `anthropic` | **2** (AGY + Codex) |
+| **MiMo / DeepSeek / `mcode`** (`--worker`) | **Codex** (`openai`) + **Claude / `agy-claude`** (`anthropic`) | Cheap worker ⊥ 2 premium verifiers | 1–2 + cheap API |
+
+### 2. Evidence Integrity (`v3.4`) — Zero Fake Greens, Adjudicator v2 & Unified Scanner Bridge
+- **Ratchet Baseline Preservation**: Ratchet-only `.kapi/verify.toml` automatically composes with `.kapi/config.toml` or auto-detected primary test suites across `kapi gate`, `oracle_adapter`, and `from-spec` (set `replace_baseline = true` to explicitly opt out).
+- **Typed Test-Execution Evidence (`test_evidence.py`)**: Pure-stdlib parsers for JUnit XML, `go test -json`, Jest/Vitest JSON, and `pytest`/`go test`/`cargo test`/`unittest` summaries block `exit 0` fake greens (`oracle_zero_tests_executed` on 0-collected / all-skipped / Go `[no tests to run]`) and fail closed on `uncovered_changed_tests` (unless `allow_uncovered_changed_tests = true`).
+- **Hardened Anti-Tamper**: Detects vacuous brand-new tests (`pass`, `assert True`), trivialized constant assertions, and Rust `*_test.rs` / `tests/*.rs` tampering without false-positiving exception-based tests (`subprocess.run(..., check=True)`, `raise_for_status()`, `jsonschema.validate()`).
+- **Adjudicator v2**: Strictly separates Relevance (`file_has_changed_symbol` / `in_changed_symbol_span`) from `E2` Corroboration; eliminates file-level, low-severity proximity, and same-vendor multi-lens `E2` inflation; skips `build_impact_map()` on `--review off` fast-path runs.
+- **Always-On Redacted Diff Secret Gate + Unified SARIF 2.1.0 / JSON Scanner Bridge (`scanner_evidence.py`)**: Diff-scoped secret detection (`gitleaks` when installed + stdlib high-confidence fallback for AWS/Stripe/GitHub/Slack/GCP/PEM/Prod DB URIs) with strict pre-persistence redaction (`0` raw secrets in DB/logs/prompts). Declare optional `gitleaks`, `ast-grep`, `squawk`, `semgrep`, `golangci-lint`, or CI `sarif-file` entries in base-frozen `.kapi/verify.toml` (diff-scoped, static evidence capped at `E2`):
+
+```toml
+# Optional deterministic scanners in base-frozen .kapi/verify.toml
+[[scanner]]
+tool = "squawk"
+required = false          # missing binary -> skipped_missing_binary (set true -> infra_blocked)
+
+[[scanner]]
+tool = "ast-grep"
+config = "sgconfig.yml"
+blocking_severities = ["critical", "high"]
+```
+
+### 3. Empirical Probes & Diff Mutation Deep Lane (`v3.5`)
+- **Wired Controlled E3 Probes (`verification_runtime.py`, `review_panel.py`)**: Bare `rc == 0` probes never silently refute `critical` findings (`INCONCLUSIVE` without positive assertion proof), and checkout mutation fails closed even on timeout/`OSError`. With `--empirical`, Tier-B panels automatically run up to 2 bounded trusted test probes for disputed single-reviewer `high` findings.
+- **Opt-In Diff-Scoped Mutation Testing → Ratchet (`mutation.py`, `kapi checks harden`)**: Never taxes default `kapi gate`. Invoke via `kapi gate --mutate sampled|full` or `kapi checks harden` using the built-in zero-dep Python AST diff-scoped mutator (with `PYTHONDONTWRITEBYTECODE=1`, detached worktree, symlink guard) or native `cargo-mutants --in-diff` / `gremlins` adapters — converting surviving mutants directly into `regression-test` Ratchet hardening candidates.
+
+### 4. Semantic Impact Graph & 36-Case Offline Calibration (`v3.6`)
+- **Semantic Impact Graph (`impact_map.py`)**: Exact Python AST `end_line` spans, same-file call resolution, import/alias verification, brace-balanced JS/TS/Go/Rust spans, optional `.kapi/scip.json` consumer, and complete multi-repo impact merging.
+- **36-Case Verification Calibration Benchmark (`kapi bench verify`)**: 100% offline stdlib suite (works even in standalone `uv tool install` without `pytest`) measuring Precision, Recall, F1, False-Green Rate (`0.0`), Secret Leakage (`0`), and real warm `kapi gate` `p50`/`p95` latency in ~4 seconds.
+
+```bash
+# 2-subscription 3-vendor heterogeneous panel (AGY Gemini author -> Codex + AGY Claude panel)
+kapi gate --review codex --panel heterogeneous --author-vendor google
+
+# Explicit Tool x Model review + empirical E3 probes
+kapi gate --review agy --review-model claude-sonnet-5-5-high --empirical --author-vendor openai
+
+# Deep-lane diff mutation testing -> Ratchet hardening candidates
+kapi gate --mutate sampled --mutant-budget 12
+kapi checks harden --base main --mutant-budget 12
+
+# 36-case offline calibration & latency benchmark
+kapi bench verify
+```
+
+---
+
+## What's new in v3.2 & v3.3: Branch Lifecycle & Diff-Triggered SQL/ORM Packs
+
+- **`v3.2.0` Full Branch Lifecycle & Cross-Worktree Awareness**:
+  - `kapi pulse --format markdown` / MCP `kapi_project_pulse`: 0-token cross-worktree situational briefing (freshness vs remote, sibling worktrees, unmerged branches, active OpenSpec changes, recent gate receipts).
+  - `kapi start <branch>` (`fetch + --ff-only` fresh base + clean sibling worktree), `kapi land` (safe sync + merge + worktree & branch cleanup, never auto-pushes unless `--push`), `from-spec --sync-base`, and `gate` `base_behind_remote` freshness advisory.
+- **`v3.3.0` Diff-Triggered Domain Review Packs & Base-Frozen Repo Focus**:
+  - 0-token persistence/DDL/read-write sibling & ORM-test radar (`domain_signals.py`) with 0 extra tokens on non-SQL repos.
+  - Built-in diff-triggered review packs (`read-write-parity`, `sql-rdbms`, `orm-tx-test`) + tamper-proof `base_sha`-frozen `.kapi/review-focus.md` & hardened `--focus-file`.
+  - First-class `kapi spec` writer routing for `agy`, `cursor`, and `t3`.
 
 ---
 
@@ -422,16 +493,19 @@ Every durable goal runs through **six crisp, auditable stages** (with zero specu
 
 ---
 
-## Deterministic Check Ratchet & Benchmark
+## Deterministic Check Ratchet & Benchmarks
 
-Instead of dumping prose lessons into prompts and hoping an LLM remembers them, Kapi v2.0 standardizes on **0-token deterministic checks** and **fast regression benchmarks**:
+Instead of dumping prose lessons into prompts and hoping an LLM remembers them, Kapi standardizes on **0-token deterministic checks** and **reproducible calibration benchmarks**:
 
 - **Project Check Ratchet (`kapi checks`)**:
   - `kapi checks init` scaffolds `.kapi/checks/manifest.toml` and `sgconfig.yml`.
+  - `kapi checks draft` drafts Red-Before-Green checks directly from confirmed `kapi gate` blocking findings.
+  - `kapi checks harden` runs diff-scoped mutation testing and turns surviving mutants into `regression-test` Ratchet hardening candidates.
   - `kapi checks prove` runs **Red-Before-Green** falsification in an isolated detached worktree and emits a SHA-256 `prove-receipt.json`.
-  - `kapi checks promote` verifies the receipt + cross-vendor review, then atomically promotes the check and `protect_paths` into `.kapi/verify.toml` via WAL rollback.
+  - `kapi checks promote` verifies the receipt + cross-vendor review, then atomically promotes the check and `protect_paths` into `.kapi/verify.toml` via WAL rollback (automatically preserving your repository's primary test baseline).
   - `kapi checks run` / `retire` / `audit` enforces every active rule at 0 token cost.
-- **Dual-Speed Meta-Harness Benchmark (`kapi bench run`)**: Verifies all 7 core v2.0 invariants and CLI cold-start latency in a single sub-second JSON pass.
+- **Verification & Adjudication Calibration Suite (`kapi bench verify`)**: Runs **36 labeled offline cases** (clean diffs, fake-green suites, test tampering, Adjudicator v2 non-inflation, redacted secret leaks, SARIF/JSON scanners, Tool × Model orthogonality, E3 probes, diff mutation, and warm `kapi gate` p50/p95 latency) with zero external API spend.
+- **Meta-Harness Diagnostic Slice (`kapi bench run`)**: Verifies all 7 core v2.0 invariants and CLI cold-start latency in a single sub-second JSON pass.
 - **Controlled Collaboration Probes (`kapi collaboration`)**: Read-only three-arm comparison (`solo`, `relay`, `swarm`) for empirical multi-agent testing.
 
 <div align="center">
@@ -444,9 +518,11 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| **Velocity Fast-Track (`kapi gate`), Two-Tier Oracles & Batching** | Stable (`v2.3.0`) | One-shot clean-checkout `kapi gate`, `tier = "stage" \| "final"` in `.kapi/verify.toml`, `--batch-by-section` cycle-safe DAG contraction, `--auto-deps` CoW cache |
-| **Lifecycle Hardening, OpenSpec Updater & GC (`kapi gc` / `openspec`)** | Stable (`v2.2.0`) | Compatibility-gated `kapi openspec status\|update`, `[deps]` CoW cache, host-native final-review remediation loop, safe `kapi gc` cleanup |
-| **Meta-Harness Core & 7 Native Clients** | Stable (`v2.0`–`v2.5`) | `antigravity`, `codex`, `claude`, `cursor`, `orca`, `t3code`, `mcode`; 7 patterns; unified sync/parallel policy; zero-trust boundaries locked by `R-KAPI-4` & `R-KAPI-5` |
+| **Evidence Integrity, Tool × Model Orthogonality, E3 Probes, Diff Mutation & Calibration** | Stable (`v3.4`–`v3.6`) | `agy-claude` & `--review-model`, Ratchet baseline preservation, typed test receipts, Adjudicator v2, redacted Diff Secret Gate + SARIF/JSON scanner bridge, wired E3 probes, `--mutate` / `kapi checks harden`, semantic impact graph, 36-case `kapi bench verify` |
+| **Branch Lifecycle (`kapi pulse` / `start` / `land`) & SQL/ORM Domain Packs** | Stable (`v3.2`–`v3.3`) | 0-token cross-worktree `kapi pulse`, fresh-base `kapi start`, fail-closed `kapi land`, 0-token DDL/read-write sibling radar, diff-triggered SQL/ORM packs, `base_sha`-frozen `.kapi/review-focus.md` |
+| **Zero-Trust Verification & Convergence Kernel (`kapi gate` / `converge`)** | Stable (`v3.0`–`v3.1`) | Parallel Oracle + cross-vendor/panel review, `E0–E4` adjudication, `--preflight`, `--review-only`, `--format markdown`, built-in `--fixer`, stateful `gate_sessions.db`, transient self-healing |
+| **Velocity Fast-Track, Two-Tier Oracles & Lifecycle Hardening (`kapi gc` / `openspec`)** | Stable (`v2.2`–`v2.5`) | `tier = "stage" \| "final"` in `.kapi/verify.toml`, `--batch-by-section`, `--auto-deps` CoW cache, `kapi openspec status\|update`, safe `kapi gc` cleanup |
+| **Meta-Harness Core & 7 Native Clients** | Stable (`v2.0`–`v3.6`) | `antigravity`, `codex`, `claude`, `cursor`, `orca`, `t3code`, `mcode` + cheap workers (`mimo`, `deepseek`, `qwen`, `ollama`); zero-trust boundaries locked by `R-KAPI-4` & `R-KAPI-5` |
 | **MiniMax T1 Control Plane & `kapi bench`** | Stable (`v2.0.0`) | Task-local blocking, `<= 500`-token `kapi goal constrain`, Shared DAG Workbench in `kapi hub`, single-snapshot incremental `kapi goal digest --since`, `kapi bench run` |
 | **Host-Native Subagent / Swarm Driver (`kapi task`)** | Stable | Live parallel native subagent cards in AGY, Codex, Claude Code & Orca + lossless lease reclaim & WIP `.patch` archival |
 | **Federated Decision Hub & Ultra-Thin MCP (`kapi hub` / `inbox` / `mcp`)** | Stable | Aggregates local stores + remote nodes, Owner-Routed CAS writes, 5-tool pure-stdlib MCP with zero silent approvals |
@@ -468,7 +544,7 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 | Host plugins & durable goal playbook | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca multi-harness runtime spec | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | Collaboration probes (`solo/relay/swarm`) | [docs/collaboration.md](docs/collaboration.md) |
-| Releases and roadmap | [GitHub Releases (v2.3.0)](https://github.com/cmzz/kapi/releases/tag/v2.3.0) · [docs/roadmap.md](docs/roadmap.md) |
+| Releases and roadmap | [GitHub Releases (v3.6.0)](https://github.com/cmzz/kapi/releases/tag/v3.6.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## Development
 
@@ -476,6 +552,7 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 uv sync --locked
 uv run pytest -q
 uv run kapi checks run
+uv run kapi bench verify
 uv run kapi bench run
 bash scripts/check-doc-refs.sh
 ```

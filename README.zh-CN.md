@@ -19,9 +19,9 @@ Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收�
 </p>
 
 <p>
-  <a href="#v30-零信任验证与收敛内核五大支柱">v3.0 验证收敛内核</a> &nbsp;&nbsp;
+  <a href="#v36-验证内核全面升级证据完整性工具--模型正交e3-探针变异测试与-36-例校准基准">v3.6 验证内核</a> &nbsp;&nbsp;
+  <a href="#v32--v33-分支全生命周期与-diff-触发-sqlorm-审稿包">v3.2–v3.3 生命周期与 SQL</a> &nbsp;&nbsp;
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作">协作分工与 1+1&gt;2</a> &nbsp;&nbsp;
-  <a href="#v25-收敛策略统一与全面超越审稿版核心升级">v2.5 收敛与超越</a> &nbsp;&nbsp;
   <a href="#v20-架构大变革核心瘦身与-meta-harness-升级">v2.0 架构瘦身</a> &nbsp;&nbsp;
   <a href="#60-秒零密钥体验">60 秒演示</a> &nbsp;&nbsp;
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面">双模式与决策中心</a> &nbsp;&nbsp;
@@ -125,6 +125,77 @@ Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收�
 | --- | :---: | --- |
 | **中大型功能、多文件/多仓重构、多路并行开发、强质量红线或无人值守过夜交付** | **显著 `1 + 1 > 2`** | 既完整吃到 Claude/AGY/Codex 原生编码速度与 UI，又叠加了它们天生缺失的「零信任独立验收、隔离并行无冲突合入、跨厂商抓真 Bug、抗重启续跑、统一决策中心与 0-Token 永久防回归」。 |
 | **5 分钟一次性小脚本、单文件改文案、纯主观探索性草图** | **直接裸用原客户端更快** | 没有合入冲突风险或可自动化验收契约时，隔离 Worktree + 干净检出 Oracle 反而是额外摩擦。 |
+
+---
+
+## v3.6 验证内核全面升级：证据完整性、工具 × 模型正交、E3 探针、变异测试与 36 例校准基准
+
+**Kapi v3.4 → v3.6** 全面加固零信任验证内核，同时死守轻量红线——核心运行时依赖依然只有 Python 3.11+ 与 `jsonschema>=4.0`：
+
+### 1. 工具 × 模型跨厂商自由正交 —— 2 套订阅即可跑满 3 大顶级上游
+- 内置 `agy-claude` Profile（走 `agy` CLI 调 `claude-opus-5-5-high`，规范上游归属 `anthropic`），`kapi gate` 新增支持任意自定义只读 `--review <profile>` 与 `--review-model <model>`。
+- 多模型宿主 CLI（`agy`、`cursor`、`opencode`）允许在同一个工具内调用真正正交的上游模型家族（`google ⊥ anthropic`）互审；同时**严格拦截**同上游版本号互审（如 `codex 6.3` vs `6.2`）、单厂商 CLI 伪造跨厂商模型名（如 `codex --review-model claude-*`）以及未钉死上游的 `auto` 模型。
+- `mimo`、`deepseek`、`qwen`、`glm`、`kimi`、`mcode`、`ollama` 等 10+ 廉价/本地牛马 Profile 100% 保留供 `--worker` 批量搬砖，并继续严禁进入只读终审。
+
+| 写码主力 | Kapi Tier-B 双异源终审面板 | 覆盖独立上游厂商 | 最少订阅数 |
+| --- | --- | --- | --- |
+| **AGY**（`gemini-4-neon-high`，`google`） | **Codex**（`openai`）+ **`agy-claude`**（`anthropic`） | `google` ⊥ `openai` ⊥ `anthropic` | **仅 2 套**（AGY + Codex） |
+| **Codex**（`gpt-6.3-astra`，`openai`） | **AGY**（`google`）+ **`agy-claude`**（`anthropic`） | `openai` ⊥ `google` ⊥ `anthropic` | **仅 2 套**（AGY + Codex） |
+| **MiMo / DeepSeek / `mcode`**（`--worker`） | **Codex**（`openai`）+ **Claude / `agy-claude`**（`anthropic`） | 廉价搬砖 ⊥ 双顶级终审 | 1–2 套 + 廉价 API |
+
+### 2. 证据完整性（`v3.4`）—— 击杀假绿测试、裁决器 v2 与统一扫描器证据桥
+- **Ratchet 晋升基线保留**：当 `.kapi/verify.toml` 仅包含 Ratchet 晋升检查时，`kapi gate`、`oracle_adapter` 与 `from-spec` 自动组合保留 `.kapi/config.toml` 或自动探测的主测试套件（如需显式覆盖可配 `replace_baseline = true`）。
+- **类型化测试执行收据（`test_evidence.py`）**：纯标准库解析 JUnit XML、`go test -json`、Jest/Vitest JSON 及 `pytest`/`go test`/`cargo test`/`unittest` 摘要，对“退出码 0 但 0 执行 / 全跳过 / Go `[no tests to run]`”假绿一律 `oracle_zero_tests_executed` 阻断；`uncovered_changed_tests` 默认 Fail-Closed（可配 `allow_uncovered_changed_tests = true` 显式豁免）。
+- **防篡改加固**：新增拦截空壳新测试（`pass`、`assert True`）、断言常量弱化以及 Rust `*_test.rs` / `tests/*.rs` 防篡改，且绝不误伤靠异常校验的合法单测（如 `subprocess.run(..., check=True)`、`raise_for_status()`、`jsonschema.validate()`）。
+- **裁决器 v2**：严格分离 Relevance（改动文件/符号区间相关性）与 `E2` 独立佐证，根除同文件无关行、低级别邻近评论、同厂商双 lens 与低级别 lint 虚升 `E2`；`--review off` 时跳过无用 `build_impact_map()` 提速快路径。
+- **默认 Diff 密钥门禁 + 统一 SARIF 2.1.0 / JSON 扫描器桥（`scanner_evidence.py`）**：默认开启零明文泄露 Diff 密钥扫描（本机装有 `gitleaks` 时叠加调用，无则标准库高置信规则兜底，落盘/进 Prompt 前强制脱敏，明文泄露为 `0`）；可在 `base_sha` 冻结的 `.kapi/verify.toml` 按需声明 `gitleaks`、`ast-grep`、`squawk`、`semgrep`、`golangci-lint` 或 CI `sarif-file`（严格 Diff 过滤防历史债务噪音，静态证据封顶 `E2`）：
+
+```toml
+# 在 base_sha 冻结的 .kapi/verify.toml 中按需声明确定性扫描器
+[[scanner]]
+tool = "squawk"
+required = false          # 缺二进制时标记 skipped_missing_binary（设为 true 则 infra_blocked）
+
+[[scanner]]
+tool = "ast-grep"
+config = "sgconfig.yml"
+blocking_severities = ["critical", "high"]
+```
+
+### 3. 受控 E3 实证探针与 Diff 级变异测试深水通道（`v3.5`）
+- **受控 E3 探针加固与接线（`verification_runtime.py`、`review_panel.py`）**：裸 `rc == 0` 默认返回 `INCONCLUSIVE`（绝不洗白 `critical` 缺陷），任何探针篡改 checkout 即使超时或报 `OSError` 也 Fail-Closed 拦截；开启 `--empirical` 后，Tier-B 面板自动对未获佐证的争议 `high` 项运行最多 2 次受信任测试探针，真实复现失败即晋升 `E3`。
+- **可选 Diff 级变异测试 → 棘轮加固（`mutation.py`、`kapi checks harden`）**：绝不拖慢默认日常 `kapi gate`。显式运行 `kapi gate --mutate sampled|full` 或 `kapi checks harden` 即可调用内置零依赖 Python AST Diff 采样变异器（隔离 worktree + `PYTHONDONTWRITEBYTECODE=1` 防 `.pyc` 污染 + 软链防护），并原生适配 `cargo-mutants --in-diff` 与 `gremlins`，直接把存活变异体转化为 `regression-test` Ratchet 加固草稿。
+
+### 4. 语义影响图与 36 例离线校准基准（`v3.6`）
+- **语义影响图升级（`impact_map.py`）**：Python AST 精确 `end_line`、同文件调用追踪、import/alias 校验、JS/TS/Go/Rust 花括号匹配区间、可选 `.kapi/scip.json` 索引消费，以及多仓模式完整合并符号/调用/兄弟/隐患图。
+- **36 例离线验证校准套件（`kapi bench verify`）**：100% 离线纯标准库运行（即使在无 `pytest` 的独立 `uv tool install` 环境也能 4 秒跑完），输出 Precision / Recall / F1 / 假绿率（`0.0`）/ 密钥明文泄露数（`0`）与真实暖门禁 `p50`/`p95` 延迟。
+
+```bash
+# 仅需 AGY + Codex 两套订阅跑满 3 上游异源面板（AGY Gemini 写码 -> Codex + AGY Claude 联审）
+kapi gate --review codex --panel heterogeneous --author-vendor google
+
+# 显式指定工具 × 模型组合审查 + 受控 E3 实证探针
+kapi gate --review agy --review-model claude-sonnet-5-5-high --empirical --author-vendor openai
+
+# 深水区 Diff 级变异测试 -> 自动产出 Ratchet 回归加固草稿
+kapi gate --mutate sampled --mutant-budget 12
+kapi checks harden --base main --mutant-budget 12
+
+# 4 秒离线跑完 36 例验证内核校准基准
+kapi bench verify
+```
+
+---
+
+## v3.2 & v3.3 分支全生命周期与 Diff 触发 SQL/ORM 审稿包
+
+- **`v3.2.0` 全生命周期与 0-Token 跨 Worktree 态势感知**：
+  - `kapi pulse --format markdown` / MCP `kapi_project_pulse`：0 Token 一次看清远端新鲜度、全部 sibling worktree、未合并分支、活跃 OpenSpec 与近期 Gate 回执。
+  - `kapi start <branch>`（先 `fetch + --ff-only` 拉最新基线再开干净 worktree）、`kapi land`（验收后同步基线、安全合并、清理临时 worktree 与已合并分支，绝不私自 `--push`）、`from-spec --sync-base` 与 `gate` `base_behind_remote` 提示。
+- **`v3.3.0` Diff 触发领域审稿包与防篡改仓库审查清单**：
+  - 0-Token 持久化/DDL/读写兄弟与 ORM 单测雷达（`domain_signals.py`），非 SQL 仓 0 额外 Token 税。
+  - 内置 Diff 触发式审稿包（`read-write-parity`、`sql-rdbms`、`orm-tx-test`）+ 严格从 `base_sha` 冻结加载的 `.kapi/review-focus.md` 与加固 `--focus-file`。
+  - `kapi spec` 原生支持 `agy`、`cursor`、`t3` 写手路由。
 
 ---
 
@@ -422,16 +493,19 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 
 ---
 
-## 确定性检查棘轮与诊断基准
+## 确定性检查棘轮与校准基准
 
-与其把文字教训堆进 Prompt 赌模型记得住，Kapi v2.0 全面转向 **0-Token 机械检查** 与 **亚秒级诊断基准**：
+与其把文字教训堆进 Prompt 赌模型记得住，Kapi 全面转向 **0-Token 机械检查** 与 **可复现离线校准基准**：
 
 - **项目检查棘轮（`kapi checks`）**：
   - `kapi checks init`：脚手架化 `.kapi/checks/manifest.toml` 与 `sgconfig.yml`。
+  - `kapi checks draft`：从已证实的 `kapi gate` 阻塞缺陷直接起草 Red-Before-Green 检查草稿。
+  - `kapi checks harden`：运行 Diff 级变异测试，将存活变异体直接转为 `regression-test` 棘轮加固草稿。
   - `kapi checks prove`：在隔离 detached worktree 执行 **Red-Before-Green** 正向证伪并签发 SHA-256 `prove-receipt.json`。
-  - `kapi checks promote`：核验凭据与跨厂商复审后，经 WAL 事务原子晋升进 `.kapi/verify.toml`（失败自动回滚）。
+  - `kapi checks promote`：核验凭据与跨厂商复审后，经 WAL 事务原子晋升进 `.kapi/verify.toml`（失败自动回滚，并自动保留主测试基线）。
   - `kapi checks run` / `retire` / `audit`：0-Token 批量拦截回归。
-- **双速诊断基准（`kapi bench run`）**：一键验证 7 项 v2.0 核心不变量与 CLI 冷启动延迟，输出单行纯 JSON。
+- **36 例验证与裁决离线校准基准（`kapi bench verify`）**：零 API 消耗一键回归 36 例标注样本（干净提交、假绿测试、测试篡改、裁决器 v2 防虚高、脱敏密钥拦截、SARIF/JSON 扫描器、工具 × 模型正交、E3 探针、Diff 变异与真实门禁 p50/p95 延迟）。
+- **Meta-Harness 诊断切片（`kapi bench run`）**：一键验证 7 项 v2.0 核心不变量与 CLI 冷启动延迟，输出单行纯 JSON。
 - **受控协作探针（`kapi collaboration`）**：只读三臂对照协议（`solo` / `relay` / `swarm`）。
 
 <div align="center">
@@ -444,9 +518,11 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| **极速快车道（`kapi gate`）、两级 Oracle 与章节批处理** | 稳定（`v2.3.0`） | 一键零信任 `kapi gate`、`.kapi/verify.toml` `tier = "stage" \| "final"`、`--batch-by-section` 无环收缩、`--auto-deps` CoW 缓存 |
-| **生命周期加固、OpenSpec 更新与垃圾回收（`kapi gc` / `openspec`）** | 稳定（`v2.2.0`） | 兼容性门禁 `kapi openspec status\|update`、`[deps]` CoW 缓存、宿主原生终审修复环、安全 `kapi gc` |
-| **Meta-Harness 核心与 7 大原生客户端** | 稳定（`v2.0`–`v2.5`） | `antigravity`、`codex`、`claude`、`cursor`、`orca`、`t3code`、`mcode`；7 大模式；同步/并发策略统一；零信任架构边界由 `R-KAPI-4` 与 `R-KAPI-5` 永久锁死 |
+| **证据完整性、工具 × 模型正交、E3 探针、Diff 变异与校准基准** | 稳定（`v3.4`–`v3.6`） | `agy-claude` 与 `--review-model`、Ratchet 基线保留、类型化测试收据、裁决器 v2、默认脱敏 Diff 密钥门禁 + SARIF/JSON 扫描器桥、受控 E3 探针、`--mutate` / `kapi checks harden`、语义影响图、36 例 `kapi bench verify` |
+| **分支全生命周期（`kapi pulse` / `start` / `land`）与 SQL/ORM 审稿包** | 稳定（`v3.2`–`v3.3`） | 0-Token 跨 worktree `kapi pulse`、拉新基线 `kapi start`、安全收口 `kapi land`、0-Token DDL/读写兄弟雷达、Diff 触发 SQL/ORM 包、`base_sha` 冻结 `.kapi/review-focus.md` |
+| **零信任验证与收敛内核（`kapi gate` / `converge`）** | 稳定（`v3.0`–`v3.1`） | Oracle 与跨厂商/异构面板双路并行、`E0–E4` 裁决、`--preflight`、`--review-only`、`--format markdown`、内置 `--fixer`、有状态 `gate_sessions.db`、瞬态自愈 |
+| **极速快车道、两级 Oracle 与生命周期加固（`kapi gc` / `openspec`）** | 稳定（`v2.2`–`v2.5`） | `.kapi/verify.toml` `tier = "stage" \| "final"`、`--batch-by-section`、`--auto-deps` CoW 缓存、`kapi openspec status\|update`、安全 `kapi gc` |
+| **Meta-Harness 核心与 7 大原生客户端** | 稳定（`v2.0`–`v3.6`） | `antigravity`、`codex`、`claude`、`cursor`、`orca`、`t3code`、`mcode` + 廉价执行牛马（`mimo`、`deepseek`、`qwen`、`ollama`）；零信任架构边界由 `R-KAPI-4` 与 `R-KAPI-5` 永久锁死 |
 | **MiniMax T1 控制面与 `kapi bench`** | 稳定（`v2.0.0`） | 单任务局部阻断、`<= 500` Token `kapi goal constrain`、`kapi hub` Shared DAG Workbench、单快照增量 `kapi goal digest --since`、`kapi bench run` |
 | **宿主原生并发子 Agent 驱动（`kapi task`）** | 稳定 | AGY / Codex / Claude Code / Orca 原生并发子 Agent 卡片 + 无损续租与 WIP `.patch` 归档 |
 | **联邦决策中心与超薄 MCP（`kapi hub` / `inbox` / `mcp`）** | 稳定 | 聚合本地与远端节点、Owner-Routed CAS 写回、5 工具纯 stdlib MCP 且零静默审批 |
@@ -468,7 +544,7 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 | 宿主插件与持久目标手册 | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca 多 Harness 运行时规格 | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
-| 发布说明与路线图 | [GitHub Releases (v2.3.0)](https://github.com/cmzz/kapi/releases/tag/v2.3.0) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v3.6.0)](https://github.com/cmzz/kapi/releases/tag/v3.6.0) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 
@@ -476,6 +552,7 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 uv sync --locked
 uv run pytest -q
 uv run kapi checks run
+uv run kapi bench verify
 uv run kapi bench run
 bash scripts/check-doc-refs.sh
 ```
