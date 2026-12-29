@@ -127,7 +127,6 @@ def _impact_relevance_and_corroboration(
         return [], []
     raw_line = finding.get("line")
     line = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1 else 0
-    f_tokens = _mechanism_tokens(finding)
 
     relevance: list[str] = []
     corroboration: list[str] = []

@@ -15,14 +15,11 @@ from kapi import test_tampering as _tamper
 from kapi.v3 import adjudicator as _adjudicator
 from kapi.v3 import bench_verify as _bench_verify
 from kapi.v3 import gate as _gate
-from kapi.v3 import impact_map as _impact_map
-from kapi.v3 import mutation as _mutation
 from kapi.v3 import readonly_review as _ro_review
 from kapi.v3 import review_panel as _review_panel
 from kapi.v3 import router as _router
 from kapi.v3 import scanner_evidence as _scanner
 from kapi.v3 import test_evidence as _test_ev
-from kapi.v3 import verification_runtime as _vr_rt
 from kapi.v3 import verify_recipes as _vr
 
 
