@@ -343,7 +343,7 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
         tier="premium",
         model="claude-sonnet-4-6",
         cli_bin="claude",
-        cli_args=("-p", "--output-format", "json"),
+        cli_args=("-p", "--permission-mode", "acceptEdits", "--output-format", "stream-json", "--verbose"),
         input_usd_per_1m=3.0,
         output_usd_per_1m=15.0,
         cached_input_usd_per_1m=0.30,
@@ -1181,6 +1181,95 @@ def _model_matches(profile: ModelProfile, actual: str) -> bool:
     return observed == expected or bool(re.fullmatch(re.escape(expected) + r"-(?:\d{8}|\d{4}-\d{2}-\d{2})", observed))
 
 
+def _cli_streams_startup_events(profile: ModelProfile) -> bool:
+    """Return True ONLY for profiles whose CLI emits incremental JSONL/stream-json events before turn exit.
+
+    Buffered single-blob `--output-format json` profiles (e.g. `agy`, `agy-claude`, `qoder`, `qwen`)
+    stay silent until completion and MUST NOT be armed with the startup-stall watchdog.
+    """
+    args = tuple(profile.cli_args or ())
+    opt_end = args.index("--") if "--" in args else len(args)
+    opt_args = args[:opt_end]
+    for idx, arg in enumerate(opt_args):
+        if arg in ("--output-format=stream-json", "--format=stream-json"):
+            return True
+        if arg in ("--output-format", "--format", "-o") and idx + 1 < len(opt_args) and opt_args[idx + 1] == "stream-json":
+            return True
+        if arg == "--json" and (profile.protocol == "codex" or Path(profile.cli_bin).name == "codex"):
+            return True
+    return False
+
+
+def _hermetic_worktree_fingerprint(cwd: Path) -> tuple[str, str, tuple[tuple[str, int, int], ...]] | None:
+    """Content-sensitive, hermetic Git worktree fingerprint (HEAD + diff SHA-256 + untracked file stats).
+
+    Uses a minimal environment and disables Git hooks/fsmonitor so untrusted worker-controlled
+    repositories cannot execute arbitrary commands or leak daemon credentials during probes.
+    """
+    safe_env = {
+        k: os.environ[k]
+        for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")
+        if k in os.environ
+    }
+    safe_env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+    })
+    git_base = [
+        "git",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+    ]
+    try:
+        p_head = subprocess.run(
+            [*git_base, "rev-parse", "HEAD"],
+            cwd=str(cwd),
+            env=safe_env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if p_head.returncode != 0:
+            return None
+        p_diff = subprocess.run(
+            [*git_base, "diff", "HEAD", "--binary"],
+            cwd=str(cwd),
+            env=safe_env,
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        if p_diff.returncode != 0:
+            return None
+        p_untracked = subprocess.run(
+            [*git_base, "ls-files", "--others", "--exclude-standard", "-z"],
+            cwd=str(cwd),
+            env=safe_env,
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        if p_untracked.returncode != 0:
+            return None
+        diff_digest = hashlib.sha256(p_diff.stdout or b"").hexdigest()
+        untracked_stats: list[tuple[str, int, int]] = []
+        raw_paths = [p.decode("utf-8", errors="surrogateescape") for p in (p_untracked.stdout or b"").split(b"\x00") if p]
+        for rel in sorted(raw_paths):
+            full = cwd / rel
+            try:
+                st = full.lstat()
+                untracked_stats.append((rel, int(st.st_size), int(st.st_mtime_ns)))
+            except OSError:
+                untracked_stats.append((rel, -1, -1))
+        return (p_head.stdout.strip(), diff_digest, tuple(untracked_stats))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _dispatch_cli(
     profile: ModelProfile,
     *,
@@ -1310,13 +1399,88 @@ def _dispatch_cli(
     use_stdin = _transport(profile) == "stdin"
     if not use_stdin:
         cmd.append(prompt)
+    baseline_fp: tuple[str, str, tuple[tuple[str, int, int], ...]] | None = None
     try:
         kwargs = dict(cwd=str(cwd), env=_scrubbed_worker_env(profile, scratch_dir=scratch_dir),
                       input=prompt if use_stdin else None, timeout=timeout_sec)
         if runner is subprocess.run:
-            proc = cli_events.monitored_run(cmd, progress=progress_callback, **kwargs)
+            raw_startup_to = (os.environ.get("KAPI_WORKER_STARTUP_TIMEOUT_SEC") or "").strip()
+            try:
+                startup_timeout_sec = float(raw_startup_to) if raw_startup_to else 180.0
+            except ValueError:
+                startup_timeout_sec = 180.0
+            fb_timeout: float | None = (
+                startup_timeout_sec
+                if (
+                    _cli_streams_startup_events(profile)
+                    and math.isfinite(startup_timeout_sec)
+                    and startup_timeout_sec > 0
+                    and startup_timeout_sec < float(timeout_sec)
+                )
+                else None
+            )
+            stall_check_fn: Callable[[], bool] | None = None
+            if fb_timeout is not None:
+                baseline_fp = _hermetic_worktree_fingerprint(cwd)
+                if baseline_fp is None:
+                    # Never arm startup-stall kill when worktree mutation cannot be verified!
+                    fb_timeout = None
+                else:
+                    def _is_wt_unchanged() -> bool:
+                        cur_fp = _hermetic_worktree_fingerprint(cwd)
+                        return cur_fp is not None and cur_fp == baseline_fp
+                    stall_check_fn = _is_wt_unchanged
+
+            proc = cli_events.monitored_run(
+                cmd,
+                progress=progress_callback,
+                first_byte_timeout=fb_timeout,
+                stall_check=stall_check_fn,
+                **kwargs,
+            )
         else:
             proc = runner(cmd, capture_output=True, text=True, check=False, **kwargs)
+    except cli_events.WorkerStartupStallError as exc:
+        post_fp = _hermetic_worktree_fingerprint(cwd) if baseline_fp is not None else None
+        confirmed_untouched = (
+            baseline_fp is not None
+            and post_fp is not None
+            and post_fp == baseline_fp
+            and not exc.stdout
+            and not exc.stderr
+        )
+        if not confirmed_untouched:
+            # Worktree mutated or output arrived in probe-to-kill race: route through conservative uncertain timeout!
+            return ExecutionResult(
+                ok=False,
+                output=exc.stdout or "",
+                usage_source="reserved",
+                exit_code=124,
+                provider=profile.name,
+                model=profile.model,
+                input_tokens=max(1, len(prompt.encode("utf-8")) // 4),
+                output_tokens=max(0, len((exc.stdout or "").encode("utf-8")) // 4),
+                actual_usd=None,
+                known_usd=None,
+                error=f"CLI execution timed out after {int(exc.timeout_sec)}s (startup watchdog post-check dirty)",
+                uncertain=True,
+                dispatched=True,
+            )
+        return ExecutionResult(
+            ok=False,
+            output="",
+            usage_source="reserved",
+            exit_code=124,
+            provider=profile.name,
+            model=profile.model,
+            input_tokens=0,
+            output_tokens=0,
+            actual_usd=None,
+            known_usd=0.0,
+            error=f"worker_startup_stall:{profile.name}_no_output_after_{int(exc.timeout_sec)}s",
+            uncertain=False,
+            dispatched=True,
+        )
     except cli_events.LostLease as exc:
         started = bool(getattr(exc, "started", True))
         if not started:

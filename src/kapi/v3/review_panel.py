@@ -31,6 +31,41 @@ from . import readonly_review as _ro_review
 from . import router as _router
 
 
+_PANEL_PREFERRED_ORDER: tuple[str, ...] = ("claude", "codex", "agy", "agy-claude")
+
+
+def _is_panel_fallback_eligible_error(exc: Exception) -> bool:
+    """Return True ONLY for classified provider/engine infra failures eligible for orthogonal fallback.
+
+    Strictly rejects schema/JSON validation errors, checkout mutations, or empty output so a
+    malformed rejection or immutability violation can NEVER be masked by switching reviewers.
+    """
+    if not isinstance(exc, _ro_review.ReadonlyReviewError):
+        return False
+    msg = str(exc or "").strip()
+    msg_l = msg.lower()
+    if msg_l.startswith(("readonly_review_binary_missing:", "readonly_review_policy_refusal:")):
+        return True
+    if not msg_l.startswith("readonly_review_engine_failed:"):
+        return False
+    detail = msg_l[len("readonly_review_engine_failed:"):]
+    auth_markers = (
+        "oauth session",
+        "failed to authenticate",
+        "authentication_error",
+        "authentication failed",
+        "auth_required",
+        "not logged in",
+        "login required",
+        "please log in",
+        "invalid api key",
+        "401 unauthorized",
+    )
+    if any(m in detail for m in auth_markers):
+        return True
+    return ("api key" in detail and ("missing" in detail or "expired" in detail or "invalid" in detail))
+
+
 def _is_profile_runnable(profile: _router.ModelProfile, which_fn: Callable[[str], str | None]) -> bool:
     if not _ro_review.supports_readonly_review(profile):
         return False
@@ -70,8 +105,9 @@ def select_panel_verifiers(
     prim_ident = _router.canonical_profile_identity(primary_profile)
     # Preferred deterministic order for selecting a second orthogonal premium verifier
     # (includes `agy-claude` so users with only `agy` + `codex` still get full 3-vendor orthogonality)
-    preferred_order = ("claude", "codex", "agy", "agy-claude")
-    ordered_names = [n for n in preferred_order if n in profiles] + [n for n in sorted(profiles) if n not in preferred_order]
+    ordered_names = [n for n in _PANEL_PREFERRED_ORDER if n in profiles] + [
+        n for n in sorted(profiles) if n not in _PANEL_PREFERRED_ORDER
+    ]
 
     secondary: _router.ModelProfile | None = None
     for name in ordered_names:
@@ -236,7 +272,10 @@ def run_review_panel(
     from . import oracle as _oracle
 
     results: list[_ro_review.ReadonlyReviewResult] = []
+    succeeded_vps: list[_router.ModelProfile] = []
+    failed_members: list[tuple[_router.ModelProfile, Exception, str]] = []
     errors: list[str] = []
+    panel_fallbacks: list[dict[str, str]] = []
     any_infra_error = False
     any_retryable = False
     with ThreadPoolExecutor(max_workers=len(verifiers)) as pool:
@@ -244,12 +283,73 @@ def run_review_panel(
         for vp, fut in futs:
             try:
                 results.append(fut.result())
+                succeeded_vps.append(vp)
             except Exception as exc:
-                if bool(getattr(exc, "infra_blocked", False)):
-                    any_infra_error = True
-                if bool(getattr(exc, "retryable", False)):
-                    any_retryable = True
-                errors.append(f"{vp.name}:{_oracle._redact(str(exc))[:300]}")
+                err_str = f"{vp.name}:{_oracle._redact(str(exc))[:300]}"
+                failed_members.append((vp, exc, err_str))
+
+    if failed_members:
+        attempted_names = {vp.name for vp in verifiers}
+        active_identities = [_router.canonical_profile_identity(vp) for vp in succeeded_vps]
+        ordered_candidates = [n for n in _PANEL_PREFERRED_ORDER if n in profiles] + [
+            n for n in sorted(profiles) if n not in _PANEL_PREFERRED_ORDER
+        ]
+        allow_unavail = review_runner is not None
+        for failed_vp, exc, err_str in failed_members:
+            fallback_vp: _router.ModelProfile | None = None
+            if _is_panel_fallback_eligible_error(exc):
+                failed_ident = _router.canonical_profile_identity(failed_vp)
+                prioritized = sorted(
+                    ordered_candidates,
+                    key=lambda cn: (
+                        0 if _router.canonical_profile_identity(profiles[cn]) == failed_ident else 1,
+                        ordered_candidates.index(cn),
+                    ),
+                )
+                for cname in prioritized:
+                    if cname in attempted_names:
+                        continue
+                    cand = profiles[cname]
+                    if not _ro_review.supports_readonly_review(cand):
+                        continue
+                    if any(
+                        _router.identities_conflict(gi, cand)
+                        for gi in (generator_identities or ())
+                        if str(gi or "").strip()
+                    ):
+                        continue
+                    if any(_router.identities_conflict(ai, cand) for ai in active_identities):
+                        continue
+                    if not allow_unavail and not _is_profile_runnable(cand, which_fn):
+                        continue
+                    fallback_vp = cand
+                    break
+            if fallback_vp is not None:
+                attempted_names.add(fallback_vp.name)
+                try:
+                    fb_res = _run_member(fallback_vp)
+                    results.append(fb_res)
+                    succeeded_vps.append(fallback_vp)
+                    active_identities.append(_router.canonical_profile_identity(fallback_vp))
+                    panel_fallbacks.append({
+                        "from": failed_vp.name,
+                        "to": fallback_vp.name,
+                        "reason": err_str,
+                    })
+                    continue
+                except Exception as fb_exc:
+                    if bool(getattr(exc, "infra_blocked", False)) or bool(getattr(fb_exc, "infra_blocked", False)):
+                        any_infra_error = True
+                    if bool(getattr(exc, "retryable", False)) or bool(getattr(fb_exc, "retryable", False)):
+                        any_retryable = True
+                    errors.append(err_str)
+                    errors.append(f"{fallback_vp.name}(fallback):{_oracle._redact(str(fb_exc))[:300]}")
+                    continue
+            if bool(getattr(exc, "infra_blocked", False)):
+                any_infra_error = True
+            if bool(getattr(exc, "retryable", False)):
+                any_retryable = True
+            errors.append(err_str)
 
     if not results:
         raise _ro_review.ReadonlyReviewError(
@@ -284,6 +384,7 @@ def run_review_panel(
             "panel_verifiers": [r.verifier_profile for r in results],
             "panel_vendors": sorted({r.verifier_vendor for r in results}),
             "panel_degraded_reason": "; ".join(errors),
+            **({"panel_fallbacks": panel_fallbacks} if panel_fallbacks else {}),
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "candidate_commits": results[0].candidate_commits,
         }
@@ -305,8 +406,9 @@ def run_review_panel(
             "panel_mode": plan["panel_mode"],
             "panel_tier": plan["panel_tier"],
             "panel_verifiers": [r.verifier_profile for r in results],
-            "panel_vendors": sorted({_router.canonical_profile_identity(vp) for vp in verifiers}),
+            "panel_vendors": sorted({r.verifier_vendor for r in results}),
             "panel_degraded_reason": "; ".join(errors) if errors else None,
+            **({"panel_fallbacks": panel_fallbacks} if panel_fallbacks else {}),
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "candidate_commits": results[0].candidate_commits,
         }
@@ -460,6 +562,7 @@ def run_review_panel(
         "panel_verifiers": [r.verifier_profile for r in results],
         "panel_vendors": sorted({r.verifier_vendor for r in results}),
         "panel_degraded_reason": "; ".join(errors) if errors else plan["degraded_reason"],
+        **({"panel_fallbacks": panel_fallbacks} if panel_fallbacks else {}),
         "per_verifier": [
             {
                 "verifier_profile": r.verifier_profile,

@@ -1073,5 +1073,5 @@ def launch_from_spec(
         "readiness": readiness,
         **({"superseded_empty_goals": superseded_empty_goals} if superseded_empty_goals else {}),
         **({"active_sibling_goals": active_sibling_goals} if active_sibling_goals else {}),
-        "next_command": f"kapi daemon run --goal-id {goal_id}",
+        "next_command": f"kapi daemon run --goal-id {goal_id} --exit-on-block",
     }

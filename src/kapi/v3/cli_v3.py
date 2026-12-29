@@ -392,7 +392,12 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_dr.add_argument(
         "--exit-on-block",
         action="store_true",
-        help="In single-goal mode (--goal-id), exit immediately with code 3 when blocked without wake_at (needs_human/paused)",
+        help="In single-goal mode (--goal-id), exit immediately with code 3 when blocked without wake_at (default on for unbounded --goal-id runs)",
+    )
+    p_dr.add_argument(
+        "--keep-waiting",
+        action="store_true",
+        help="In single-goal mode (--goal-id), keep polling while blocked (needs_human/paused) instead of exiting with code 3",
     )
     p_dr.add_argument("--quiet", action="store_true", help="Suppress live stderr progress lines")
     p_dr.add_argument("--no-lock", action="store_true", help="Disable single-instance daemon flock")
@@ -1629,7 +1634,14 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
 
     try:
         store = _store_from_args(args)
-        exit_on_block = bool(getattr(args, "exit_on_block", False))
+        explicit_exit_on_block = bool(getattr(args, "exit_on_block", False))
+        keep_waiting = bool(getattr(args, "keep_waiting", False))
+        if explicit_exit_on_block and keep_waiting:
+            _io.emit_error("invalid_arguments", "--exit-on-block and --keep-waiting cannot be combined", exit_code=2)
+            return
+        exit_on_block = explicit_exit_on_block or (
+            bool(args.goal_id) and not keep_waiting and not args.once and args.max_ticks is None
+        )
         use_sync = bool(getattr(args, "sync", False))
         max_goal_workers = max(1, int(getattr(args, "max_goal_workers", 4) or 4))
         use_async = (not args.once) and (args.max_ticks != 1) and (not use_sync)

@@ -2387,6 +2387,16 @@ class LostLease(Exception):
         self.stderr = stderr
 
 
+class WorkerStartupStallError(Exception):
+    """Raised when a CLI worker emits zero output and makes no worktree progress before first_byte_timeout."""
+
+    def __init__(self, *, timeout_sec: float, stdout: str = "", stderr: str = "") -> None:
+        super().__init__(f"worker produced zero output for {timeout_sec:.0f}s")
+        self.timeout_sec = float(timeout_sec)
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 def _stream_to_text(buf: str | bytes | None) -> str:
     if isinstance(buf, str):
         raw_s = buf
@@ -2410,9 +2420,24 @@ def _merge_stream_text(prev: str, cur: str) -> str:
     return prev + cur
 
 
-def monitored_run(cmd: list[str], *, timeout: float, input: str | None, progress: Callable[[], bool] | None, **kwargs: Any) -> subprocess.CompletedProcess:
+def monitored_run(
+    cmd: list[str],
+    *,
+    timeout: float,
+    input: str | None,
+    progress: Callable[[], bool] | None,
+    first_byte_timeout: float | None = None,
+    stall_check: Callable[[], bool] | None = None,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess:
     """A disappearing owner must not leave an editable CLI or descendant running."""
-    deadline = time.monotonic() + timeout
+    started_at = time.monotonic()
+    deadline = started_at + timeout
+    fb_deadline: float | None = (
+        started_at + float(first_byte_timeout)
+        if (first_byte_timeout is not None and float(first_byte_timeout) > 0 and float(first_byte_timeout) < float(timeout))
+        else None
+    )
     if progress:
         try:
             valid = progress()
@@ -2460,25 +2485,70 @@ def monitored_run(cmd: list[str], *, timeout: float, input: str | None, progress
                 pass
         return acc_stdout, acc_stderr
 
-    completed_normally = False
     try:
         while True:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 out_s, err_s = _terminate_and_drain()
                 raise subprocess.TimeoutExpired(cmd, timeout, output=out_s, stderr=err_s)
+            slice_timeout = remaining
+            if progress:
+                slice_timeout = min(slice_timeout, 0.2)
+            if fb_deadline is not None:
+                fb_rem = fb_deadline - now
+                slice_timeout = min(slice_timeout, max(0.05, fb_rem))
             try:
-                stdout, stderr = proc.communicate(input=input, timeout=min(remaining, 0.2) if progress else remaining)
-                completed_normally = True
+                stdout, stderr = proc.communicate(input=input, timeout=slice_timeout)
                 return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
             except subprocess.TimeoutExpired as te:
                 input = None
                 raw_te_out = te.stdout if te.stdout is not None else getattr(te, "output", None)
                 acc_stdout = _merge_stream_text(acc_stdout, _stream_to_text(raw_te_out))
                 acc_stderr = _merge_stream_text(acc_stderr, _stream_to_text(te.stderr))
-                if time.monotonic() >= deadline:
+                now_after = time.monotonic()
+                if now_after >= deadline:
                     out_s, err_s = _terminate_and_drain()
                     raise subprocess.TimeoutExpired(cmd, timeout, output=out_s, stderr=err_s) from te
+                if acc_stdout or acc_stderr:
+                    fb_deadline = None
+                elif fb_deadline is not None and now_after >= fb_deadline:
+                    if proc.poll() is not None:
+                        fb_deadline = None
+                        continue
+                    still_stalled = True
+                    if stall_check is not None:
+                        try:
+                            still_stalled = bool(stall_check())
+                        except Exception:
+                            still_stalled = False
+                    if still_stalled:
+                        if progress:
+                            try:
+                                valid_before_kill = progress()
+                            except Exception as exc:
+                                out_s, err_s = _terminate_and_drain()
+                                raise LostLease(started=True, stdout=out_s, stderr=err_s) from exc
+                            if not valid_before_kill:
+                                out_s, err_s = _terminate_and_drain()
+                                raise LostLease(started=True, stdout=out_s, stderr=err_s)
+                        if time.monotonic() >= deadline:
+                            out_s, err_s = _terminate_and_drain()
+                            raise subprocess.TimeoutExpired(cmd, timeout, output=out_s, stderr=err_s) from te
+                        if proc.poll() is not None:
+                            fb_deadline = None
+                            continue
+                        out_s, err_s = _terminate_and_drain()
+                        if out_s or err_s:
+                            # Output arrived during probe/drain: preserve timeout billing & uncertainty handling.
+                            raise subprocess.TimeoutExpired(cmd, timeout, output=out_s, stderr=err_s) from te
+                        raise WorkerStartupStallError(
+                            timeout_sec=float(first_byte_timeout or 0.0),
+                            stdout="",
+                            stderr="",
+                        ) from te
+                    # Worktree showed silent file/commit progress: disarm startup watchdog.
+                    fb_deadline = None
                 if progress:
                     try:
                         valid = progress()

@@ -990,7 +990,7 @@ def test_surpass_risk_adaptive_effort_sibling_prompt_and_dual_lens_deep_review(t
 
     def dual_lens_runner(*, prompt: str, **kwargs: Any) -> str:
         seen_prompts.append(prompt)
-        if "Adversarial Security, Fail-Open & Sibling-Invariant Sweep" in prompt:
+        if "Defensive Authorization, Fail-Open & Sibling-Invariant Sweep" in prompt:
             return json.dumps(
                 {
                     "verdict": "reject",

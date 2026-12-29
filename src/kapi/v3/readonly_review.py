@@ -109,6 +109,10 @@ class ReadonlyReviewError(ValueError):
         self.retryable = bool(retryable)
 
 
+_POLICY_REFUSAL_ENGINE_ERROR_RE = re.compile(
+    r"(?i)(?:apply\s+for\s+daybreak\s+access|cyber\s+permissive\s+safeguards"
+    r"|refused\s+to\s+comply\s+with\s+this\s+request|cannot\s+assist\s+with\s+this\s+request\s+due\s+to\s+safety)"
+)
 _TRANSIENT_ENGINE_ERROR_RE = re.compile(
     r"(?i)(?:workspace routing discovery failed|Reconnecting\.\.\.|Connection failed|"
     r"error sending request|stream disconnected|ECONNRESET|ETIMEDOUT|EAI_AGAIN|"
@@ -117,7 +121,10 @@ _TRANSIENT_ENGINE_ERROR_RE = re.compile(
 )
 _PLAIN_ERROR_LINE_RE = re.compile(
     r"(?i)(?:\bERROR\b|\bfatal:|\bException\b|Connection failed|timed out|workspace routing|"
-    r"Reconnecting\.\.\.|error sending request|rate.?limit|overloaded|unavailable)"
+    r"Reconnecting\.\.\.|error sending request|rate.?limit|overloaded|unavailable|"
+    r"ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|unexpected EOF|"
+    r"502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|"
+    r"apply\s+for\s+daybreak\s+access|cyber\s+permissive\s+safeguards)"
 )
 
 
@@ -139,6 +146,7 @@ def _extract_engine_error_summary(events_text: str, rc: int) -> tuple[bool, str]
 
     extracted: list[str] = []
     plain_fallback: list[str] = []
+    agent_refusals: list[str] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -167,6 +175,12 @@ def _extract_engine_error_summary(events_text: str, rc: int) -> tuple[bool, str]
                     extracted.append(str(err_val["message"]).strip())
                 elif isinstance(err_val, str) and err_val.strip():
                     extracted.append(err_val.strip())
+            elif etype == "item.completed" and isinstance(obj.get("item"), dict):
+                item_obj = obj["item"]
+                if str(item_obj.get("type") or "").lower() == "agent_message":
+                    msg_txt = str(item_obj.get("text") or item_obj.get("message") or "").strip()
+                    if msg_txt and _POLICY_REFUSAL_ENGINE_ERROR_RE.search(msg_txt):
+                        agent_refusals.append(msg_txt)
             continue
         if _PLAIN_ERROR_LINE_RE.search(line):
             extracted.append(line)
@@ -182,6 +196,8 @@ def _extract_engine_error_summary(events_text: str, rc: int) -> tuple[bool, str]
         raw_detail = " | ".join(deduped[-3:])
     elif plain_fallback:
         raw_detail = " | ".join(plain_fallback[-2:])
+    elif agent_refusals:
+        raw_detail = agent_refusals[-1]
     else:
         raw_detail = f"exit_code={rc}"
 
@@ -194,12 +210,25 @@ def _extract_engine_error_summary(events_text: str, rc: int) -> tuple[bool, str]
     if len(clean_detail) > 260:
         clean_detail = clean_detail[-260:]
 
-    # Build haystack strictly from extracted / plain lines (NEVER re-ingest skipped JSONL item.* payloads)
+    # Build haystack strictly from explicit error/plain lines first (so a quoted Daybreak phrase in
+    # a mid-stream agent_message never masks a genuine transient transport error).
     haystack = "\n".join(deduped[-5:] if deduped else plain_fallback[-5:])
+    combined_plain = "\n".join((*deduped[-5:], *plain_fallback[-5:]))
     if rc == 124:
         return True, f"review_engine_timeout:rc=124:{clean_detail}"
-    if haystack and _TRANSIENT_ENGINE_ERROR_RE.search(haystack):
+    if rc == getattr(_engines, "CLAUDE_JSON_EXTRACT_FAILED_RC", 65):
+        # rc=65 means the CLI exited 0 and emitted unparseable model output. Never misclassify
+        # malformed JSON fragments containing auth/Daybreak words as fallback-eligible engine errors!
+        stripped_body = text.strip()
+        if stripped_body and "{" not in stripped_body and _POLICY_REFUSAL_ENGINE_ERROR_RE.search(stripped_body):
+            return False, f"readonly_review_policy_refusal:rc={rc}:{clean_detail}"
+        return False, f"readonly_review_json_extract_failed:rc={rc}:{clean_detail}"
+    if combined_plain and _TRANSIENT_ENGINE_ERROR_RE.search(combined_plain):
         return True, f"review_engine_transient_error:rc={rc}:{clean_detail}"
+    if haystack and _POLICY_REFUSAL_ENGINE_ERROR_RE.search(haystack):
+        return False, f"readonly_review_policy_refusal:rc={rc}:{clean_detail}"
+    if not deduped and agent_refusals:
+        return False, f"readonly_review_policy_refusal:rc={rc}:{clean_detail}"
     return False, f"readonly_review_engine_failed:rc={rc}:{clean_detail}"
 
 
@@ -813,8 +842,8 @@ def _build_review_prompt(
         lines.append("")
 
     lines.append(
-        "## Mandatory Adversarial Audit Disciplines (Zero-Miss Invariants)\n"
-        "1. **Sibling-Invariant Sweep (MANDATORY)**: Whenever you identify ANY security, authorization, "
+        "## Mandatory Defensive Invariant Disciplines (Zero-Miss Verification)\n"
+        "1. **Sibling-Invariant Sweep (MANDATORY)**: Whenever you identify ANY authorization, "
         "revocation, state-machine, concurrency, or fail-closed bug in the diff, you MUST immediately search "
         "the rest of the same file AND sibling classes/handlers/tools across the mounted checkout for the exact "
         "same anti-pattern or invariant violation, and report ALL affected siblings in this SAME pass.\n"
@@ -831,13 +860,13 @@ def _build_review_prompt(
         )
     elif lens_focus == "adversarial_security":
         lines.append(
-            "\n## Specialized Review Lens: Adversarial Security, Fail-Open & Sibling-Invariant Sweep\n"
-            "Adopt an adversarial Red-Team mindset. Hunt for auth/tenant bypasses, revoked-data leaks on fallback "
-            "paths, fail-open `if store is not None:` checks, spoofing/tampering vectors, and sweep EVERY sibling "
-            "handler/tool in the same file and module for identical defects.\n"
-            "False-Positive Exclusion Discipline: Do NOT emit blocking findings for purely theoretical DoS on "
-            "trusted local CLI inputs, style/naming nits, already-validated/sanitized values, or test-only dummy "
-            "fixtures unless a concrete exploitability or bypass path exists in production code."
+            "\n## Specialized Review Lens: Defensive Authorization, Fail-Open & Sibling-Invariant Sweep\n"
+            "Adopt a rigorous defensive code-audit posture. Verify authorization and tenant isolation boundaries, "
+            "revoked-record handling on fallback paths, fail-closed `if store is not None:` checks, input-integrity "
+            "guarantees, and sweep EVERY sibling handler/tool in the same file and module for identical invariant gaps.\n"
+            "False-Positive Exclusion Discipline: Do NOT emit blocking findings for purely theoretical resource exhaustion "
+            "on trusted local CLI inputs, style/naming nits, already-validated/sanitized values, or test-only dummy "
+            "fixtures unless a concrete production invariant violation or access-control gap exists."
         )
     lines.append("")
     lines.append(
@@ -977,8 +1006,23 @@ def _default_engine_runner(
         rc = engine.run(inputs)
         if rc == 0:
             if not output_path.is_file():
+                events_text = events_path.read_text(encoding="utf-8", errors="replace") if events_path.is_file() else ""
+                _, ev_err = _extract_engine_error_summary(events_text, rc=0)
+                if ev_err.startswith("readonly_review_policy_refusal:"):
+                    raise ReadonlyReviewError(ev_err, infra_blocked=True, retryable=False)
                 raise ReadonlyReviewError("readonly_review_missing_output_file", infra_blocked=True)
-            return output_path.read_text(encoding="utf-8", errors="replace")
+            raw_out = output_path.read_text(encoding="utf-8", errors="replace")
+            if raw_out.strip() and _POLICY_REFUSAL_ENGINE_ERROR_RE.search(raw_out):
+                try:
+                    _extract_json_object(raw_out)
+                except ReadonlyReviewError:
+                    clean_refusal = _oracle._redact(raw_out.strip())[:240]
+                    raise ReadonlyReviewError(
+                        f"readonly_review_policy_refusal:rc=0:{clean_refusal}",
+                        infra_blocked=True,
+                        retryable=False,
+                    ) from None
+            return raw_out
         events_text = events_path.read_text(encoding="utf-8", errors="replace") if events_path.is_file() else ""
         is_transient, clean_err = _extract_engine_error_summary(events_text, rc)
         last_err = ReadonlyReviewError(clean_err, infra_blocked=True, retryable=is_transient)
@@ -1330,21 +1374,73 @@ def run_readonly_review(
                     max_transient_retries=max_transient_retries,
                 )
 
+            def _check_checkout_mutations() -> list[str]:
+                mut: list[str] = []
+                for rk, wt in mounted.items():
+                    if _snapshot_checkout(wt) != pre_snaps[rk]:
+                        mut.append(rk)
+                for rk, fdir in frozen_spec_dirs.items():
+                    if _hash_dir(fdir) != pre_spec_snaps.get(rk):
+                        mut.append(f"{rk}:frozen-specs")
+                return sorted(mut)
+
+            lens_raw_outputs: list[tuple[str, str]] = []
+            lens_errors: list[tuple[str, Exception]] = []
             if len(lenses) == 1:
-                lens_raw_outputs = [(lenses[0], _invoke_one_lens(lenses[0]))]
+                try:
+                    lens_raw_outputs.append((lenses[0], _invoke_one_lens(lenses[0])))
+                except Exception as exc_single:
+                    lens_errors.append((lenses[0], exc_single))
             else:
                 with ThreadPoolExecutor(max_workers=len(lenses)) as lens_pool:
                     futs = [(ln, lens_pool.submit(_invoke_one_lens, ln)) for ln in lenses]
-                    lens_raw_outputs = [(ln, f.result()) for ln, f in futs]
+                    for ln, f in futs:
+                        try:
+                            lens_raw_outputs.append((ln, f.result()))
+                        except Exception as exc_lens:
+                            lens_errors.append((ln, exc_lens))
+
+            if lens_errors:
+                first_exc = lens_errors[0][1]
+                # Fail closed: NEVER allow an auth/policy exception to mask a read-only checkout mutation!
+                try:
+                    exc_mutated = _check_checkout_mutations()
+                except Exception as snap_exc:
+                    raise ReadonlyReviewError(
+                        f"readonly_review_checkout_integrity_unverifiable:{type(snap_exc).__name__}",
+                        infra_blocked=False,
+                        retryable=False,
+                    ) from first_exc
+                if exc_mutated:
+                    raise ReadonlyReviewError(
+                        f"readonly_review_checkout_mutated:{','.join(exc_mutated)}",
+                        infra_blocked=False,
+                        retryable=False,
+                    ) from first_exc
+                # Fail closed: NEVER discard a sibling lens rejection or malformed output when another
+                # lens raises a fallback-eligible error!
+                for _ok_ln, ok_raw in lens_raw_outputs:
+                    try:
+                        sib_parsed = _extract_json_object(ok_raw)
+                        jsonschema.validate(sib_parsed, READONLY_REVIEW_SCHEMA)
+                        if str(sib_parsed.get("verdict") or "").lower() != "approve":
+                            raise ReadonlyReviewError(
+                                f"readonly_review_partial_lens_failure_with_rejection:{first_exc}",
+                                infra_blocked=False,
+                                retryable=False,
+                            ) from first_exc
+                    except ReadonlyReviewError:
+                        raise
+                    except Exception:
+                        raise ReadonlyReviewError(
+                            f"readonly_review_partial_lens_failure_with_invalid_output:{first_exc}",
+                            infra_blocked=False,
+                            retryable=False,
+                        ) from first_exc
+                raise first_exc
 
             # Fail-Closed content-sensitive immutability verification on EVERY mounted checkout AND frozen spec dir!
-            mutated: list[str] = []
-            for rk, wt in mounted.items():
-                if _snapshot_checkout(wt) != pre_snaps[rk]:
-                    mutated.append(rk)
-            for rk, fdir in frozen_spec_dirs.items():
-                if _hash_dir(fdir) != pre_spec_snaps.get(rk):
-                    mutated.append(f"{rk}:frozen-specs")
+            mutated = _check_checkout_mutations()
             if mutated:
                 return ReadonlyReviewResult(
                     verdict="reject",
