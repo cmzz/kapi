@@ -257,6 +257,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_ga.add_argument("--add-daily-budget-usd", type=float, default=0.0)
     p_ga.add_argument("--add-rounds", type=int, default=0, help="Add extra rounds on approval")
     p_ga.add_argument("--retry-failed", action="store_true", help="Reset failed tasks to pending when resuming")
+    p_ga.add_argument("--switch-generator", default=None, help="Atomically switch goal generator_profile on approval (enforces cross-vendor orthogonality)")
     p_ga.set_defaults(handler=cmd_goal_approve, _cmd_path="goal approve")
 
     p_gd = sub_goal.add_parser("digest", help="Output structured Executive Digest (JSON or Markdown)")
@@ -863,6 +864,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_inb_dec.add_argument("--add-daily-budget-usd", type=float, default=None)
     p_inb_dec.add_argument("--add-rounds", "--add-max-rounds", dest="add_rounds", type=int, default=None)
     p_inb_dec.add_argument("--retry-failed", action="store_true")
+    p_inb_dec.add_argument("--switch-generator", default=None, help="Atomically switch goal generator_profile on approval (enforces cross-vendor orthogonality)")
     p_inb_dec.add_argument("--no-resume", action="store_true")
     p_inb_dec.add_argument("--note", default="")
     p_inb_dec.add_argument("--host", dest="caller", choices=host.HOST_CHOICES, default=None)
@@ -1356,6 +1358,7 @@ def cmd_goal_approve(args: argparse.Namespace) -> None:
             add_daily_budget_usd=args.add_daily_budget_usd,
             add_max_rounds=args.add_rounds,
             retry_failed_tasks=args.retry_failed,
+            switch_generator=getattr(args, "switch_generator", None),
         )
         gate_info = None
         proj_store = KapiStore(store.db_path)
@@ -2698,6 +2701,7 @@ def cmd_inbox_decide(args: argparse.Namespace) -> None:
             add_daily_budget_usd=getattr(args, "add_daily_budget_usd", None),
             add_max_rounds=getattr(args, "add_rounds", None),
             retry_failed_tasks=bool(getattr(args, "retry_failed", False)),
+            switch_generator=getattr(args, "switch_generator", None),
             resume_goal=not bool(getattr(args, "no_resume", False)),
             note=str(getattr(args, "note", "") or ""),
             caller_host=_resolved_caller(args),

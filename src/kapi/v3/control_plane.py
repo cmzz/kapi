@@ -446,6 +446,10 @@ def make_control_plane_server(
                 from . import hub as _hub
 
                 try:
+                    raw_v1_sg = body.get("switch_generator")
+                    if raw_v1_sg is not None and (not isinstance(raw_v1_sg, str) or len(raw_v1_sg.strip()) > 64):
+                        raise ValueError("switch_generator must be a string <= 64 chars")
+                    v1_sg = raw_v1_sg.strip() if isinstance(raw_v1_sg, str) and raw_v1_sg.strip() else None
                     res = _hub.execute_hub_decision(
                         item_id=body.get("item_id"),
                         node_id="local",
@@ -460,6 +464,7 @@ def make_control_plane_server(
                         add_daily_budget_usd=body.get("add_daily_budget_usd"),
                         add_max_rounds=body.get("add_max_rounds"),
                         retry_failed_tasks=body.get("retry_failed_tasks", False),
+                        switch_generator=v1_sg,
                         resume_goal=body.get("resume_goal", True),
                         note=str(body.get("note") or ""),
                         caller_host=str(body.get("caller_host") or "hub"),
@@ -525,11 +530,32 @@ def make_control_plane_server(
                     idem_key = body.get("idempotency_key")
                     if idem_key is not None and (not isinstance(idem_key, str) or len(idem_key.strip()) > 128):
                         raise ValueError("idempotency_key must be a string <= 128 chars")
+                    raw_switch_gen = body.get("switch_generator")
+                    if raw_switch_gen is not None and (not isinstance(raw_switch_gen, str) or len(raw_switch_gen.strip()) > 64):
+                        raise ValueError("switch_generator must be a string <= 64 chars")
+                    switch_gen = raw_switch_gen.strip() if isinstance(raw_switch_gen, str) and raw_switch_gen.strip() else None
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": "bad_request", "message": str(exc)})
                     return
 
                 try:
+                    from . import hub as _hub_mod
+
+                    cp_cmd_digest = (
+                        _hub_mod.compute_command_digest({
+                            "approval_id": aid,
+                            "decision": decision,
+                            "note": note,
+                            "resume_goal": resume_goal,
+                            "retry_failed_tasks": retry_failed,
+                            "add_total_budget_usd": round(float(add_total), 6),
+                            "add_daily_budget_usd": round(float(add_daily), 6),
+                            "add_max_rounds": int(add_rounds),
+                            **({"switch_generator": switch_gen} if switch_gen is not None else {}),
+                        })
+                        if idem_key is not None
+                        else None
+                    )
                     hstore = _host.HostStore(db_path, "mobile", approval_id=aid, revision=exp_rev, idempotency_key=idem_key)
                     res = hstore.decide_approval(
                         aid,
@@ -540,8 +566,10 @@ def make_control_plane_server(
                         add_daily_budget_usd=add_daily,
                         add_max_rounds=add_rounds,
                         retry_failed_tasks=retry_failed,
+                        switch_generator=switch_gen,
                         expected_revision=exp_rev,
                         idempotency_key=idem_key,
+                        command_digest=cp_cmd_digest,
                     )
                     gate_info = None
                     proj_store = KapiStore(db_path)

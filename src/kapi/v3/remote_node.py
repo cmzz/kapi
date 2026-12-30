@@ -1260,6 +1260,7 @@ def remote_decide(*, store: KapiStore, payload: dict[str, Any]) -> dict[str, Any
         add_daily_budget_usd=payload.get("add_daily_budget_usd"),
         add_max_rounds=payload.get("add_max_rounds"),
         retry_failed_tasks=payload.get("retry_failed_tasks", False),
+        switch_generator=payload.get("switch_generator"),
         resume_goal=payload.get("resume_goal", True),
         note=str(payload.get("note") or ""),
         caller_host=str(payload.get("caller_host") or "hub"),

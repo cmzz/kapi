@@ -149,10 +149,254 @@ def _git_show(repo_root: Path, ref: str, path: str) -> str:
 _NON_PY_JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$", re.IGNORECASE)
 _NON_PY_GO_TEST_RE = re.compile(r"_test\.go$", re.IGNORECASE)
 _NON_PY_RS_TEST_RE = re.compile(r"(?:^tests/.*\.rs$|_test\.rs$)", re.IGNORECASE)
-_JS_TEST_DEF_RE = re.compile(r"""(?m)^\s*(?:it|test)\s*(?:\.(?:only|skip|todo))?\s*\(\s*(['"`])(.+?)\1""")
-_JS_SKIP_RE = re.compile(r"""\b(?:(?:it|test|describe)\.skip|xit|xtest|xdescribe)\s*\(""")
-_JS_ONLY_RE = re.compile(r"""\b(?:(?:it|test|describe)\.only|fit|fdescribe)\s*\(""")
-_JS_ASSERT_RE = re.compile(r"""\b(?:expect|assert)\s*[.(]""")
+_JS_TEST_DEF_RE = re.compile(r"""(?m)^\s*(?:it|test)\s*(?:\s*\.\s*(?:only|skip))?\s*\(\s*(['"`])(.+?)\1""")
+_JS_SKIP_RE = re.compile(r"""\b(?:(?:it|test|describe)\s*\.\s*(?:skip|todo)|xit|xtest|xdescribe)\s*\(""")
+_JS_ONLY_RE = re.compile(r"""\b(?:(?:it|test|describe)\s*\.\s*only|fit|fdescribe)\s*\(""")
+_JS_ASSERT_RE = re.compile(r"""\b(?:expect\s*\([^;{}]*?\)\s*\.|assert\s*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*\s*)?\()""")
+_JS_LITERAL_ATOM = r"""(?:true|false|null|undefined|-?\d+(?:\.\d+)?|'[^'\\]*'|"[^"\\]*"|\[\s*\]|\{\s*\})"""
+_JS_TRIVIAL_ASSERT_RE = re.compile(
+    rf"""(?:\bexpect\s*\(\s*{_JS_LITERAL_ATOM}\s*\)\s*(?:\.\s*not\s*)?\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*{_JS_LITERAL_ATOM}\s*\)"""
+    rf"""|\bexpect\s*\(\s*{_JS_LITERAL_ATOM}\s*\)\s*(?:\.\s*not\s*)?\.\s*(?:toBeTruthy|toBeFalsy|toBeDefined|toBeNull|toBeUndefined)\s*\(\s*\)"""
+    rf"""|\bassert(?:\s*\.\s*(?:ok|strictEqual|equal|deepEqual|deepStrictEqual))?\s*\(\s*{_JS_LITERAL_ATOM}(?:\s*,\s*{_JS_LITERAL_ATOM})?\s*\))"""
+)
+_JS_TITLE_TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", re.IGNORECASE)
+_JS_TITLE_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "then",
+    "should", "must", "exact", "same", "across", "supports", "test", "tests",
+    "on", "in", "to", "of", "is", "at", "by", "as", "be",
+})
+_JS_POLARITY_TOKENS: frozenset[str] = frozenset({
+    "not", "no", "never", "without", "forbid", "forbids", "reject", "rejects",
+    "deny", "denies", "block", "blocks", "prevent", "prevents", "disallows", "disallow",
+    "doesn", "don", "didn", "won", "cannot", "isn", "aren", "wasn", "weren",
+    "shouldn", "mustn", "couldn", "wouldn", "hasn", "haven", "hadn",
+})
+_JS_REGEX_PREV_CHARS: frozenset[str] = frozenset("=(,[{:;!?&|+-*~^%<>")
+_JS_REGEX_PREV_WORDS: frozenset[str] = frozenset({"return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await"})
+
+
+def _strip_js_comments(src: str, *, blank_strings: bool = False) -> str:
+    """Strip JS/TS `//` and `/* ... */` comments while preserving regex literals and optionally blanking string interiors."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    in_quote: str | None = None
+    esc = False
+    last_sig_char = ""
+    last_word = ""
+    while i < n:
+        ch = src[i]
+        if in_quote is not None:
+            if esc:
+                out.append(" " if blank_strings else ch)
+                esc = False
+            elif ch == "\\":
+                out.append(" " if blank_strings else ch)
+                esc = True
+            elif ch == in_quote:
+                out.append(ch)
+                in_quote = None
+                last_sig_char = ch
+                last_word = ""
+            else:
+                if blank_strings and ch != "\n":
+                    out.append(" ")
+                else:
+                    out.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        # Detect JS regex literal `/.../` when `/` starts an expression (not division)
+        if ch == "/" and (not last_sig_char or last_sig_char in _JS_REGEX_PREV_CHARS or last_word in _JS_REGEX_PREV_WORDS):
+            out.append("/")
+            i += 1
+            in_class = False
+            re_esc = False
+            while i < n and src[i] != "\n":
+                rc = src[i]
+                out.append(" " if blank_strings and rc != "/" else rc)
+                if re_esc:
+                    re_esc = False
+                elif rc == "\\":
+                    re_esc = True
+                elif rc == "[":
+                    in_class = True
+                elif rc == "]":
+                    in_class = False
+                elif rc == "/" and not in_class:
+                    i += 1
+                    while i < n and src[i].isalpha():
+                        out.append(src[i])
+                        i += 1
+                    break
+                i += 1
+            last_sig_char = "/"
+            last_word = ""
+            continue
+        out.append(ch)
+        if ch.isalnum() or ch in ("_", "$"):
+            if last_sig_char.isalnum() or last_sig_char in ("_", "$"):
+                last_word += ch
+            else:
+                last_word = ch
+            last_sig_char = ch
+        elif not ch.isspace():
+            last_sig_char = ch
+            last_word = ""
+        i += 1
+    return "".join(out)
+
+
+def _extract_js_test_cases(cleaned_src: str) -> list[tuple[str, str | None]]:
+    """Extract `(title, brace_body_or_none)` for each live JS/TS `it(...)`/`test(...)` call."""
+    cases: list[tuple[str, str | None]] = []
+    n = len(cleaned_src)
+    for m in _JS_TEST_DEF_RE.finditer(cleaned_src):
+        title = m.group(2).strip()
+        pos = m.end()
+        # Scan forward within the call arguments to locate the callback's opening `{`
+        brace_start = -1
+        paren_depth = 1
+        in_q: str | None = None
+        esc = False
+        while pos < n and paren_depth > 0:
+            ch = cleaned_src[pos]
+            if in_q is not None:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == in_q:
+                    in_q = None
+                pos += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_q = ch
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+            elif ch == "{" and paren_depth == 1:
+                brace_start = pos
+                break
+            pos += 1
+        if brace_start < 0:
+            cases.append((title, None))
+            continue
+        depth = 0
+        end_pos = brace_start
+        in_q = None
+        esc = False
+        while end_pos < n:
+            ch = cleaned_src[end_pos]
+            if in_q is not None:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == in_q:
+                    in_q = None
+                end_pos += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_q = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    cases.append((title, cleaned_src[brace_start + 1 : end_pos]))
+                    break
+            end_pos += 1
+        else:
+            cases.append((title, None))
+    return cases
+
+
+def _js_title_tokens(title: str) -> set[str]:
+    return {
+        tok.lower()
+        for tok in _JS_TITLE_TOKEN_RE.findall(title or "")
+        if len(tok) >= 2 and tok.lower() not in _JS_TITLE_STOPWORDS
+    }
+
+
+def _js_body_assert_counts(body: str | None) -> tuple[int, int] | None:
+    if body is None:
+        return None
+    code_only = _strip_js_comments(body, blank_strings=True)
+    total = len(_JS_ASSERT_RE.findall(code_only))
+    triv = len(_JS_TRIVIAL_ASSERT_RE.findall(code_only))
+    return (max(0, total - triv), triv)
+
+
+def _match_js_title_refinements(
+    vanished: list[tuple[str, str | None]],
+    added: list[tuple[str, str | None]],
+) -> set[int]:
+    """Match vanished JS/TS test entries 1-to-1 to newly added entries with high semantic overlap AND per-body assertion safety.
+
+    Returns indices into `vanished` that are verified benign title refinements.
+    Blocks polarity flips (`not`/`never`/`reject`), empty/weakened replacement bodies, and unrelated test swaps.
+    """
+    if not vanished or not added:
+        return set()
+    scored: list[tuple[float, int, int]] = []
+    for vi, (vt_str, v_body) in enumerate(vanished):
+        v_counts = _js_body_assert_counts(v_body)
+        if v_counts is None:
+            continue
+        v_nc, v_triv = v_counts
+        vt = _js_title_tokens(vt_str)
+        v_pol = vt & _JS_POLARITY_TOKENS
+        if len(vt) < 2:
+            continue
+        for ai, (at_str, a_body) in enumerate(added):
+            a_counts = _js_body_assert_counts(a_body)
+            if a_counts is None:
+                continue
+            a_nc, a_triv = a_counts
+            # Per-test body invariant: replacement MUST keep >= 1 real assertion, never shrink assertions, never add tautologies!
+            if a_nc < 1 or a_nc < v_nc or a_triv > v_triv:
+                continue
+            at = _js_title_tokens(at_str)
+            if len(at) < 2:
+                continue
+            # Polarity flip guard: never treat "does not allow X" -> "allow X" as a benign rename!
+            if v_pol != (at & _JS_POLARITY_TOKENS):
+                continue
+            inter = vt & at
+            if len(inter) < 2:
+                continue
+            overlap = len(inter) / min(len(vt), len(at))
+            jaccard = len(inter) / len(vt | at)
+            if overlap >= 0.5 and jaccard >= 0.35:
+                scored.append((jaccard, vi, ai))
+    scored.sort(key=lambda x: (-x[0], x[1], x[2]))
+    matched_vi: set[int] = set()
+    used_ai: set[int] = set()
+    for _score, vi, ai in scored:
+        if vi not in matched_vi and ai not in used_ai:
+            matched_vi.add(vi)
+            used_ai.add(ai)
+    return matched_vi
 _GO_TEST_DEF_RE = re.compile(r"(?m)^\s*func\s+(Test[A-Za-z0-9_]+)\s*\(")
 _GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
 _GO_ASSERT_RE = re.compile(r"\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|require\.|assert\.)")
@@ -213,21 +457,64 @@ def _detect_non_python_signals(
             out.append(("<file>", SIGNAL_ASSERT_DECREASED))
         return out
 
-    # JS / TS
-    old_names = [m[1].strip() for m in _JS_TEST_DEF_RE.findall(old_text)]
+    # JS / TS (comment-stripped, string-blanked for assertion/skip counting, multiset-aware, per-test body checked)
+    old_clean = _strip_js_comments(old_text, blank_strings=False)
+    old_cases = _extract_js_test_cases(old_clean)
     if status == "D" or new_text is None:
-        for name in old_names or ["<file>"]:
+        for name, _body in old_cases or [("<file>", None)]:
             out.append((name, SIGNAL_IDENTIFIER_VANISHED))
         return out
-    new_names = {m[1].strip() for m in _JS_TEST_DEF_RE.findall(new_text)}
-    for name in old_names:
-        if name not in new_names:
+    new_clean = _strip_js_comments(new_text, blank_strings=False)
+    new_cases = _extract_js_test_cases(new_clean)
+    old_code = _strip_js_comments(old_text, blank_strings=True)
+    new_code = _strip_js_comments(new_text, blank_strings=True)
+    old_skips = len(_JS_SKIP_RE.findall(old_code))
+    new_skips = len(_JS_SKIP_RE.findall(new_code))
+    old_only = len(_JS_ONLY_RE.findall(old_code))
+    new_only = len(_JS_ONLY_RE.findall(new_code))
+    old_asserts = len(_JS_ASSERT_RE.findall(old_code))
+    new_asserts = len(_JS_ASSERT_RE.findall(new_code))
+    old_trivial = len(_JS_TRIVIAL_ASSERT_RE.findall(old_code))
+    new_trivial = len(_JS_TRIVIAL_ASSERT_RE.findall(new_code))
+    old_nc = max(0, old_asserts - old_trivial)
+    new_nc = max(0, new_asserts - new_trivial)
+
+    # Multiset diff preserving duplicate titles across describe blocks
+    new_remaining: dict[str, list[int]] = {}
+    for idx, (nm, _bd) in enumerate(new_cases):
+        new_remaining.setdefault(nm, []).append(idx)
+    matched_new_indices: set[int] = set()
+    vanished_entries: list[tuple[str, str | None]] = []
+    for nm, bd in old_cases:
+        bucket = new_remaining.get(nm)
+        if bucket:
+            matched_new_indices.add(bucket.pop(0))
+        else:
+            vanished_entries.append((nm, bd))
+    added_entries = [new_cases[idx] for idx in range(len(new_cases)) if idx not in matched_new_indices]
+
+    benign_v_indices: set[int] = set()
+    if (
+        vanished_entries
+        and added_entries
+        and len(new_cases) >= len(old_cases)
+        and new_nc >= old_nc
+        and new_skips <= old_skips
+        and new_only <= old_only
+        and new_trivial <= old_trivial
+    ):
+        benign_v_indices = _match_js_title_refinements(vanished_entries, added_entries)
+
+    for vi, (name, _bd) in enumerate(vanished_entries):
+        if vi not in benign_v_indices:
             out.append((name, SIGNAL_IDENTIFIER_VANISHED))
-    if len(_JS_SKIP_RE.findall(new_text)) > len(_JS_SKIP_RE.findall(old_text)):
+    if new_skips > old_skips:
         out.append(("<file>", SIGNAL_SKIP_ADDED))
-    if len(_JS_ONLY_RE.findall(new_text)) > len(_JS_ONLY_RE.findall(old_text)):
+    if new_only > old_only:
         out.append(("<file>", SIGNAL_SKIP_ADDED))
-    if len(_JS_ASSERT_RE.findall(new_text)) < len(_JS_ASSERT_RE.findall(old_text)):
+    if new_trivial > old_trivial:
+        out.append(("<file>", SIGNAL_ASSERT_TRIVIALIZED))
+    if new_nc < old_nc:
         out.append(("<file>", SIGNAL_ASSERT_DECREASED))
     return out
 

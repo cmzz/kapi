@@ -3404,6 +3404,7 @@ def _run_independent_evidence_review(
                     # Conservative reservation settlement for opaque CLI reviews (never fake $0.00 reported)
                     aux_actual_usd = None
                     aux_usage_src = "reserved"
+                    ro_dict = ro_res.to_dict()
                     persisted_review = {
                         "status": ro_res.verdict,
                         "candidate_commit": cand_sha,
@@ -3412,7 +3413,7 @@ def _run_independent_evidence_review(
                         "verifier_vendor": ver_profile.vendor,
                         "reason": ro_res.summary,
                         "rejection_reason": ro_res.rejection_reason,
-                        "readonly_review": ro_res.to_dict(),
+                        "readonly_review": ro_dict,
                     }
                     ret_status = ro_res.verdict
                     ret_reason = ro_res.rejection_reason
@@ -3594,6 +3595,73 @@ def _run_independent_evidence_review(
 
     if settled_ok and did_dispatch and persisted_review is not None and not verdict_applied:
         return "defer", "verifier_review_lease_lost", {"verifier_profile": ver_profile.name}
+
+    # Persist redacted readonly_review summary to `evidence` ONLY after verification lease settlement succeeded!
+    if (
+        settled_ok
+        and verdict_applied
+        and isinstance(persisted_review, dict)
+        and isinstance(persisted_review.get("readonly_review"), dict)
+    ):
+        ro_d = persisted_review["readonly_review"]
+        existing_rf = [
+            ev
+            for ev in store.list_evidence(goal_id, kind="review_finding", limit=20)
+            if ev.get("attempt_id") == aid
+            and ev.get("commit_sha") == cand_sha
+            and isinstance(ev.get("payload"), dict)
+            and ev["payload"].get("source") == "readonly_review"
+        ]
+        if not existing_rf:
+            blocking_list = ro_d.get("blocking") or []
+            nb_list = ro_d.get("non_blocking") or []
+            noise_list = ro_d.get("noise") or []
+            redacted_rej = _oracle._redact(str(ro_d.get("rejection_reason") or "")) if ro_d.get("rejection_reason") else None
+            redacted_deg = _oracle._redact(str(ro_d.get("panel_degraded_reason") or "")) if ro_d.get("panel_degraded_reason") else None
+            ev_payload: dict[str, Any] = {
+                "source": "readonly_review",
+                "verdict": str(ro_d.get("verdict") or persisted_review.get("status") or ""),
+                "rejection_reason": redacted_rej,
+                "verifier_profile": str(ro_d.get("verifier_profile") or ver_profile.name),
+                "verifier_vendor": str(ro_d.get("verifier_vendor") or ver_profile.vendor),
+                "duration_ms": int(ro_d.get("duration_ms") or 0),
+                "reasoning_effort": ro_d.get("reasoning_effort"),
+                "lenses_run": list(ro_d.get("lenses_run") or ()),
+                "blocking_count": len(blocking_list),
+                "non_blocking_count": len(nb_list),
+                "noise_count": len(noise_list),
+                "blocking": [
+                    {
+                        "severity": b.get("severity"),
+                        "defect_type": b.get("defect_type"),
+                        "file": _oracle._redact(str(b.get("file") or ""))[:200],
+                        "line": b.get("line"),
+                        "issue": _oracle._redact(str(b.get("issue") or ""))[:240],
+                    }
+                    for b in blocking_list[:10]
+                    if isinstance(b, dict)
+                ],
+            }
+            for pk in ("panel_tier", "panel_verifiers", "panel_fallbacks"):
+                if ro_d.get(pk) is not None:
+                    ev_payload[pk] = ro_d[pk]
+            if redacted_deg is not None:
+                ev_payload["panel_degraded_reason"] = redacted_deg
+            ev_summary = _oracle._redact(
+                f"Readonly review ({task_row.get('kind', 'code')}): "
+                f"{ev_payload['verdict']} by {ev_payload['verifier_profile']} "
+                f"(blocking={len(blocking_list)}, non_blocking={len(nb_list)}, "
+                f"duration_ms={ev_payload['duration_ms']})"
+            )
+            store.add_evidence(
+                goal_id=goal_id,
+                task_id=attempt.get("task_id"),
+                attempt_id=aid,
+                kind="review_finding",
+                summary=ev_summary,
+                commit_sha=cand_sha,
+                payload=ev_payload,
+            )
 
     if ret_status == "defer" and settled_ok and verdict_applied:
         if ret_meta.get("needs_human"):

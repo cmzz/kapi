@@ -10,7 +10,7 @@ Kapi 是面向 AI 编程 Agent 的开源 **零信任 Meta-Harness 与验证收�
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.6.1"><img src="https://img.shields.io/badge/version-3.6.1-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.6.2"><img src="https://img.shields.io/badge/version-3.6.2-2563eb" alt="Version"></a>
   <a href="#v30-零信任验证与收敛内核五大支柱"><img src="https://img.shields.io/badge/验证内核-E0--E4%20异构面板-dc2626" alt="E0-E4 异构面板"></a>
   <a href="#kapi-如何与-claude-codeantigravitycodex-等-agent-协作"><img src="https://img.shields.io/badge/一等原生客户端-7%20大接入-0ea5e9" alt="7 大原生客户端"></a>
   <a href="#双模式执行宿主原生并发-ui--247-联邦控制面"><img src="https://img.shields.io/badge/Always--On-0%20外部依赖-0f766e" alt="0 外部依赖"></a>
@@ -544,7 +544,7 @@ kapi service install --label main --bind <Tailscale_IP> --port 8765
 | 宿主插件与持久目标手册 | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca 多 Harness 运行时规格 | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | 协作对照探针（`solo/relay/swarm`） | [docs/collaboration.md](docs/collaboration.md) |
-| 发布说明与路线图 | [GitHub Releases (v3.6.1)](https://github.com/cmzz/kapi/releases/tag/v3.6.1) · [docs/roadmap.md](docs/roadmap.md) |
+| 发布说明与路线图 | [GitHub Releases (v3.6.2)](https://github.com/cmzz/kapi/releases/tag/v3.6.2) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## 开发与贡献
 

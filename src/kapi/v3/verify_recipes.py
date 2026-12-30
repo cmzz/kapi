@@ -1364,10 +1364,355 @@ _MANIFEST_SEED_FILES = (
     "bun.lockb",
     "bun.lock",
     ".npmrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    "pnpmfile.cjs",
     "pyproject.toml",
     "uv.lock",
     "requirements.txt",
 )
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip `# ...` comments outside single/double YAML quotes."""
+    in_s = False
+    in_d = False
+    esc = False
+    for idx, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if in_d and ch == "\\":
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == "#" and not in_s and not in_d:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx]
+    return line
+
+
+def _split_yaml_mapping_kv(line: str) -> tuple[str, str] | None:
+    """Split a YAML mapping `key: value` outside quotes (colon followed by whitespace or EOL)."""
+    in_s = False
+    in_d = False
+    esc = False
+    for idx, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if in_d and ch == "\\":
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == ":" and not in_s and not in_d:
+            if idx + 1 == len(line) or line[idx + 1].isspace():
+                return line[:idx].strip().strip("'\""), line[idx + 1:].strip()
+    return None
+
+
+def _parse_yaml_flow_list(raw: str) -> list[str]:
+    """Parse a single-line YAML flow sequence like `['apps/*', \"packages/*\"]`."""
+    s = raw.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return []
+    inner = s[1:-1]
+    items: list[str] = []
+    cur: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    for ch in inner:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if in_d and ch == "\\":
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+            continue
+        if ch == '"' and not in_s:
+            in_d = not in_d
+            continue
+        if ch == "," and not in_s and not in_d:
+            val = "".join(cur).strip()
+            if val:
+                items.append(val)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_pnpm_workspace_yaml_seeds(yaml_text: str) -> tuple[list[str], list[str], list[str]]:
+    """Pure-stdlib parser for `pnpm-workspace.yaml` extracting `(include_globs, exclude_globs, patch_paths)`.
+
+    Handles header comments, quoted values with trailing comments, inline flow arrays
+    (`packages: ["apps/*", "packages/*"]`), and `patchedDependencies` mappings cleanly.
+    """
+    include_globs: list[str] = []
+    exclude_globs: list[str] = []
+    patch_paths: list[str] = []
+    section: str | None = None
+
+    def _add_pkg_glob(raw_val: str) -> None:
+        val = raw_val.strip().strip("'\"").strip()
+        if not val:
+            return
+        if val.startswith("!"):
+            exclude_globs.append(val[1:].strip().rstrip("/"))
+        else:
+            include_globs.append(val.rstrip("/"))
+
+    for raw_line in yaml_text.splitlines():
+        no_comment = _strip_yaml_comment(raw_line)
+        stripped = no_comment.strip()
+        if not stripped:
+            continue
+        indent = len(no_comment) - len(no_comment.lstrip(" \t"))
+        if section == "packages" and stripped.startswith("-"):
+            val = stripped[1:].strip()
+            _add_pkg_glob(val)
+            continue
+        if indent == 0:
+            kv = _split_yaml_mapping_kv(stripped)
+            if kv is None:
+                section = None
+                continue
+            key, rest = kv
+            if key == "packages":
+                if rest.startswith("[") and rest.endswith("]"):
+                    for it in _parse_yaml_flow_list(rest):
+                        _add_pkg_glob(it)
+                    section = None
+                elif not rest:
+                    section = "packages"
+                else:
+                    section = None
+            elif key == "patchedDependencies":
+                section = "patchedDependencies" if not rest else None
+            else:
+                section = None
+            continue
+        if section == "patchedDependencies":
+            kv = _split_yaml_mapping_kv(stripped)
+            if kv is not None:
+                _k, v = kv
+                val = v.strip().strip("'\"").strip()
+                if val:
+                    patch_paths.append(val)
+    return include_globs, exclude_globs, patch_paths
+
+
+def _compile_segment_glob_re(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX path glob where `*` matches within one path segment and `**` crosses segments."""
+    i = 0
+    n = len(pattern)
+    parts: list[str] = ["^"]
+    while i < n:
+        if pattern[i : i + 3] == "**/":
+            parts.append("(?:.*/)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _glob_matches_rel(rel: str, pattern: str, *, allow_subtree_prefix: bool = False) -> bool:
+    """Match a POSIX relative path against a segment-aware workspace glob.
+
+    Single `*` NEVER crosses `/`. `allow_subtree_prefix=True` is used ONLY for exclude globs
+    so `!packages/ignored` excludes `packages/ignored/sub` while `apps/*` never over-matches
+    nested fixtures inside `apps/web/test/fixtures/a`.
+    """
+    pat = pattern.strip().rstrip("/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    if not pat:
+        return False
+    if pat == "**" or rel == pat:
+        return True
+    if _compile_segment_glob_re(pat).match(rel):
+        return True
+    if allow_subtree_prefix and rel.startswith(pat + "/"):
+        return True
+    return False
+
+
+def _expand_workspace_package_jsons(
+    worktree: Path,
+    include_globs: list[str],
+    exclude_globs: list[str],
+    *,
+    max_manifests: int = 256,
+) -> list[str]:
+    """Resolve monorepo workspace `package.json` relative paths safely inside `worktree`.
+
+    Prunes `node_modules` and `.git` during traversal (never walks `node_modules`), rejects
+    symlink escapes, and fails closed if manifest count exceeds `max_manifests`.
+    """
+    clean_includes: list[str] = []
+    for pat in include_globs:
+        cp = pat.strip().rstrip("/")
+        while cp.startswith("./"):
+            cp = cp[2:]
+        if cp and ".." not in Path(cp).parts and not cp.startswith("/"):
+            clean_includes.append(cp)
+    if not clean_includes:
+        return []
+
+    clean_excludes: list[str] = []
+    for ex in exclude_globs:
+        ce = ex.strip().rstrip("/")
+        while ce.startswith("./"):
+            ce = ce[2:]
+        if ce:
+            clean_excludes.append(ce)
+
+    found: list[str] = []
+    root_res = worktree.resolve()
+    for dirpath, dirnames, filenames in os.walk(root_res, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in ("node_modules", ".git") and not (dp / d).is_symlink()
+        )
+        if "package.json" not in filenames:
+            continue
+        pkg_f = dp / "package.json"
+        if pkg_f.is_symlink() or not pkg_f.is_file():
+            continue
+        rel_dir = "" if dp == root_res else dp.relative_to(root_res).as_posix()
+        if not rel_dir:
+            continue  # root package.json is handled separately
+        rel_pkg = f"{rel_dir}/package.json"
+        if not any(_glob_matches_rel(rel_dir, inc) or _glob_matches_rel(rel_pkg, inc) for inc in clean_includes):
+            continue
+        if any(
+            _glob_matches_rel(rel_dir, ex, allow_subtree_prefix=True)
+            or _glob_matches_rel(rel_pkg, ex, allow_subtree_prefix=True)
+            for ex in clean_excludes
+        ):
+            continue
+        try:
+            _assert_no_symlink_components_inside(worktree, rel_pkg)
+        except VerifyRecipeError:
+            continue
+        found.append(rel_pkg)
+        if len(found) > max_manifests:
+            raise VerifyRecipeError(f"dep_workspace_manifest_limit_exceeded:{max_manifests}")
+    return sorted(found)
+
+
+def _collect_dep_seed_files(worktree: Path, deps: DepsConfig) -> list[str]:
+    """Collect ALL deterministic manifest, workspace `package.json`, and `patches/` files needed to install deps.
+
+    Used symmetrically by BOTH `_compute_dep_cache_key` and `_ensure_dep_cache` so any change to
+    lockfiles, workspace manifests, or pnpm `patchedDependencies` invalidates the cache AND gets
+    copied into the isolated staging directory before running the package manager.
+    """
+    seeds: list[str] = []
+    seen: set[str] = set()
+
+    def _add_if_regular(rel: str) -> None:
+        clean = str(rel or "").strip()
+        while clean.startswith("./"):
+            clean = clean[2:]
+        if not clean or clean in seen or clean.startswith("/") or ".." in Path(clean).parts:
+            return
+        try:
+            target = _assert_no_symlink_components_inside(worktree, clean)
+        except VerifyRecipeError:
+            return
+        if target.is_file() and not target.is_symlink():
+            seen.add(clean)
+            seeds.append(clean)
+
+    for rel in _MANIFEST_SEED_FILES:
+        _add_if_regular(rel)
+
+    ws_includes: list[str] = []
+    ws_excludes: list[str] = []
+    patch_refs: list[str] = []
+
+    pkg_path = worktree / "package.json"
+    if pkg_path.is_file() and not pkg_path.is_symlink():
+        try:
+            pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pkg_data = None
+        if isinstance(pkg_data, dict):
+            for patched_map in (
+                (pkg_data.get("pnpm") or {}).get("patchedDependencies")
+                if isinstance(pkg_data.get("pnpm"), dict)
+                else None,
+                pkg_data.get("patchedDependencies"),
+            ):
+                if isinstance(patched_map, dict):
+                    for pval in patched_map.values():
+                        if isinstance(pval, str) and pval.strip():
+                            patch_refs.append(pval.strip())
+            raw_ws = pkg_data.get("workspaces")
+            ws_list = raw_ws if isinstance(raw_ws, list) else (raw_ws.get("packages") if isinstance(raw_ws, dict) else None)
+            if isinstance(ws_list, list):
+                for item in ws_list:
+                    if isinstance(item, str) and item.strip():
+                        s_item = item.strip()
+                        if s_item.startswith("!"):
+                            ws_excludes.append(s_item[1:].strip().rstrip("/"))
+                        else:
+                            ws_includes.append(s_item.rstrip("/"))
+
+    pnpm_ws_path = worktree / "pnpm-workspace.yaml"
+    if pnpm_ws_path.is_file() and not pnpm_ws_path.is_symlink():
+        try:
+            inc, exc, p_refs = _parse_pnpm_workspace_yaml_seeds(pnpm_ws_path.read_text(encoding="utf-8"))
+            ws_includes.extend(inc)
+            ws_excludes.extend(exc)
+            patch_refs.extend(p_refs)
+        except OSError:
+            pass
+
+    for pref in sorted(set(patch_refs)):
+        _add_if_regular(pref)
+
+    # Also include regular non-symlink `patches/*.patch` files (covers patch-package & implicit pnpm patches)
+    patches_dir = worktree / "patches"
+    if patches_dir.is_dir() and not patches_dir.is_symlink():
+        try:
+            for pf in sorted(patches_dir.rglob("*.patch")):
+                if pf.is_file() and not pf.is_symlink():
+                    _add_if_regular(pf.relative_to(worktree).as_posix())
+        except OSError:
+            pass
+
+    if ws_includes:
+        for ws_pkg in _expand_workspace_package_jsons(worktree, ws_includes, ws_excludes):
+            _add_if_regular(ws_pkg)
+
+    return sorted(seeds)
 
 
 def _compute_dep_tree_digest(root: Path, rel_paths: tuple[str, ...]) -> str:
@@ -1510,7 +1855,7 @@ def _compute_dep_cache_key(worktree: Path, deps: DepsConfig) -> str:
                         break
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-    h.update(f"platform={sys.platform}|arch={platform.machine()}|py={sys.version_info[:2]}|node={node_ver}\n".encode("utf-8"))
+    h.update(f"dep_cache_schema=v2|platform={sys.platform}|arch={platform.machine()}|py={sys.version_info[:2]}|node={node_ver}\n".encode("utf-8"))
     h.update(f"paths={list(deps.paths)}|install={list(deps.install_argv or ())}\n".encode("utf-8"))
     hashed: set[str] = set()
     for lf in sorted(deps.lockfiles):
@@ -1520,8 +1865,8 @@ def _compute_dep_cache_key(worktree: Path, deps: DepsConfig) -> str:
         h.update(f"lock:{lf}:".encode("utf-8"))
         h.update(hashlib.sha256(p.read_bytes()).digest())
         hashed.add(lf)
-    # Hash EVERY consumed manifest seed file so changing e.g. package.json invalidates cache!
-    for rel in sorted(_MANIFEST_SEED_FILES):
+    # Hash EVERY consumed manifest, workspace package.json, and patch seed file so any edit invalidates cache!
+    for rel in _collect_dep_seed_files(worktree, deps):
         if rel in hashed:
             continue
         src_f = worktree / rel
@@ -1529,6 +1874,7 @@ def _compute_dep_cache_key(worktree: Path, deps: DepsConfig) -> str:
             _resolve_inside(worktree, rel)
             h.update(f"seed:{rel}:".encode("utf-8"))
             h.update(hashlib.sha256(src_f.read_bytes()).digest())
+            hashed.add(rel)
     return h.hexdigest()[:32]
 
 
@@ -1553,7 +1899,8 @@ def _ensure_dep_cache(
                 try:
                     man = json.loads(manifest_file.read_text(encoding="utf-8"))
                     expected = str(man.get("digest") or "")
-                    actual = _compute_dep_tree_digest(target, deps.paths)
+                    man_paths = tuple(str(p) for p in (man.get("paths") or deps.paths))
+                    actual = _compute_dep_tree_digest(target, man_paths)
                     if expected and actual == expected:
                         return target, key, expected, True
                 except Exception:
@@ -1564,7 +1911,8 @@ def _ensure_dep_cache(
             staging = Path(tempfile.mkdtemp(prefix=f"kapi-dep-stage-{key[:8]}-", dir=str(base)))
             try:
                 copied_seeds: set[str] = set()
-                for rel in (*deps.lockfiles, *_MANIFEST_SEED_FILES):
+                seed_files = _collect_dep_seed_files(worktree, deps)
+                for rel in (*deps.lockfiles, *seed_files):
                     if rel in copied_seeds:
                         continue
                     src_f = worktree / rel
@@ -1596,9 +1944,18 @@ def _ensure_dep_cache(
                     raise VerifyRecipeError(
                         f"dep_cache_install_failed:rc={proc.returncode}:{detail}"
                     )
-                digest = _compute_dep_tree_digest(staging, deps.paths)
+                effective_paths: list[str] = list(deps.paths)
+                if "node_modules" in deps.paths:
+                    for rel_seed in seed_files:
+                        if rel_seed.endswith("/package.json"):
+                            ws_nm = f"{Path(rel_seed).parent.as_posix()}/node_modules"
+                            ws_nm_dir = staging / ws_nm
+                            if ws_nm not in effective_paths and ws_nm_dir.is_dir() and not ws_nm_dir.is_symlink():
+                                effective_paths.append(ws_nm)
+                effective_paths_t = tuple(sorted(set(effective_paths)))
+                digest = _compute_dep_tree_digest(staging, effective_paths_t)
                 (staging / ".kapi-dep-manifest.json").write_text(
-                    json.dumps({"key": key, "digest": digest, "paths": list(deps.paths)}, ensure_ascii=True),
+                    json.dumps({"key": key, "digest": digest, "paths": list(effective_paths_t)}, ensure_ascii=True),
                     encoding="utf-8",
                 )
                 if target.exists():
@@ -1669,7 +2026,7 @@ def _materialize_deps(
 
     methods: list[str] = []
     created: list[tuple[str, Path]] = []
-    cache_checks: list[tuple[Path, Path, str, str]] = []
+    cache_checks: list[tuple[Path, Path, str, str, tuple[str, ...]]] = []
     hits: list[bool] = []
     keys: list[str] = []
     digests: list[str] = []
@@ -1677,11 +2034,45 @@ def _materialize_deps(
         for ws, ws_dir, ws_dsts in planned:
             cache_dir, key, digest, hit = _ensure_dep_cache(ws_dir, deps, runner=runner, cache_root=cache_root)
             lock_file = cache_dir.parent / f".{key}.lock"
-            cache_checks.append((cache_dir, lock_file, key, digest))
+            # Also materialize any monorepo per-workspace `node_modules` recorded in `.kapi-dep-manifest.json`
+            planned_rels = {rel for rel, _fr, _dst in ws_dsts}
+            extra_dsts: list[tuple[str, str, Path]] = []
+            man_paths_for_check: tuple[str, ...] = tuple(deps.paths)
+            man_f = cache_dir / ".kapi-dep-manifest.json"
+            if man_f.is_file():
+                try:
+                    man_obj = json.loads(man_f.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise VerifyRecipeError(f"dep_cache_manifest_unreadable:{key}:{exc}") from exc
+                if not isinstance(man_obj, dict):
+                    raise VerifyRecipeError(f"dep_cache_manifest_invalid:{key}")
+                if isinstance(man_obj.get("paths"), list) and man_obj["paths"]:
+                    man_paths_for_check = tuple(str(p) for p in man_obj["paths"])
+                for m_rel in man_obj.get("paths") or []:
+                    m_rel_s = str(m_rel or "").strip()
+                    if not m_rel_s or m_rel_s in planned_rels:
+                        continue
+                    full_rel = m_rel_s if ws == "." else f"{ws}/{m_rel_s}"
+                    if full_rel in prot_set or any(full_rel.startswith(p + "/") or p.startswith(full_rel + "/") for p in prot_set):
+                        raise VerifyRecipeError(f"dep_path_overlaps_protected:{full_rel}")
+                    dst = _assert_no_symlink_components_inside(wt_res, full_rel)
+                    try:
+                        tracked = subprocess.run(
+                            ["git", "-C", str(wt_res), "ls-files", "--error-unmatch", "--", full_rel],
+                            capture_output=True, text=True, check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        raise VerifyRecipeError(f"dep_git_probe_failed:{exc}") from exc
+                    if tracked.returncode == 0:
+                        raise VerifyRecipeError(f"dep_path_git_tracked_forbidden:{full_rel}")
+                    if dst.exists() or dst.is_symlink():
+                        raise VerifyRecipeError(f"dep_path_already_exists:{full_rel}")
+                    extra_dsts.append((m_rel_s, full_rel, dst))
+            cache_checks.append((cache_dir, lock_file, key, digest, man_paths_for_check))
             hits.append(hit)
             keys.append(key)
             digests.append(digest)
-            for rel, full_rel, dst in ws_dsts:
+            for rel, full_rel, dst in (*ws_dsts, *extra_dsts):
                 _assert_no_symlink_components_inside(wt_res, full_rel)
                 method = _copy_isolated_tree(cache_dir / rel, dst, cow_only=(deps.mode == "cow_only"))
                 methods.append(method)
@@ -1708,11 +2099,11 @@ def _materialize_deps(
                     shutil.rmtree(p, ignore_errors=True)
             except VerifyRecipeError:
                 pass
-        for cache_dir, lock_file, key, digest in cache_checks:
+        for cache_dir, lock_file, key, digest, check_paths in cache_checks:
             with lock_file.open("a+") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
                 try:
-                    after_digest = _compute_dep_tree_digest(cache_dir, deps.paths)
+                    after_digest = _compute_dep_tree_digest(cache_dir, check_paths)
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
             if after_digest != digest:

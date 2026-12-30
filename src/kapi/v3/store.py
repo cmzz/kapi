@@ -5180,12 +5180,22 @@ class KapiStore:
         add_daily_budget_usd: float = 0.0,
         add_max_rounds: int = 0,
         retry_failed_tasks: bool = False,
+        switch_generator: str | None = None,
         expected_revision: int | None = None,
         idempotency_key: str | None = None,
         command_digest: str | None = None,
     ) -> dict[str, Any]:
         if decision not in ("approved", "rejected"):
             raise ValueError("decision must be 'approved' or 'rejected'")
+        if switch_generator is not None and not isinstance(switch_generator, str):
+            raise ValueError("switch_generator must be a string")
+        clean_switch_gen = (
+            switch_generator.strip()
+            if isinstance(switch_generator, str) and switch_generator.strip()
+            else None
+        )
+        if clean_switch_gen is not None and decision != "approved":
+            raise ValueError("switch_generator requires decision='approved'")
         if not (math.isfinite(add_total_budget_usd) and math.isfinite(add_daily_budget_usd)):
             raise ValueError("budget increments must be finite")
         if add_total_budget_usd < 0 or add_daily_budget_usd < 0:
@@ -5202,6 +5212,76 @@ class KapiStore:
             if isinstance(command_digest, str) and command_digest.strip()
             else None
         )
+        if clean_idem is not None and clean_digest is None:
+            # Canonical fallback digest so idempotent replays with altered decision/budget/switch_generator always fail closed.
+            _canon_payload = json.dumps(
+                {
+                    "approval_id": approval_id,
+                    "decision": decision,
+                    "note": note,
+                    "resume_goal": bool(resume_goal),
+                    "add_total_budget_usd": round(float(add_total_budget_usd), 6),
+                    "add_daily_budget_usd": round(float(add_daily_budget_usd), 6),
+                    "add_max_rounds": int(add_max_rounds),
+                    "retry_failed_tasks": bool(retry_failed_tasks),
+                    "switch_generator": clean_switch_gen,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+            clean_digest = hashlib.sha256(_canon_payload).hexdigest()
+
+        # Preflight worker switch OUTSIDE the SQLite write lock (matches host.set_worker:
+        # enforces cross-vendor orthogonality, handoff contract requirement, and CLI readiness).
+        preflight_worker_routing: dict[str, Any] | None = None
+        if clean_switch_gen is not None:
+            pre_goal_dict: dict[str, Any] | None = None
+            with self._ro() as ro_conn:
+                pre_apr = ro_conn.execute(
+                    "SELECT goal_id, status FROM human_approvals WHERE approval_id = ?",
+                    (approval_id,),
+                ).fetchone()
+                if pre_apr is not None and pre_apr["status"] == "pending":
+                    pre_goal = ro_conn.execute(
+                        "SELECT * FROM goals WHERE goal_id = ?",
+                        (pre_apr["goal_id"],),
+                    ).fetchone()
+                    if pre_goal is not None:
+                        pre_goal_dict = dict(pre_goal)
+            if pre_goal_dict is not None:
+                from . import host as _host
+                from . import router as _router
+
+                profiles = _router.load_goal_profiles(pre_goal_dict["repo_root"])
+                contract_obj = json.loads(pre_goal_dict["contract_json"]) if pre_goal_dict["contract_json"] else {}
+                try:
+                    roles, readiness = _host.routing(
+                        clean_switch_gen,
+                        pre_goal_dict["verifier_profile"],
+                        pre_goal_dict["planner_profile"],
+                        pre_goal_dict["verifier_review_mode"],
+                        pre_goal_dict["budget_policy"],
+                        profiles,
+                        execution_runtime=pre_goal_dict["execution_runtime"] or "local",
+                        coverage_mode=str(contract_obj.get("coverage_mode") or "strict_v2"),
+                    )
+                except _router.RouterError as exc:
+                    raise ValueError(str(exc)) from exc
+                if readiness["worker"]["adapter"] == "handoff" and not contract_obj:
+                    raise ValueError("ZCode requires an OpenSpec goal")
+                for role_name, role_st in readiness.items():
+                    if not role_st["ready"]:
+                        raise ConflictError(f"{role_name}: {role_st['detail']}")
+                preflight_worker_routing = {
+                    "verifier_profile": str(pre_goal_dict["verifier_profile"]),
+                    "planner_profile": pre_goal_dict["planner_profile"],
+                    "verifier_review_mode": str(pre_goal_dict["verifier_review_mode"]),
+                    "budget_policy": str(pre_goal_dict["budget_policy"]),
+                    "execution_runtime": str(pre_goal_dict["execution_runtime"] or "local"),
+                    "worker": roles["worker"],
+                }
+
         now = _utc_now()
         with self._tx() as conn:
             row = conn.execute(
@@ -5230,11 +5310,45 @@ class KapiStore:
                     return out
                 raise ConflictError(f"approval {approval_id} already decided ({row['status']})")
             orig_goal_row = conn.execute(
-                "SELECT phase, blocked_code, revision, budget_policy FROM goals WHERE goal_id = ?", (row["goal_id"],)
+                "SELECT * FROM goals WHERE goal_id = ?", (row["goal_id"],)
             ).fetchone()
             if expected_revision is not None:
                 if orig_goal_row is None or int(orig_goal_row["revision"]) != int(expected_revision):
                     raise ConflictError("stale approval revision")
+            switched_worker_info: dict[str, Any] | None = None
+            if clean_switch_gen is not None and orig_goal_row is not None:
+                if orig_goal_row["phase"] in ("verified", "aborted"):
+                    raise ConflictError("cannot switch generator on a closed goal")
+                if preflight_worker_routing is None or (
+                    preflight_worker_routing["verifier_profile"] != str(orig_goal_row["verifier_profile"])
+                    or preflight_worker_routing["planner_profile"] != orig_goal_row["planner_profile"]
+                    or preflight_worker_routing["verifier_review_mode"] != str(orig_goal_row["verifier_review_mode"])
+                    or preflight_worker_routing["budget_policy"] != str(orig_goal_row["budget_policy"])
+                    or preflight_worker_routing["execution_runtime"] != str(orig_goal_row["execution_runtime"] or "local")
+                ):
+                    raise ConflictError("goal routing configuration changed during approval preflight")
+                if conn.execute(
+                    """SELECT 1 FROM attempts WHERE goal_id=? AND
+                         (status IN ('reserved','running','committed','verifying') OR promote_old_sha IS NOT NULL)""",
+                    (row["goal_id"],),
+                ).fetchone() or self._has_open_auxiliary_reservation_in_conn(conn, row["goal_id"]):
+                    raise ConflictError("cannot switch generator while goal has pending work or unsettled charges")
+                worker_meta = preflight_worker_routing["worker"]
+                snap_sw = self._budget_snapshot_in_conn(conn, row["goal_id"], utc_day=_utc_day(now))
+                worker_res_usd = float(worker_meta.get("reservation_usd") or 0.0)
+                if orig_goal_row["budget_policy"] != "observe":
+                    eff_total_rem = max(0.0, (snap_sw.total_budget_usd + float(add_total_budget_usd)) - snap_sw.total_committed_usd)
+                    eff_daily_rem = max(0.0, (snap_sw.daily_budget_usd + float(add_daily_budget_usd)) - snap_sw.today_committed_usd)
+                    eff_disp = min(eff_total_rem, eff_daily_rem)
+                    if snap_sw.total_reserved_usd > 0 or worker_res_usd > eff_disp + 1e-9:
+                        raise ConflictError("budget does not cover replacement worker")
+                switched_worker_info = {
+                    "from": str(orig_goal_row["generator_profile"]),
+                    "from_fingerprint": str(orig_goal_row["profile_hash"] or ""),
+                    "to": str(worker_meta["name"]),
+                    "to_fingerprint": str(worker_meta["fingerprint"]),
+                    "after": worker_meta,
+                }
             if resume_goal and decision == "approved":
                 grow = conn.execute(
                     "SELECT phase, rounds_completed, max_rounds FROM goals WHERE goal_id = ?",
@@ -5286,25 +5400,19 @@ class KapiStore:
                 """,
                 (decision, note, now, clean_idem, approval_id),
             )
-            if decision == "approved" and (
-                add_total_budget_usd > 0 or add_daily_budget_usd > 0 or int(add_max_rounds) > 0
-            ):
-                conn.execute(
-                    """
-                    UPDATE goals
-                    SET total_budget_usd = total_budget_usd + ?,
-                        daily_budget_usd = daily_budget_usd + ?,
-                        max_rounds = max_rounds + ?,
-                        revision = revision + 1, updated_at = ?
-                    WHERE goal_id = ?
-                    """,
-                    (
-                        float(add_total_budget_usd),
-                        float(add_daily_budget_usd),
-                        int(add_max_rounds),
-                        now,
-                        row["goal_id"],
-                    ),
+            if decision == "approved" and switched_worker_info is not None:
+                self._append_event(
+                    conn,
+                    row["goal_id"],
+                    "goal.worker_changed",
+                    {
+                        "approval_id": approval_id,
+                        "before": {
+                            "name": switched_worker_info["from"],
+                            "fingerprint": switched_worker_info["from_fingerprint"],
+                        },
+                        "after": switched_worker_info["after"],
+                    },
                 )
             if decision == "approved" and retry_failed_tasks:
                 # Reset failed tasks AND any 'needs_human' tasks whose fenced attempt is NOT still
@@ -5351,16 +5459,36 @@ class KapiStore:
                             """,
                             (now, nh["task_id"]),
                         )
-            if resume_goal and decision == "approved":
-                conn.execute(
-                    """
-                    UPDATE goals
-                    SET phase = 'active', blocked_code = NULL, blocked_message = NULL,
-                        no_progress_streak = 0, revision = revision + 1, updated_at = ?
-                    WHERE goal_id = ? AND phase NOT IN ('verified', 'aborted')
-                    """,
-                    (now, row["goal_id"]),
-                )
+            # Consolidate all goal mutations (worker switch, budget/rounds top-up, resume) into ONE revision bump!
+            if decision == "approved":
+                set_clauses: list[str] = []
+                params: list[Any] = []
+                if switched_worker_info is not None:
+                    set_clauses.extend(["generator_profile = ?", "profile_hash = ?"])
+                    params.extend([switched_worker_info["to"], switched_worker_info["to_fingerprint"]])
+                if add_total_budget_usd > 0 or add_daily_budget_usd > 0 or int(add_max_rounds) > 0:
+                    set_clauses.extend([
+                        "total_budget_usd = total_budget_usd + ?",
+                        "daily_budget_usd = daily_budget_usd + ?",
+                        "max_rounds = max_rounds + ?",
+                    ])
+                    params.extend([float(add_total_budget_usd), float(add_daily_budget_usd), int(add_max_rounds)])
+                can_resume_phase = resume_goal and orig_phase_dec not in ("verified", "aborted")
+                if can_resume_phase:
+                    set_clauses.extend([
+                        "phase = 'active'",
+                        "blocked_code = NULL",
+                        "blocked_message = NULL",
+                        "no_progress_streak = 0",
+                    ])
+                if set_clauses:
+                    set_clauses.extend(["revision = revision + 1", "updated_at = ?"])
+                    params.append(now)
+                    params.append(row["goal_id"])
+                    conn.execute(
+                        f"UPDATE goals SET {', '.join(set_clauses)} WHERE goal_id = ?",
+                        tuple(params),
+                    )
             dec_preserves_candidates = orig_phase_dec == "paused_budget" or (
                 orig_phase_dec == "needs_human"
                 and orig_blocked_dec in ("verifier_review_unavailable", "verifier_review_config_error")
@@ -5393,6 +5521,9 @@ class KapiStore:
                 dec_ev_payload["idempotency_key"] = clean_idem
             if clean_digest is not None:
                 dec_ev_payload["command_digest"] = clean_digest
+            if switched_worker_info is not None:
+                dec_ev_payload["switched_generator_from"] = switched_worker_info["from"]
+                dec_ev_payload["switched_generator_to"] = switched_worker_info["to"]
             self._append_event(
                 conn,
                 row["goal_id"],

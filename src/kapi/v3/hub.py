@@ -1107,6 +1107,7 @@ def execute_hub_decision(
     add_daily_budget_usd: float | None = None,
     add_max_rounds: int | None = None,
     retry_failed_tasks: bool = False,
+    switch_generator: str | None = None,
     resume_goal: bool = True,
     note: str = "",
     caller_host: str = "hub",
@@ -1137,16 +1138,25 @@ def execute_hub_decision(
     add_daily = _parse_strict_non_neg_float(add_daily_budget_usd, "add_daily_budget_usd", max_value=float(max_budget_bump_usd))
     add_rounds = _parse_strict_non_neg_int(add_max_rounds, "add_max_rounds", max_value=100)
     clean_note = str(note or "").strip()[:500]
+    if switch_generator is not None and not isinstance(switch_generator, str):
+        raise ValueError("switch_generator must be a string")
+    if isinstance(switch_generator, str) and len(switch_generator.strip()) > 64:
+        raise ValueError("switch_generator must be <= 64 chars")
+    clean_switch_gen = switch_generator.strip() if (isinstance(switch_generator, str) and switch_generator.strip()) else None
     clean_facts_digest = str(facts_digest).strip() if (facts_digest is not None and str(facts_digest).strip()) else None
 
     if clean_decision_id is not None:
         if clean_decision not in ("approved", "rejected"):
             raise ValueError("approval decision must be 'approved' or 'rejected'")
+        if clean_switch_gen is not None and clean_decision != "approved":
+            raise ValueError("switch_generator requires decision='approved'")
         eff_retry_failed = bool(retry_failed_tasks)
         eff_resume_goal = bool(resume_goal) if clean_decision == "approved" else False
     else:
         if clean_decision not in ("resume", "retry_failed", "pause"):
             raise ValueError("blocker decision must be 'resume', 'retry_failed', or 'pause'")
+        if clean_switch_gen is not None:
+            raise ValueError("switch_generator is only supported for pending approval decisions (--approval-id)")
         eff_retry_failed = bool(retry_failed_tasks) or (clean_decision == "retry_failed")
         eff_resume_goal = clean_decision in ("resume", "retry_failed")
 
@@ -1160,6 +1170,7 @@ def execute_hub_decision(
         "retry_failed_tasks": eff_retry_failed,
         "resume_goal": eff_resume_goal,
         "note": clean_note,
+        **({"switch_generator": clean_switch_gen} if clean_switch_gen is not None else {}),
     }
     command_digest = compute_command_digest(cmd_payload)
 
@@ -1189,6 +1200,7 @@ def execute_hub_decision(
             "retry_failed_tasks": eff_retry_failed,
             "resume_goal": eff_resume_goal,
             "note": clean_note,
+            **({"switch_generator": clean_switch_gen} if clean_switch_gen is not None else {}),
             "caller_host": str(caller_host or "hub"),
         }
         try:
@@ -1291,6 +1303,7 @@ def execute_hub_decision(
                 add_daily_budget_usd=add_daily,
                 add_max_rounds=add_rounds,
                 retry_failed_tasks=eff_retry_failed,
+                switch_generator=clean_switch_gen,
                 expected_revision=int(expected_revision),
                 idempotency_key=clean_idem,
                 command_digest=command_digest,
@@ -1737,6 +1750,7 @@ def make_hub_server(
                     add_daily_budget_usd=body.get("add_daily_budget_usd"),
                     add_max_rounds=body.get("add_max_rounds"),
                     retry_failed_tasks=body.get("retry_failed_tasks", False),
+                    switch_generator=body.get("switch_generator"),
                     resume_goal=body.get("resume_goal", True),
                     note=str(body.get("note") or ""),
                     caller_host=str(body.get("caller_host") or "hub"),
