@@ -1374,6 +1374,7 @@ def run_gate(
                 ).encode("utf-8")
             ).hexdigest()[:24]
             if record_session:
+                must_enforce_review_guard = bool(not is_advisory and ver_prof is None and not allow_unreviewed)
                 try:
                     sess_meta = _gate_session.record_gate_run(
                         repo_root=sess_repo,
@@ -1382,12 +1383,19 @@ def run_gate(
                         result=result,
                         preflight=bool(preflight),
                         db_path=gate_db_path,
+                        enforce_no_unresolved_review_failure=must_enforce_review_guard,
                     )
                     result["session_id"] = sess_meta["session_id"]
                     result["run_id"] = sess_meta["run_id"]
                     result["run_count"] = sess_meta["run_count"]
-                except Exception:
-                    pass
+                    passed = bool(result["passed"])
+                except Exception as exc:
+                    if must_enforce_review_guard and bool(result.get("passed")):
+                        passed = False
+                        result["ok"] = False
+                        result["passed"] = False
+                        result["merge_eligible"] = False
+                        result["rejection_reason"] = f"gate_session_record_failed:{exc}"
                 # Best-effort unified telemetry stream (`events.ndjson`) ONLY for explicit test overrides
                 # or real non-ephemeral, non-mocked CLI/MCP runs (never pollute user telemetry from tests).
                 from . import hub as _hub

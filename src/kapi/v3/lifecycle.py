@@ -251,9 +251,46 @@ def _iter_worktree_ignored_relpaths(wt_path: Path) -> tuple[bool, list[str]]:
     return True, rels
 
 
+_PROTECTED_IGNORED_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx")
+
+
 def _is_ephemeral_ignored_relpath(rel: str) -> bool:
+    """Match ONLY when the ignored leaf itself is an ephemeral cache/OS/dependency entry."""
     parts = Path(rel).parts
-    return bool(parts) and any(p in _EPHEMERAL_IGNORED_NAMES for p in parts)
+    if not parts or ".." in parts:
+        return False
+    return parts[-1] in _EPHEMERAL_IGNORED_NAMES
+
+
+def _has_symlink_ancestor_under(wt_resolved: Path, rel_path: Path) -> bool:
+    cur = wt_resolved
+    for part in rel_path.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _find_nested_user_secrets_in_ephemeral_dir(wt_resolved: Path, rel: str) -> list[str]:
+    """Detect user `.env*` or private-key files accidentally placed inside a collapsed ignored cache directory."""
+    rel_path = Path(rel)
+    if _has_symlink_ancestor_under(wt_resolved, rel_path):
+        return [rel]
+    target = wt_resolved / rel_path
+    if target.is_symlink() or not target.is_dir():
+        return []
+    found: list[str] = []
+    for root, _dirs, files in os.walk(target, followlinks=False):
+        for fname in files:
+            low = fname.lower()
+            if low == ".env" or low.startswith(".env.") or low.endswith(_PROTECTED_IGNORED_SECRET_SUFFIXES):
+                try:
+                    found.append(str((Path(root) / fname).relative_to(wt_resolved)))
+                except ValueError:
+                    found.append(f"{rel}/{fname}")
+                if len(found) >= 8:
+                    return found
+    return found
 
 
 def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
@@ -261,7 +298,14 @@ def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
     ok, rels = _iter_worktree_ignored_relpaths(wt_path)
     if not ok:
         return [f"<ignored_status_error:{wt_path}>"]
-    return [rel for rel in rels if not _is_ephemeral_ignored_relpath(rel)]
+    wt_resolved = wt_path.resolve()
+    user_files: list[str] = []
+    for rel in rels:
+        if not _is_ephemeral_ignored_relpath(rel):
+            user_files.append(rel)
+            continue
+        user_files.extend(_find_nested_user_secrets_in_ephemeral_dir(wt_resolved, rel))
+    return user_files
 
 
 def _purge_ephemeral_ignored_entries(wt_path: Path) -> None:
@@ -276,6 +320,10 @@ def _purge_ephemeral_ignored_entries(wt_path: Path) -> None:
         rel_path = Path(rel)
         if rel_path.is_absolute() or ".." in rel_path.parts:
             continue
+        if _has_symlink_ancestor_under(wt_resolved, rel_path):
+            continue
+        if _find_nested_user_secrets_in_ephemeral_dir(wt_resolved, rel):
+            continue
         cand = wt_resolved / rel_path
         try:
             if not cand.parent.resolve().is_relative_to(wt_resolved):
@@ -286,6 +334,8 @@ def _purge_ephemeral_ignored_entries(wt_path: Path) -> None:
                 shutil.rmtree(cand)
             parent = cand.parent
             while parent != wt_resolved and parent.is_relative_to(wt_resolved):
+                if parent.is_symlink():
+                    break
                 try:
                     parent.rmdir()  # OS-atomic: succeeds ONLY if directory is 100% empty
                 except OSError:

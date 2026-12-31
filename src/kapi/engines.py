@@ -54,6 +54,7 @@ class ReviewRunInputs:
     readonly: bool = False
     empirical_scratch: Path | None = None
     readonly_runtime: dict[str, object] | None = None
+    mounted_candidates: tuple[tuple[str, Path, str, str], ...] = ()
 
 
 class ReviewEngine(ABC):
@@ -416,22 +417,37 @@ _AGY_READONLY_GUARD = (
     "- Return your final structured verdict matching the JSON schema.\n"
 )
 
-_MOUNTED_REPO_BLOCK_RE = re.compile(
-    r"### Repo `[^`]+`\s*\n- Path: `([^`]+)`\s*\n- Base SHA: `([0-9a-fA-F]{7,40})`\s*\n- Candidate SHA: `([0-9a-fA-F]{7,40})`"
-)
 _AGY_TIERED_MODEL_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+_SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
-def _render_agy_diff_context(focus_text: str, *, max_chars: int = 48_000) -> str:
-    """Pre-compute unified git diff context so headless `agy --mode plan` never needs shell `git diff`."""
-    matches = list(_MOUNTED_REPO_BLOCK_RE.finditer(focus_text or ""))
-    if not matches:
+def _render_agy_diff_context(
+    mounted_candidates: tuple[tuple[str, Path, str, str], ...],
+    *,
+    allowed_roots: set[Path],
+    max_chars: int = 48_000,
+) -> str:
+    """Pre-compute unified git diff context strictly from trusted mounted checkouts.
+
+    Never parses untrusted prompt text (`focus_text`) for filesystem paths or git revisions,
+    preventing prompt-injected commit messages from leaking diffs of unrelated local repositories.
+    """
+    if not mounted_candidates:
         return ""
-    per_repo_budget = max(8_000, max_chars // max(1, len(matches)))
+    per_repo_budget = max(8_000, max_chars // max(1, len(mounted_candidates)))
     sections: list[str] = []
-    for m in matches:
-        checkout_path, base_sha, cand_sha = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
-        if not checkout_path or base_sha == cand_sha or not Path(checkout_path).is_dir():
+    for repo_key, raw_checkout, raw_base, raw_cand in mounted_candidates:
+        base_sha = str(raw_base or "").strip()
+        cand_sha = str(raw_cand or "").strip()
+        if not base_sha or not cand_sha or base_sha == cand_sha:
+            continue
+        if not (_SHA_HEX_RE.fullmatch(base_sha) and _SHA_HEX_RE.fullmatch(cand_sha)):
+            continue
+        try:
+            checkout_res = Path(raw_checkout).resolve()
+        except OSError:
+            continue
+        if checkout_res not in allowed_roots or not checkout_res.is_dir():
             continue
         try:
             proc = subprocess.run(
@@ -440,7 +456,7 @@ def _render_agy_diff_context(focus_text: str, *, max_chars: int = 48_000) -> str
                     "-c",
                     "core.hooksPath=/dev/null",
                     "-C",
-                    checkout_path,
+                    str(checkout_res),
                     "diff",
                     "--no-ext-diff",
                     "--unified=3",
@@ -461,10 +477,10 @@ def _render_agy_diff_context(focus_text: str, *, max_chars: int = 48_000) -> str
         if len(diff_txt) > per_repo_budget:
             diff_txt = diff_txt[:per_repo_budget]
             truncated_note = (
-                f"\n... [diff truncated at {per_repo_budget} chars; use `read_file` / `grep_search` on `{checkout_path}` for full file context]"
+                f"\n... [diff truncated at {per_repo_budget} chars; use `read_file` / `grep_search` on `{checkout_res}` for full file context]"
             )
         sections.append(
-            f"### Unified Diff (`{checkout_path}`, `{base_sha[:12]}..{cand_sha[:12]}`)\n"
+            f"### Unified Diff (`{repo_key}` @ `{checkout_res}`, `{base_sha[:12]}..{cand_sha[:12]}`)\n"
             f"```diff\n{diff_txt.rstrip()}{truncated_note}\n```"
         )
     if not sections:
@@ -487,7 +503,7 @@ def _unwrap_agy_json_output(raw_text: str) -> tuple[dict[str, object] | None, st
         return parsed, None
     # Real `agy --output-format json --json-schema` envelope
     structured = parsed.get("structured_output")
-    if isinstance(structured, dict):
+    if isinstance(structured, dict) and "verdict" in structured:
         return structured, None
     resp_text = parsed.get("response")
     if isinstance(resp_text, str) and resp_text.strip():
@@ -521,7 +537,8 @@ class AgyEngine(ReviewEngine):
         self.reasoning_effort = reasoning_effort
 
     def run(self, inputs: ReviewRunInputs) -> int:
-        diff_block = _render_agy_diff_context(inputs.focus_text)
+        allowed_roots = {Path(inputs.repo_root).resolve(), *(Path(d).resolve() for d in inputs.extra_dirs)}
+        diff_block = _render_agy_diff_context(inputs.mounted_candidates, allowed_roots=allowed_roots)
         base_prompt = ClaudeEngine._compose_prompt(inputs.focus_text + diff_block, inputs.schema_path)
         full_prompt = base_prompt + _AGY_READONLY_GUARD
         effort = self.reasoning_effort if self.reasoning_effort in ("low", "medium", "high") else "medium"

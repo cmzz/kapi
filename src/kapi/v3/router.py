@@ -752,10 +752,38 @@ def _executable_stamp(profile: ModelProfile) -> tuple[str, int, int]:
 
 
 def profile_fingerprint(profile: ModelProfile) -> str:
-    # Pin resolved executable path and profile config (exclude volatile st_size/st_mtime_ns so
-    # in-place CLI auto-updates do not brick active goals; _probe still uses full _executable_stamp).
-    obj = {"profile": profile.to_dict(), "binary": _executable_stamp(profile)[0]}
+    # Pin resolved executable path and profile config while zeroing volatile (st_size, st_mtime_ns).
+    # Keeping the 3-tuple shape `(abspath, 0, 0)` preserves 100% hash parity with v3.6.2 for all
+    # non-CLI (`openai_compat` / `handoff`) profiles where `_executable_stamp` is `("", 0, 0)`.
+    obj = {"profile": profile.to_dict(), "binary": (_executable_stamp(profile)[0], 0, 0)}
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+
+
+def legacy_v362_profile_fingerprint(profile: ModelProfile) -> str:
+    """Exact v3.6.2 fingerprint including `(abspath, st_size, st_mtime_ns)` for seamless upgrade verification."""
+    obj = {"profile": profile.to_dict(), "binary": _executable_stamp(profile)}
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+
+
+def profile_matches_fingerprint(profile: ModelProfile, expected_hash: str | None) -> bool:
+    """Return True if `expected_hash` matches either the v3.6.3 path-pinned fingerprint or v3.6.2 legacy seal."""
+    if not expected_hash:
+        return False
+    cur = profile_fingerprint(profile)
+    if expected_hash == cur:
+        return True
+    return expected_hash == legacy_v362_profile_fingerprint(profile)
+
+
+def effective_sealed_profile_hash(profile: ModelProfile, *sealed_candidates: str | None) -> str:
+    """Return the first non-empty sealed hash if `profile` legitimately matches it (including v3.6.2 legacy seals),
+    otherwise return the current `profile_fingerprint(profile)` so CAS mismatches still fail closed.
+    """
+    cur = profile_fingerprint(profile)
+    for cand in sealed_candidates:
+        if cand:
+            return cand if profile_matches_fingerprint(profile, cand) else cur
+    return cur
 
 
 @lru_cache(maxsize=16)

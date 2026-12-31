@@ -150,7 +150,7 @@ def is_ephemeral_repo_path(path: str | Path) -> bool:
             return True
         if "pytest-" in cand:
             return True
-        if "/.gemini/antigravity/brain/" in cand and "/scratch/" in cand:
+        if "/.gemini/antigravity/brain/" in cand and ("/scratch/" in cand or cand.endswith("/scratch")):
             return True
         if "/.kapi/v3-worktrees/" in cand or cand.endswith("/.kapi/v3-worktrees"):
             return True

@@ -50,7 +50,7 @@ def _profile(goal, profiles):
         raise ValueError(
             "requires a soft-budget ZCode handoff and an independent verifier"
         )
-    if goal["profile_hash"] and goal["profile_hash"] != router.profile_fingerprint(gen):
+    if goal["profile_hash"] and not router.profile_matches_fingerprint(gen, goal["profile_hash"]):
         raise ConflictError("generator profile changed")
     return gen, profiles
 
@@ -116,7 +116,9 @@ def export_handoff(
                 base_commit=base,
                 generator_vendor=router.canonical_profile_identity(gen),
                 expected_revision=goal["revision"],
-                expected_profile_hash=router.profile_fingerprint(gen),
+                expected_profile_hash=router.effective_sealed_profile_hash(
+                    gen, task.get("generator_profile_hash"), goal.get("profile_hash")
+                ),
             )
         except BudgetExceededError:
             return store.handle_budget_block(
@@ -338,7 +340,7 @@ def import_handoff(
             raise ConflictError("expired or revoked handoff")
         goal = store.get_goal(goal_id)
         gen, profiles = _profile(goal, profiles)
-        if att["profile_hash"] != router.profile_fingerprint(gen):
+        if not router.profile_matches_fingerprint(gen, att["profile_hash"]):
             raise ConflictError("handoff profile changed")
         try:
             _seal_external(store, goal, att)

@@ -567,14 +567,13 @@ def _resolve_worker_and_verifier(
             f"worker profile {gen_p.name!r} is incompatible with budget_policy={bpol!r}"
         )
     # Prevent silent worker substitution when a goal/task profile_hash is sealed
-    prof_fp = _router.profile_fingerprint(gen_p)
     task_sealed_hash = task.get("generator_profile_hash")
     goal_sealed_hash = goal.get("profile_hash")
-    if task_sealed_hash and prof_fp != task_sealed_hash:
+    if task_sealed_hash and not _router.profile_matches_fingerprint(gen_p, task_sealed_hash):
         raise ValueError(
             f"worker profile {gen_p.name!r} does not match task sealed generator_profile_hash"
         )
-    if not task_sealed_hash and goal_sealed_hash and prof_fp != goal_sealed_hash:
+    if not task_sealed_hash and goal_sealed_hash and not _router.profile_matches_fingerprint(gen_p, goal_sealed_hash):
         raise ValueError(
             f"worker profile {gen_p.name!r} does not match goal sealed profile_hash; "
             "use `kapi goal set-worker` to authorize switching workers"
@@ -647,10 +646,12 @@ def checkout_task(
     gen_ident = _router.canonical_profile_identity(gen_p)
     prof_hash = _router.profile_fingerprint(gen_p)
 
-    # Enforce sealed profile hash whenever the goal carries one (never bypassed by --worker)
+    # Enforce sealed profile hash whenever the goal/task carries one (never bypassed by --worker)
     exp_hash = (
-        goal.get("profile_hash")
-        if (not task.get("generator_profile_hash") and goal.get("profile_hash"))
+        _router.effective_sealed_profile_hash(
+            gen_p, task.get("generator_profile_hash"), goal.get("profile_hash")
+        )
+        if (task.get("generator_profile_hash") or goal.get("profile_hash"))
         else None
     )
     eff_initial_sec = max(120.0, float(lease_sec))

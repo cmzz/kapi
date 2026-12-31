@@ -905,6 +905,7 @@ def _default_engine_runner(
     readonly_runtime: dict[str, Any] | None = None,
     max_transient_retries: int | None = None,
     retry_backoff_sec: float = 2.0,
+    mounted_candidates: tuple[tuple[str, Path, str, str], ...] = (),
 ) -> str:
     """Invoke the REAL CodexEngine or ClaudeEngine (L1 strict read-only, or L2 empirical scratch)."""
     vendor_l = verifier_profile.vendor.lower()
@@ -1004,6 +1005,7 @@ def _default_engine_runner(
             readonly=True,
             empirical_scratch=empirical_scratch,
             readonly_runtime=readonly_runtime,
+            mounted_candidates=mounted_candidates,
         )
         rc = engine.run(inputs)
         if rc == 0:
@@ -1374,6 +1376,11 @@ def run_readonly_review(
                     reasoning_effort=eff_effort,
                     readonly_runtime=runtime_info,
                     max_transient_retries=max_transient_retries,
+                    mounted_candidates=tuple(
+                        (c.repo_key, mounted[c.repo_key], c.base_sha, c.candidate_sha)
+                        for c in candidates
+                        if c.repo_key in mounted
+                    ),
                 )
 
             def _check_checkout_mutations() -> list[str]:

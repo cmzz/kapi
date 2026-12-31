@@ -5747,7 +5747,7 @@ class KapiStore:
                     lease_expires_at = NULL,
                     updated_at = COALESCE(NEW.decided_at, NEW.created_at)
                 WHERE approval_id = NEW.approval_id
-                  AND status = 'pending';
+                  AND status IN ('pending', 'sending');
             END
             """
         )
@@ -5764,7 +5764,7 @@ class KapiStore:
                     lease_expires_at = NULL,
                     updated_at = NEW.updated_at
                 WHERE goal_id = NEW.goal_id
-                  AND status = 'pending'
+                  AND status IN ('pending', 'sending')
                   AND (
                       event_kind IN ('goal.needs_human', 'goal.paused_budget', 'goal.blocked', 'goal.awaiting_coordinator')
                       OR (NEW.phase IN ('verified', 'aborted') AND event_kind = 'approval.pending')
@@ -5789,7 +5789,7 @@ class KapiStore:
                         BEFORE {op} ON {tbl} WHEN {check}() != {version}
                         BEGIN SELECT RAISE(ABORT,'requires Kapi writer {version}'); END"""
                 )
-        # Reconcile any pre-existing orphaned pending notifications on DB open/migration.
+        # Reconcile any pre-existing orphaned pending/sending notifications on DB open/migration.
         conn.execute(
             """
             UPDATE notification_outbox
@@ -5800,7 +5800,7 @@ class KapiStore:
                     (SELECT ha.decided_at FROM human_approvals ha WHERE ha.approval_id = notification_outbox.approval_id),
                     updated_at
                 )
-            WHERE status = 'pending'
+            WHERE status IN ('pending', 'sending')
               AND (
                   (approval_id IS NOT NULL AND EXISTS (
                       SELECT 1 FROM human_approvals ha

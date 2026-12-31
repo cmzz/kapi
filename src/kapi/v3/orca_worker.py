@@ -105,7 +105,9 @@ def resolve_effective_task_profile(goal: dict[str, Any], task: dict[str, Any], p
         agent_id=agent_id,
         model=canonical_model,
         vendor_identity=router.canonical_profile_identity(gen),
-        fingerprint=router.profile_fingerprint(gen),
+        fingerprint=router.effective_sealed_profile_hash(
+            gen, task.get("generator_profile_hash"), goal.get("profile_hash")
+        ),
     )
 
 

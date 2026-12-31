@@ -124,44 +124,52 @@ _REVIEW_FAILURE_PREFIXES: tuple[str, ...] = (
 )
 
 
-def session_has_unresolved_review_failure(
+def _candidate_session_ids_for_repo(repo_root: Path, base_sha: str) -> list[str]:
+    """Return deterministic session IDs for `repo_root` AND all sibling git worktrees sharing the same repo."""
+    resolved = Path(repo_root).resolve()
+    paths: set[Path] = {resolved}
+    try:
+        from . import lifecycle as _lifecycle
+
+        topo = _lifecycle._resolve_repo_topology(resolved)
+        mw = topo.get("main_wt")
+        if isinstance(mw, Path):
+            paths.add(mw.resolve())
+        for wt in topo.get("worktrees") or ():
+            if isinstance(wt, dict) and wt.get("path"):
+                paths.add(Path(wt["path"]).resolve())
+    except Exception:
+        pass
+    seen: list[str] = []
+    for p in sorted(paths, key=str):
+        sid = session_id_for(p, base_sha)
+        if sid not in seen:
+            seen.append(sid)
+    return seen
+
+
+def _find_unresolved_review_failure_in_conn(
+    conn: sqlite3.Connection,
     *,
-    repo_root: Path,
-    base_sha: str,
+    repo: Path,
+    session_ids: list[str],
     head_sha: str,
-    db_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Return prior unresolved review-enabled failure metadata if this gate session previously failed review.
+    """Evaluate all full-gate reviewed runs across sibling worktree sessions in strict chronological order."""
+    if not session_ids:
+        return None
+    placeholders = ", ".join("?" for _ in session_ids)
+    rows = conn.execute(
+        f"""
+        SELECT session_id, run_id, head_sha, passed, rejection_reason, summary_json
+        FROM gate_runs
+        WHERE session_id IN ({placeholders}) AND preflight = 0
+        ORDER BY created_at ASC, rowid ASC
+        """,
+        tuple(session_ids),
+    ).fetchall()
 
-    Prevents a caller from silently dropping `--review` after repeated review/panel rejections on the same
-    revision or lineage to obtain a review-free `merge_eligible=True` receipt.
-    """
-    db = _resolve_safe_db_path(db_path, repo_root)
-    if not db.is_file():
-        return None
-    sid = session_id_for(repo_root, base_sha)
-    repo = Path(repo_root).resolve()
-    try:
-        conn = _connect_ro(db)
-    except sqlite3.Error:
-        return None
-    try:
-        rows = conn.execute(
-            """
-            SELECT run_id, head_sha, passed, rejection_reason, summary_json
-            FROM gate_runs
-            WHERE session_id = ? AND preflight = 0
-            ORDER BY created_at DESC, rowid DESC
-            """,
-            (sid,),
-        ).fetchall()
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
-
-    passing_reviewed_shas: list[str] = []
-    failed_reviewed_rows: list[tuple[str, str, str, str | None]] = []
+    unresolved_by_sha: dict[str, dict[str, Any]] = {}
     for row in rows:
         try:
             row_sum = json.loads(row["summary_json"] or "{}")
@@ -178,22 +186,65 @@ def session_has_unresolved_review_failure(
         if not had_review:
             continue
         if bool(row["passed"]):
-            if cand_sha not in passing_reviewed_shas:
-                passing_reviewed_shas.append(cand_sha)
+            for f_sha in list(unresolved_by_sha):
+                if f_sha == cand_sha or _is_ancestor(repo, f_sha, cand_sha):
+                    unresolved_by_sha.pop(f_sha, None)
         else:
-            failed_reviewed_rows.append((str(row["run_id"]), cand_sha, vprof, rej or None))
+            unresolved_by_sha[cand_sha] = {
+                "session_id": str(row["session_id"]),
+                "prior_run_id": str(row["run_id"]),
+                "prior_head_sha": cand_sha,
+                "prior_verifier_profile": vprof or None,
+                "prior_rejection_reason": rej or None,
+            }
 
-    for run_id, f_sha, vprof, rej in failed_reviewed_rows:
-        if any(f_sha == p_sha or _is_ancestor(repo, f_sha, p_sha) for p_sha in passing_reviewed_shas):
-            continue
+    if not unresolved_by_sha:
+        return None
+    return list(unresolved_by_sha.values())[-1]
+
+
+def session_has_unresolved_review_failure(
+    *,
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return prior unresolved review-enabled failure metadata if this repo+base previously failed review.
+
+    Enforces strict chronological ordering on same-SHA re-runs, checks across all sibling git worktrees
+    sharing the same repository, and fails closed if an existing session database cannot be read.
+    """
+    db = _resolve_safe_db_path(db_path, repo_root)
+    if not db.exists():
+        return None
+    sid = session_id_for(repo_root, base_sha)
+    repo = Path(repo_root).resolve()
+    sids = _candidate_session_ids_for_repo(repo, base_sha)
+    try:
+        conn = _connect_ro(db)
+    except (sqlite3.Error, OSError) as exc:
         return {
             "session_id": sid,
-            "prior_run_id": run_id,
-            "prior_head_sha": f_sha,
-            "prior_verifier_profile": vprof or None,
-            "prior_rejection_reason": rej,
+            "prior_run_id": None,
+            "prior_head_sha": head_sha,
+            "prior_verifier_profile": None,
+            "prior_rejection_reason": f"gate_session_db_unreadable:{exc}",
         }
-    return None
+    try:
+        return _find_unresolved_review_failure_in_conn(
+            conn, repo=repo, session_ids=sids, head_sha=head_sha
+        )
+    except sqlite3.Error as exc:
+        return {
+            "session_id": sid,
+            "prior_run_id": None,
+            "prior_head_sha": head_sha,
+            "prior_verifier_profile": None,
+            "prior_rejection_reason": f"gate_session_query_failed:{exc}",
+        }
+    finally:
+        conn.close()
 
 
 def record_gate_run(
@@ -204,41 +255,83 @@ def record_gate_run(
     result: dict[str, Any],
     preflight: bool = False,
     db_path: Path | None = None,
+    enforce_no_unresolved_review_failure: bool = False,
 ) -> dict[str, Any]:
-    """Persist one `kapi gate` run and return its session/run metadata."""
+    """Persist one `kapi gate` run (atomically enforcing unresolved-review anti-bypass under write lock)."""
     db = _resolve_safe_db_path(db_path, repo_root)
-    sid = session_id_for(repo_root, base_sha)
+    repo = Path(repo_root).resolve()
+    sid = session_id_for(repo, base_sha)
+    sids = _candidate_session_ids_for_repo(repo, base_sha) if enforce_no_unresolved_review_failure else [sid]
     run_id = f"gr-{uuid.uuid4().hex[:12]}"
     now = time.time()
     rev_raw = result.get("review")
     review_obj: dict[str, Any] = rev_raw if isinstance(rev_raw, dict) else {}
     blocking = list(review_obj.get("blocking") or [])
-    summary = {
-        "risk_level": result.get("risk_level"),
-        "changed_files_count": result.get("changed_files_count"),
-        "merge_eligible": bool(result.get("merge_eligible", False)),
-        "review_only": bool(result.get("review_only", False)),
-        "parallel_review": bool(result.get("parallel_review", False)),
-        "passed": bool(result.get("passed", False)),
-        "blocking_count": len(blocking),
-        "deferred_count": int(review_obj.get("deferred_remediation_count") or 0),
-        "remediation_round": int(result.get("remediation_round") or review_obj.get("remediation_round") or 0),
-        "duration_ms": int(result.get("duration_ms") or 0),
-        "oracle_duration_ms": int(result.get("oracle_duration_ms") or 0),
-        "review_duration_ms": int(review_obj.get("duration_ms") or 0),
-        "verifier_profile": review_obj.get("verifier_profile"),
-        "panel_mode": review_obj.get("panel_mode"),
-    }
+
+    def _build_summary() -> dict[str, Any]:
+        return {
+            "risk_level": result.get("risk_level"),
+            "changed_files_count": result.get("changed_files_count"),
+            "merge_eligible": bool(result.get("merge_eligible", False)),
+            "review_only": bool(result.get("review_only", False)),
+            "parallel_review": bool(result.get("parallel_review", False)),
+            "passed": bool(result.get("passed", False)),
+            "blocking_count": len(blocking),
+            "deferred_count": int(review_obj.get("deferred_remediation_count") or 0),
+            "remediation_round": int(result.get("remediation_round") or review_obj.get("remediation_round") or 0),
+            "duration_ms": int(result.get("duration_ms") or 0),
+            "oracle_duration_ms": int(result.get("oracle_duration_ms") or 0),
+            "review_duration_ms": int(review_obj.get("duration_ms") or 0),
+            "verifier_profile": review_obj.get("verifier_profile"),
+            "panel_mode": review_obj.get("panel_mode"),
+        }
+
     conn = _connect(db)
     try:
-        with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if (
+                enforce_no_unresolved_review_failure
+                and not preflight
+                and not bool(result.get("review_only"))
+                and bool(result.get("passed"))
+            ):
+                prior_fail = _find_unresolved_review_failure_in_conn(
+                    conn, repo=repo, session_ids=sids, head_sha=head_sha
+                )
+                if prior_fail is not None:
+                    result["ok"] = False
+                    result["passed"] = False
+                    result["merge_eligible"] = False
+                    result["rejection_reason"] = "review_required_after_prior_review_failure"
+                    result["prior_review_failure"] = prior_fail
+                    result["gate_digest"] = hashlib.sha256(
+                        json.dumps(
+                            {
+                                k: result.get(k)
+                                for k in (
+                                    "passed",
+                                    "preflight",
+                                    "review_only",
+                                    "merge_eligible",
+                                    "base_sha",
+                                    "head_sha",
+                                    "checks",
+                                    "review",
+                                )
+                            },
+                            sort_keys=True,
+                            ensure_ascii=True,
+                        ).encode("utf-8")
+                    ).hexdigest()[:24]
+            summary = _build_summary()
             conn.execute(
                 """
                 INSERT INTO gate_sessions(session_id, repo_root, base_sha, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET updated_at = excluded.updated_at
                 """,
-                (sid, str(Path(repo_root).resolve()), base_sha, now, now),
+                (sid, str(repo), base_sha, now, now),
             )
             conn.execute(
                 """
@@ -262,6 +355,13 @@ def record_gate_run(
             )
             cnt_row = conn.execute("SELECT COUNT(*) AS n FROM gate_runs WHERE session_id = ?", (sid,)).fetchone()
             run_count = int(cnt_row["n"]) if cnt_row else 1
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
     finally:
         conn.close()
     return {
@@ -309,10 +409,11 @@ def load_gate_remediation_context(
     finally:
         conn.close()
 
-    # Collect all valid full-gate ancestor rows first, then enforce ancestry ordering so an
-    # older rejected ancestor re-run after a passing descendant can NEVER resurrect resolved rejections.
+    # Collect newest authoritative full-gate verdict per ancestor SHA (rows are ordered newest-first),
+    # so an older pass on the SAME commit never cancels a newer rejection on that commit!
     valid_ancestor_rows: list[tuple[str, bool, list[Any]]] = []
     passing_ancestors: list[str] = []
+    seen_ancestor_shas: set[str] = set()
     for row in rows:
         try:
             row_sum = json.loads(row["summary_json"] or "{}")
@@ -321,8 +422,11 @@ def load_gate_remediation_context(
         if isinstance(row_sum, dict) and bool(row_sum.get("review_only")):
             continue
         cand_sha = str(row["head_sha"] or "").strip()
+        if not cand_sha or cand_sha in seen_ancestor_shas:
+            continue
         if not _is_ancestor(repo, cand_sha, head_sha):
             continue
+        seen_ancestor_shas.add(cand_sha)
         is_passed = bool(row["passed"])
         if is_passed:
             if cand_sha not in passing_ancestors:

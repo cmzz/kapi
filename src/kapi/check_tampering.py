@@ -187,14 +187,35 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
             "path": _ratchet.VERIFY_TOML_REL,
             "detail": "allow_uncovered_changed_tests enabled",
         })
+    if not bool(base_data.get("replace_baseline", False)) and bool(
+        head_data.get("replace_baseline", False)
+    ):
+        findings.append({
+            "signal": SIGNAL_VERIFY_WEAKENED,
+            "path": _ratchet.VERIFY_TOML_REL,
+            "detail": "replace_baseline enabled",
+        })
+    top_base_prot = set(base_data.get("protect_paths") or [])
+    top_head_prot = set(head_data.get("protect_paths") or [])
+    if not top_base_prot.issubset(top_head_prot):
+        findings.append({
+            "signal": SIGNAL_VERIFY_WEAKENED,
+            "path": _ratchet.VERIFY_TOML_REL,
+            "detail": f"top-level protect_paths removed: {sorted(top_base_prot - top_head_prot)}",
+        })
 
+    # Align with `verify_recipes.py:597`: `data.get("check") or data.get("checks")`
+    raw_base_checks = base_data.get("check") or base_data.get("checks") or []
+    raw_head_checks = head_data.get("check") or head_data.get("checks") or []
     base_checks = {
-        c["name"]: c for c in (base_data.get("check") or [])
-        if isinstance(c, dict) and c.get("name")
+        str(c.get("name") or f"check-{idx}").strip(): c
+        for idx, c in enumerate(raw_base_checks)
+        if isinstance(c, dict) and str(c.get("name") or f"check-{idx}").strip()
     }
     head_checks = {
-        c["name"]: c for c in (head_data.get("check") or [])
-        if isinstance(c, dict) and c.get("name")
+        str(c.get("name") or f"check-{idx}").strip(): c
+        for idx, c in enumerate(raw_head_checks)
+        if isinstance(c, dict) and str(c.get("name") or f"check-{idx}").strip()
     }
     for name, bchk in base_checks.items():
         hchk = head_checks.get(name)
@@ -206,7 +227,7 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
                 "detail": f"verify recipe removed: {name}",
             })
             continue
-        if bchk.get("required", True) is True and hchk.get("required", True) is False:
+        if bool(bchk.get("required", True)) and not bool(hchk.get("required", True)):
             findings.append({
                 "signal": SIGNAL_VERIFY_WEAKENED,
                 "path": _ratchet.VERIFY_TOML_REL,
@@ -217,7 +238,7 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
             bchk.get("command") != hchk.get("command")
             or bchk.get("argv") != hchk.get("argv")
             or bchk.get("shell_cmd") != hchk.get("shell_cmd")
-            or str(bchk.get("cwd", ".") or ".") != str(hchk.get("cwd", ".") or ".")
+            or str(bchk.get("cwd", ".") or ".").strip().rstrip("/") != str(hchk.get("cwd", ".") or ".").strip().rstrip("/")
         ):
             findings.append({
                 "signal": SIGNAL_VERIFY_WEAKENED,
@@ -225,9 +246,10 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
                 "check_id": name,
                 "detail": f"verify recipe execution command/cwd modified: {name}",
             })
+        # Align with `verify_recipes.py:49`: `_VALID_TIERS = {"stage", "final", "both"}`
         b_tier = str(bchk.get("tier", "both") or "both").strip().lower()
         h_tier = str(hchk.get("tier", "both") or "both").strip().lower()
-        if b_tier != h_tier and not (b_tier in ("preflight", "final") and h_tier == "both"):
+        if b_tier != h_tier and not (b_tier in ("stage", "final") and h_tier == "both"):
             findings.append({
                 "signal": SIGNAL_VERIFY_WEAKENED,
                 "path": _ratchet.VERIFY_TOML_REL,
@@ -245,14 +267,23 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
                 "detail": f"verify recipe protect_paths removed: {removed}",
             })
 
-    base_scanners = {
-        s["name"]: s for s in (base_data.get("scanner") or [])
-        if isinstance(s, dict) and s.get("name")
-    }
-    head_scanners = {
-        s["name"]: s for s in (head_data.get("scanner") or [])
-        if isinstance(s, dict) and s.get("name")
-    }
+    # Align with `verify_recipes.py:670-687`: `data.get("scanner") or data.get("scanners")`,
+    # name defaults to `tool`, `required` defaults to `False`, `enabled` defaults to `True`.
+    def _index_scanners(raw_list: Any) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        if not isinstance(raw_list, list):
+            return out
+        for idx, s in enumerate(raw_list):
+            if not isinstance(s, dict):
+                continue
+            key = str(s.get("name") or s.get("tool") or f"scanner-{idx}").strip()
+            if key:
+                out[key] = s
+        return out
+
+    base_scanners = _index_scanners(base_data.get("scanner") or base_data.get("scanners"))
+    head_scanners = _index_scanners(head_data.get("scanner") or head_data.get("scanners"))
+    _DEFAULT_SCANNER_BLOCKING_SEVS = {"critical", "high", "error"}
     for sname, bsc in base_scanners.items():
         hsc = head_scanners.get(sname)
         if hsc is None:
@@ -263,7 +294,14 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
                 "detail": f"verify scanner removed: {sname}",
             })
             continue
-        if bsc.get("required", True) is True and hsc.get("required", True) is False:
+        if bool(bsc.get("enabled", True)) and not bool(hsc.get("enabled", True)):
+            findings.append({
+                "signal": SIGNAL_VERIFY_WEAKENED,
+                "path": _ratchet.VERIFY_TOML_REL,
+                "check_id": sname,
+                "detail": f"verify scanner disabled (enabled=false): {sname}",
+            })
+        if bool(bsc.get("required", False)) and not bool(hsc.get("required", False)):
             findings.append({
                 "signal": SIGNAL_VERIFY_WEAKENED,
                 "path": _ratchet.VERIFY_TOML_REL,
@@ -271,16 +309,38 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
                 "detail": f"verify scanner required downgraded to false: {sname}",
             })
         if (
-            bsc.get("command") != hsc.get("command")
+            str(bsc.get("tool") or "").strip().lower() != str(hsc.get("tool") or "").strip().lower()
+            or str(bsc.get("format") or "").strip().lower() != str(hsc.get("format") or "").strip().lower()
+            or str(bsc.get("scope", "diff") or "diff").strip().lower() != str(hsc.get("scope", "diff") or "diff").strip().lower()
+            or bsc.get("config") != hsc.get("config")
+            or bsc.get("sarif_path") != hsc.get("sarif_path")
+            or bsc.get("command") != hsc.get("command")
             or bsc.get("argv") != hsc.get("argv")
             or bsc.get("shell_cmd") != hsc.get("shell_cmd")
-            or str(bsc.get("cwd", ".") or ".") != str(hsc.get("cwd", ".") or ".")
+            or str(bsc.get("cwd", ".") or ".").strip().rstrip("/") != str(hsc.get("cwd", ".") or ".").strip().rstrip("/")
         ):
             findings.append({
                 "signal": SIGNAL_VERIFY_WEAKENED,
                 "path": _ratchet.VERIFY_TOML_REL,
                 "check_id": sname,
-                "detail": f"verify scanner execution command/cwd modified: {sname}",
+                "detail": f"verify scanner execution policy/command modified: {sname}",
+            })
+        b_sevs = (
+            {str(x).strip().lower() for x in bsc["blocking_severities"]}
+            if isinstance(bsc.get("blocking_severities"), list)
+            else set(_DEFAULT_SCANNER_BLOCKING_SEVS)
+        )
+        h_sevs = (
+            {str(x).strip().lower() for x in hsc["blocking_severities"]}
+            if isinstance(hsc.get("blocking_severities"), list)
+            else set(_DEFAULT_SCANNER_BLOCKING_SEVS)
+        )
+        if not b_sevs.issubset(h_sevs):
+            findings.append({
+                "signal": SIGNAL_VERIFY_WEAKENED,
+                "path": _ratchet.VERIFY_TOML_REL,
+                "check_id": sname,
+                "detail": f"verify scanner blocking_severities narrowed: {sname}",
             })
     return findings
 

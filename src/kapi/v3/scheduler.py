@@ -605,7 +605,7 @@ def dispatch_local_parallel_batch(
         return []
     if _daemon._role_changed(goal, "reviewer", ver_profile):
         return []
-    if goal.get("profile_hash") and _router.profile_fingerprint(gen_profile) != goal["profile_hash"]:
+    if goal.get("profile_hash") and not _router.profile_matches_fingerprint(gen_profile, goal["profile_hash"]):
         return []
     if not _router.profile_allowed_for_budget_policy(gen_profile, goal.get("budget_policy", "hard")):
         return []
@@ -691,7 +691,13 @@ def dispatch_local_parallel_batch(
             if _router.profile_is_paid(task_gen) and not _daemon._dispatch_accepts_kw(eff_dispatch_fn, "max_budget_usd"):
                 continue
         est_usd = _router.estimate_max_reservation_usd(task_gen)
-        exp_hash = (_router.profile_fingerprint(task_gen) if (goal.get("profile_hash") or task.get("generator_profile_hash")) else None)
+        exp_hash = (
+            _router.effective_sealed_profile_hash(
+                task_gen, task.get("generator_profile_hash"), goal.get("profile_hash")
+            )
+            if (goal.get("profile_hash") or task.get("generator_profile_hash"))
+            else None
+        )
         from . import lease_policy as _lease_policy
 
         _can_obs = (

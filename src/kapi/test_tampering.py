@@ -360,6 +360,13 @@ def _js_body_assert_counts(body: str | None) -> tuple[int, int] | None:
     return (max(0, total - triv), triv)
 
 
+_JS_ASSERT_WRAPPER_STOPWORDS = frozenset({
+    "res", "resp", "response", "req", "request", "result", "out",
+    "body", "data", "json", "err", "error", "val", "value", "get", "post",
+})
+_JS_ASSERT_START_RE = re.compile(r"\b(?:expect|assert(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*\(")
+
+
 def _js_body_domain_tokens(body: str | None) -> set[str]:
     if not body:
         return set()
@@ -368,6 +375,49 @@ def _js_body_domain_tokens(body: str | None) -> set[str]:
         tok.lower()
         for tok in _JS_BODY_TOKEN_RE.findall(no_comments)
         if tok.lower() not in _JS_BODY_STOPWORDS
+    }
+
+
+def _js_assertion_domain_tokens(body: str | None) -> set[str]:
+    """Extract domain tokens specifically from `expect(...)` / `assert...(...)` statements (subjects + expected values)."""
+    if not body:
+        return set()
+    no_comments = _strip_js_comments(body, blank_strings=False)
+    n = len(no_comments)
+    spans: list[str] = []
+    for m in _JS_ASSERT_START_RE.finditer(no_comments):
+        # Capture from `expect(` / `assert(` up to the terminating `;` or newline at paren-depth 0
+        pos = m.start()
+        i = m.end() - 1  # points at `(`
+        depth = 0
+        in_q: str | None = None
+        esc = False
+        while i < n:
+            ch = no_comments[i]
+            if in_q is not None:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == in_q:
+                    in_q = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_q = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and ch in (";", "\n"):
+                break
+            i += 1
+        spans.append(no_comments[pos:i])
+    joined = "\n".join(spans)
+    return {
+        tok.lower()
+        for tok in _JS_BODY_TOKEN_RE.findall(joined)
+        if tok.lower() not in _JS_BODY_STOPWORDS and tok.lower() not in _JS_ASSERT_WRAPPER_STOPWORDS
     }
 
 
@@ -383,6 +433,7 @@ def _match_js_title_refinements(
     if not vanished or not added:
         return set()
     added_body_tokens = [_js_body_domain_tokens(a_body) for _at_str, a_body in added]
+    added_assert_tokens = [_js_assertion_domain_tokens(a_body) for _at_str, a_body in added]
     scored: list[tuple[float, int, int]] = []
     for vi, (vt_str, v_body) in enumerate(vanished):
         v_counts = _js_body_assert_counts(v_body)
@@ -394,6 +445,7 @@ def _match_js_title_refinements(
         if len(vt) < 2:
             continue
         v_body_toks = _js_body_domain_tokens(v_body)
+        v_assert_toks = _js_assertion_domain_tokens(v_body)
         for ai, (at_str, a_body) in enumerate(added):
             a_counts = _js_body_assert_counts(a_body)
             if a_counts is None:
@@ -415,11 +467,19 @@ def _match_js_title_refinements(
             jaccard = len(inter) / len(vt | at)
             if overlap >= 0.5 and jaccard >= 0.35:
                 scored.append((jaccard, vi, ai))
-            elif overlap >= 0.33 and len(v_body_toks) >= 6:
+            elif (
+                overlap >= 0.33
+                and v_nc >= 2
+                and a_nc > v_nc
+                and len(v_body_toks) >= 6
+                and len(v_assert_toks) >= 2
+            ):
                 a_body_toks = added_body_tokens[ai]
+                a_assert_toks = added_assert_tokens[ai]
                 body_retention = len(v_body_toks & a_body_toks) / len(v_body_toks)
-                if body_retention >= 0.60:
-                    scored.append((0.5 * overlap + 0.5 * body_retention, vi, ai))
+                assert_retention = len(v_assert_toks & a_assert_toks) / len(v_assert_toks)
+                if body_retention >= 0.65 and assert_retention >= 0.75:
+                    scored.append((0.4 * overlap + 0.3 * body_retention + 0.3 * assert_retention, vi, ai))
     scored.sort(key=lambda x: (-x[0], x[1], x[2]))
     matched_vi: set[int] = set()
     used_ai: set[int] = set()

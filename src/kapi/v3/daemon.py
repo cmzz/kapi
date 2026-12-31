@@ -2689,7 +2689,7 @@ def _role_changed(goal, role, profile):
     expected = roles.get(role, {}).get("fingerprint")
     if role == "planner" and not goal.get("planner_profile"):
         expected = goal.get("profile_hash")
-    return bool(expected and expected != _router.profile_fingerprint(profile))
+    return bool(expected and not _router.profile_matches_fingerprint(profile, expected))
 
 
 def _try_autonomous_replan(
@@ -3997,7 +3997,7 @@ def run_tick(
         }
     if _role_changed(goal, "reviewer", ver_profile):
         return {"ok":False,"goal_id":goal_id,"action":"config_error","error":"reviewer_profile_changed"}
-    if goal.get("profile_hash") and _router.profile_fingerprint(gen_profile) != goal["profile_hash"]:
+    if goal.get("profile_hash") and not _router.profile_matches_fingerprint(gen_profile, goal["profile_hash"]):
         return {"ok":False,"goal_id":goal_id,"action":"config_error","error":"worker_profile_changed"}
     if _router.profile_is_paid(gen_profile) and not _dispatch_accepts_kw(dispatch_fn, "max_budget_usd"):
         return {
@@ -4254,7 +4254,9 @@ def run_tick(
             initial_lease_sec=window,
             generator_vendor=_router.canonical_profile_identity(gen_profile),
             expected_revision=goal["revision"],
-            expected_profile_hash=_router.profile_fingerprint(gen_profile),
+            expected_profile_hash=_router.effective_sealed_profile_hash(
+                gen_profile, task.get("generator_profile_hash"), goal.get("profile_hash")
+            ),
         )
     except BudgetExceededError:
         return store.handle_budget_block(
