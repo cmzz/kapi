@@ -251,14 +251,15 @@ def _iter_worktree_ignored_relpaths(wt_path: Path) -> tuple[bool, list[str]]:
     return True, rels
 
 
-def _is_ephemeral_ignored_relpath(rel: str) -> bool:
-    """Match ONLY when the ignored leaf itself is an ephemeral cache/OS/dependency entry.
+_PROTECTED_NESTED_EXACT_NAMES = frozenset({".env", ".envrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
+_PROTECTED_NESTED_PREFIXES = (".env.", ".env-", ".env_")
+_PROTECTED_NESTED_SUFFIXES = (".key", ".p12", ".pfx", ".kdbx")
+_THIRD_PARTY_STORE_DIRS = frozenset({".pnpm", "site-packages", "dist-packages"})
+_THIRD_PARTY_FIXTURE_DIRS = frozenset({"__tests__", "fixtures", "test", "tests"})
 
-    With `git status -z --ignored=matching`, any directory containing tracked files (such as
-    `fixtures/node_modules/demo/package.json`) is never collapsed by Git, so an ignored user file
-    like `fixtures/node_modules/demo/.env.local` has leaf `.env.local` and stays protected without
-    recursively `os.walk`-ing 100k+ third-party files inside `node_modules` or `.tox`.
-    """
+
+def _is_ephemeral_ignored_relpath(rel: str) -> bool:
+    """Match ONLY when the ignored leaf itself is an ephemeral cache/OS/dependency entry."""
     parts = Path(rel).parts
     if not parts or ".." in parts:
         return False
@@ -274,6 +275,51 @@ def _has_symlink_ancestor_under(wt_resolved: Path, rel_path: Path) -> bool:
     return False
 
 
+def _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved: Path, rel: str) -> list[str]:
+    """Check collapsed ephemeral directories for stray user `.env*`/`.envrc`/private-key files.
+
+    Skips third-party package CAS/venv stores (`.pnpm`, `site-packages`, `dist-packages`) and
+    third-party package `__tests__`/`fixtures` subtrees (avoiding 100k-file walks and npm test-fixture
+    false positives like `@tarojs/cli/src/__tests__/env/.env` or `certifi/cacert.pem`), while failing
+    closed on traversal `OSError` and preserving user config such as `node_modules/pkg/.envrc`.
+    """
+    rel_path = Path(rel)
+    if _has_symlink_ancestor_under(wt_resolved, rel_path):
+        return [rel]
+    target = wt_resolved / rel_path
+    if target.is_symlink() or not target.is_dir():
+        return []
+    is_dep_tree = rel_path.name in ("node_modules", ".pnpm-store", ".tox", ".nox")
+    walk_errors: list[str] = []
+
+    def _on_err(_exc: OSError) -> None:
+        walk_errors.append(rel)
+
+    found: list[str] = []
+    for root, dirs, files in os.walk(target, topdown=True, followlinks=False, onerror=_on_err):
+        if walk_errors:
+            return [rel]
+        dirs[:] = [
+            d for d in dirs
+            if d not in _THIRD_PARTY_STORE_DIRS
+            and not (is_dep_tree and d in _THIRD_PARTY_FIXTURE_DIRS)
+        ]
+        for fname in files:
+            low = fname.lower()
+            if (
+                low in _PROTECTED_NESTED_EXACT_NAMES
+                or low.startswith(_PROTECTED_NESTED_PREFIXES)
+                or low.endswith(_PROTECTED_NESTED_SUFFIXES)
+            ):
+                try:
+                    found.append(str((Path(root) / fname).relative_to(wt_resolved)))
+                except ValueError:
+                    found.append(f"{rel}/{fname}")
+                if len(found) >= 8:
+                    return found
+    return [rel] if walk_errors else found
+
+
 def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
     """List ignored files/directories in `wt_path` excluding harmless cache/OS/dependency artifacts."""
     ok, rels = _iter_worktree_ignored_relpaths(wt_path)
@@ -285,8 +331,7 @@ def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
         if not _is_ephemeral_ignored_relpath(rel):
             user_files.append(rel)
             continue
-        if _has_symlink_ancestor_under(wt_resolved, Path(rel)):
-            user_files.append(rel)
+        user_files.extend(_find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved, rel))
     return user_files
 
 
@@ -302,7 +347,7 @@ def _purge_ephemeral_ignored_entries(wt_path: Path) -> None:
         rel_path = Path(rel)
         if rel_path.is_absolute() or ".." in rel_path.parts:
             continue
-        if _has_symlink_ancestor_under(wt_resolved, rel_path):
+        if _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved, rel):
             continue
         cand = wt_resolved / rel_path
         try:

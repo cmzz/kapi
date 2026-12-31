@@ -359,6 +359,21 @@ elif mode == "denied":
         "response": "",
         "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
     }}))
+elif mode == "denied_recover":
+    if "--resume" in argv:
+        print(json.dumps({{
+            "conversation_id": "conv-recover-1",
+            "status": "SUCCESS",
+            "response": "Recovered without Bash.",
+            "structured_output": {{"verdict": "approve", "summary": "Recovered via --resume", "findings": []}},
+        }}))
+    else:
+        print(json.dumps({{
+            "conversation_id": "conv-recover-1",
+            "status": "SUCCESS",
+            "response": "",
+            "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+        }}))
 elif mode == "response_json":
     print(json.dumps({{
         "conversation_id": "conv-3",
@@ -444,6 +459,26 @@ elif mode == "response_json":
     assert rc_b == _engines.CLAUDE_JSON_EXTRACT_FAILED_RC
     assert not out_b.exists()
     assert "denied_actions" in err_b.read_text(encoding="utf-8")
+
+    # Case B2: denied_actions on turn 1 automatically recovers via `--resume <conversation_id>`
+    ctl_file.write_text(json.dumps({"record": "", "mode": "denied_recover"}), encoding="utf-8")
+    out_b2 = tmp_path / "out_b2.json"
+    err_b2 = tmp_path / "err_b2.log"
+    rc_b2 = eng.run(
+        _engines.ReviewRunInputs(
+            repo_root=repo,
+            schema_path=schema_file,
+            focus_text=focus,
+            review_out=out_b2,
+            events_out=err_b2,
+            timeout_sec=30,
+            portable_timeout=fake_timeout,
+            readonly=True,
+            mounted_candidates=trusted_mounts,
+        )
+    )
+    assert rc_b2 == 0
+    assert json.loads(out_b2.read_text(encoding="utf-8"))["summary"] == "Recovered via --resume"
 
     # Case C: oversized prompt (>96KB) stages prompt file + adds --add-dir & untiered model keeps --effort
     eng_untiered = _engines.AgyEngine(agy_bin=str(fake_agy), model="gemini-pro-orchestrator", reasoning_effort="high")
@@ -787,6 +822,31 @@ def test_gate_blocks_silent_unreviewed_bypass_after_prior_review_failure_and_can
     assert r4["passed"] is False
     assert r4["merge_eligible"] is False
 
+    # Run 4b: Narrower range approval (`B..H`) MUST NOT clear a broader prior review rejection (`A..H`)!
+    base_a = _git(main_repo, "rev-parse", "main")
+    (wt_dir / "extra.py").write_text("X = 1\n", encoding="utf-8")
+    (wt_dir / "test_app.py").write_text(
+        (wt_dir / "test_app.py").read_text(encoding="utf-8") + "\n\ndef test_extra() -> None:\n    assert 1 == 1\n",
+        encoding="utf-8",
+    )
+    _git(wt_dir, "add", ".")
+    _git(wt_dir, "commit", "-m", "commit H on top of B")
+    commit_b = _git(wt_dir, "rev-parse", "HEAD~1")
+    range_db = tmp_path / "range-gate.db"
+    assert _gate.run_gate(
+        wt_dir, base_ref=base_a, test_cmd="pytest -q", review_engine="codex",
+        author_vendor="google", review_runner=_reject_runner, gate_db_path=range_db,
+    )["passed"] is False
+    assert _gate.run_gate(
+        wt_dir, base_ref=commit_b, test_cmd="pytest -q", review_engine="codex",
+        author_vendor="google", review_runner=_approve_runner, gate_db_path=range_db,
+    )["passed"] is True
+    r_narrow_bypass = _gate.run_gate(
+        wt_dir, base_ref=base_a, test_cmd="pytest -q", review_engine="off", gate_db_path=range_db,
+    )
+    assert r_narrow_bypass["passed"] is False
+    assert r_narrow_bypass["rejection_reason"] == "review_required_after_prior_review_failure"
+
     # Verify telemetry canonicalized `proj_key` and `canonical_proj_key` to `canonical-repo`
     events_ndjson = telemetry_dir / "events.ndjson"
     assert events_ndjson.is_file()
@@ -1089,8 +1149,9 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
 
     (wt_a / "node_modules" / "pkg").mkdir(parents=True)
     (wt_a / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
-    # Third-party npm test fixtures (`.env`, `cacert.pem`) inside untracked `node_modules` MUST NOT block worktree cleanup!
-    (wt_a / "node_modules" / "pkg" / ".env").write_text("NPM_FIXTURE=1\n", encoding="utf-8")
+    # Third-party npm/Python fixtures (`.pnpm/.../__tests__/.env`, `cacert.pem`) inside untracked `node_modules` MUST NOT block worktree cleanup!
+    (wt_a / "node_modules" / ".pnpm" / "taro" / "__tests__").mkdir(parents=True)
+    (wt_a / "node_modules" / ".pnpm" / "taro" / "__tests__" / ".env").write_text("NPM_FIXTURE=1\n", encoding="utf-8")
     (wt_a / "node_modules" / "pkg" / "cacert.pem").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
     (wt_a / "apps" / "web" / "node_modules" / "vite").mkdir(parents=True)
     (wt_a / "apps" / "web" / "node_modules" / "vite" / "cli.js").write_text("// cache\n", encoding="utf-8")
@@ -1169,6 +1230,30 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
     assert land_c["worktree_removed"] is None
     assert nested_env.is_file()
     assert any("fixtures/node_modules/demo/.env.local" in w for w in land_c.get("warnings", []))
+
+    # Case D: Collapsed untracked `node_modules/pkg/.envrc` MUST ALSO be preserved and block destructive purge!
+    wt_d = tmp_path / "repo-land-wt-collapsed-envrc"
+    _git(repo, "worktree", "add", "-b", "feat/preserve-collapsed-envrc", str(wt_d), "main")
+    (wt_d / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n# landed D\n", encoding="utf-8")
+    _git(wt_d, "add", "app.py")
+    _git(wt_d, "commit", "-m", "feat D")
+    collapsed_envrc = wt_d / "node_modules" / "pkg" / ".envrc"
+    collapsed_envrc.parent.mkdir(parents=True, exist_ok=True)
+    collapsed_envrc.write_text("export AWS_SECRET_ACCESS_KEY=keep\n", encoding="utf-8")
+
+    g_d = _gate.run_gate(wt_d, base_ref="main", test_cmd="pytest -q", gate_db_path=gate_db)
+    assert g_d["merge_eligible"] is True
+    land_d = _lifecycle.land_branch(
+        wt_d,
+        target_branch="feat/preserve-collapsed-envrc",
+        base_branch="main",
+        fetch=False,
+        gate_db_path=gate_db,
+    )
+    assert land_d["ok"] is True
+    assert land_d["worktree_removed"] is None
+    assert collapsed_envrc.is_file()
+    assert any("node_modules/pkg/.envrc" in w for w in land_d.get("warnings", []))
 
     # `workspace.landed` telemetry records `cleanup_warnings` when worktree/branch cleanup is skipped
     events_ndjson = telemetry_dir / "events.ndjson"

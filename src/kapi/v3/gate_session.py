@@ -165,7 +165,7 @@ def _find_unresolved_review_failure_in_conn(
         """
     ).fetchall()
 
-    unresolved_by_sha: dict[str, dict[str, Any]] = {}
+    unresolved_by_range: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
         try:
             raw_sum = json.loads(row["summary_json"] or "{}")
@@ -198,21 +198,26 @@ def _find_unresolved_review_failure_in_conn(
         if not had_review:
             continue
         if bool(row["passed"]):
-            for f_sha in list(unresolved_by_sha):
-                if f_sha == cand_sha or _is_ancestor(repo, f_sha, cand_sha):
-                    unresolved_by_sha.pop(f_sha, None)
+            # Clear a prior failed range [f_base..f_head] ONLY when the passing review covers
+            # BOTH its base (`sess_base` is equal to or ancestor of `f_base`) AND its head (`f_head` <= `cand_sha`).
+            for f_base, f_head in list(unresolved_by_range):
+                base_covered = sess_base == f_base or _is_ancestor(repo, sess_base, f_base)
+                head_covered = f_head == cand_sha or _is_ancestor(repo, f_head, cand_sha)
+                if base_covered and head_covered:
+                    unresolved_by_range.pop((f_base, f_head), None)
         else:
-            unresolved_by_sha[cand_sha] = {
+            unresolved_by_range[(sess_base, cand_sha)] = {
                 "session_id": str(row["session_id"]),
                 "prior_run_id": str(row["run_id"]),
+                "prior_base_sha": sess_base,
                 "prior_head_sha": cand_sha,
                 "prior_verifier_profile": vprof or None,
                 "prior_rejection_reason": rej or None,
             }
 
-    if not unresolved_by_sha:
+    if not unresolved_by_range:
         return None
-    return list(unresolved_by_sha.values())[-1]
+    return list(unresolved_by_range.values())[-1]
 
 
 def session_has_unresolved_review_failure(

@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import tomllib
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -520,6 +521,26 @@ def _unwrap_agy_json_output(raw_text: str) -> tuple[dict[str, object] | None, st
     return None, f"Missing AGY structured output (status={status!r}, denied_actions={denied!r})"
 
 
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,128}$")
+
+
+def _extract_agy_denied_conversation_id(raw_text: str) -> str | None:
+    """Return `conversation_id` when headless `agy` exited 0 with `denied_actions` and no verdict."""
+    block = extract_json_object(raw_text)
+    if block is None:
+        return None
+    try:
+        parsed = json.loads(block)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or not parsed.get("denied_actions"):
+        return None
+    cid = str(parsed.get("conversation_id") or "").strip()
+    if cid and _SAFE_CONV_ID_RE.fullmatch(cid):
+        return cid
+    return None
+
+
 class AgyEngine(ReviewEngine):
     """``agy --mode plan --sandbox --output-format json --print <prompt>`` read-only verifier engine."""
 
@@ -540,7 +561,8 @@ class AgyEngine(ReviewEngine):
         allowed_roots = {Path(inputs.repo_root).resolve(), *(Path(d).resolve() for d in inputs.extra_dirs)}
         diff_block = _render_agy_diff_context(inputs.mounted_candidates, allowed_roots=allowed_roots)
         base_prompt = ClaudeEngine._compose_prompt(inputs.focus_text + diff_block, inputs.schema_path)
-        full_prompt = base_prompt + _AGY_READONLY_GUARD
+        guard_top = _AGY_READONLY_GUARD.lstrip("- \n")
+        full_prompt = guard_top + "\n" + base_prompt + _AGY_READONLY_GUARD
         effort = self.reasoning_effort if self.reasoning_effort in ("low", "medium", "high") else "medium"
 
         inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
@@ -555,37 +577,42 @@ class AgyEngine(ReviewEngine):
             if prompt_file.parent not in extra_dirs:
                 extra_dirs.append(prompt_file.parent)
             cli_prompt = (
-                f"Read the complete review instructions and diff context from `{prompt_file}` using `read_file` "
-                "(do NOT invoke any shell/terminal/Bash commands), inspect the mounted read-only checkout files, "
+                f"{guard_top}\n"
+                f"Read the complete review instructions and pre-computed diff context from `{prompt_file}` using `read_file` "
+                "(NEVER invoke any shell/terminal/Bash `command` tool), inspect the mounted read-only checkout files "
+                "exclusively with `read_file` / `grep_search` / `find_by_name` / `list_dir`, "
                 "and output ONLY the final JSON verdict matching `--json-schema`."
             )
         else:
             cli_prompt = full_prompt
 
-        cmd: list[str] = [
-            str(inputs.portable_timeout),
-            str(inputs.timeout_sec),
-            self.agy_bin,
-            "--mode",
-            "plan",
-            "--sandbox",
-            "--disable-slash-commands",
-        ]
-        # Tiered AGY model IDs (e.g. `gemini-4-neon-high`, `claude-opus-5-5-high`) embed their
-        # effort level and fail with `rc=1: --model ... conflicts with --effort=...` if `--effort` is passed.
-        if not (self.model and _AGY_TIERED_MODEL_RE.search(self.model.strip())):
-            cmd += ["--effort", effort]
-        cmd += [
-            "--output-format",
-            "json",
-            "--json-schema",
-            str(inputs.schema_path),
-        ]
-        if self.model:
-            cmd += ["--model", self.model]
-        for extra_dir in extra_dirs:
-            cmd += ["--add-dir", str(extra_dir)]
-        cmd += ["--print", cli_prompt]
+        def _build_base_cmd(timeout_s: int) -> list[str]:
+            c: list[str] = [
+                str(inputs.portable_timeout),
+                str(max(1, int(timeout_s))),
+                self.agy_bin,
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--disable-slash-commands",
+            ]
+            # Tiered AGY model IDs (e.g. `gemini-4-neon-high`, `claude-opus-5-5-high`) embed their
+            # effort level and fail with `rc=1: --model ... conflicts with --effort=...` if `--effort` is passed.
+            if not (self.model and _AGY_TIERED_MODEL_RE.search(self.model.strip())):
+                c += ["--effort", effort]
+            c += [
+                "--output-format",
+                "json",
+                "--json-schema",
+                str(inputs.schema_path),
+            ]
+            if self.model:
+                c += ["--model", self.model]
+            for extra_dir in extra_dirs:
+                c += ["--add-dir", str(extra_dir)]
+            return c
+
+        cmd = [*_build_base_cmd(inputs.timeout_sec), "--print", cli_prompt]
 
         empirical_scratch = inputs.empirical_scratch.resolve() if inputs.empirical_scratch is not None else None
         run_env = _scrubbed_review_env(
@@ -594,6 +621,7 @@ class AgyEngine(ReviewEngine):
             readonly_runtime=inputs.readonly_runtime,
         )
 
+        t0 = time.monotonic()
         try:
             with inputs.events_out.open("wb") as ev:
                 ev.write(b"# agy --mode plan --print invocation\n")
@@ -610,15 +638,43 @@ class AgyEngine(ReviewEngine):
                 )
                 stdout_bytes = proc.stdout or b""
                 ev.write(stdout_bytes)
+
+            if proc.returncode != 0:
+                return proc.returncode
+
+            text = stdout_bytes.decode("utf-8", errors="replace")
+            unwrapped, err_detail = _unwrap_agy_json_output(text)
+            if unwrapped is None:
+                denied_cid = _extract_agy_denied_conversation_id(text)
+                rem_sec = int(inputs.timeout_sec - (time.monotonic() - t0))
+                if denied_cid and rem_sec >= 15:
+                    resume_prompt = (
+                        "Shell/Bash `command` execution is disabled in headless `--mode plan`. "
+                        "Do NOT call any `command`/Bash tool. Using ONLY `read_file`, `grep_search`, "
+                        "`find_by_name`, `list_dir`, and the pre-computed unified diff already provided, "
+                        "complete your review now and emit the structured JSON verdict matching `--json-schema`."
+                    )
+                    resume_cmd = [*_build_base_cmd(rem_sec), "--resume", denied_cid, "--print", resume_prompt]
+                    with inputs.events_out.open("ab") as ev:
+                        ev.write(f"\n# agy denied_actions recovery --resume {denied_cid}\n".encode("utf-8"))
+                        ev.flush()
+                        proc2 = subprocess.run(
+                            resume_cmd,
+                            cwd=str(inputs.repo_root),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=ev,
+                            env=run_env,
+                            check=False,
+                        )
+                        out2 = proc2.stdout or b""
+                        ev.write(out2)
+                    if proc2.returncode == 0:
+                        unwrapped, err_detail = _unwrap_agy_json_output(out2.decode("utf-8", errors="replace"))
         finally:
             if prompt_file is not None:
                 prompt_file.unlink(missing_ok=True)
 
-        if proc.returncode != 0:
-            return proc.returncode
-
-        text = stdout_bytes.decode("utf-8", errors="replace")
-        unwrapped, err_detail = _unwrap_agy_json_output(text)
         if unwrapped is None:
             with inputs.events_out.open("ab") as ev:
                 ev.write(f"\n# ERROR: {err_detail}\n".encode("utf-8"))
