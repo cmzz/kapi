@@ -752,9 +752,58 @@ def _executable_stamp(profile: ModelProfile) -> tuple[str, int, int]:
 
 
 def profile_fingerprint(profile: ModelProfile) -> str:
-    # Resolve paths and inputs, never API key values.
-    obj = {"profile": profile.to_dict(), "binary": _executable_stamp(profile)}
+    # Pin resolved executable path and profile config (exclude volatile st_size/st_mtime_ns so
+    # in-place CLI auto-updates do not brick active goals; _probe still uses full _executable_stamp).
+    obj = {"profile": profile.to_dict(), "binary": _executable_stamp(profile)[0]}
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+
+
+@lru_cache(maxsize=16)
+def _probe_claude_logged_in(stamp: tuple[str, int, int], config_dir: str) -> bool:
+    if not stamp[0]:
+        return False
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "USER", "LANG", "TMPDIR") if key in os.environ}
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    try:
+        proc = subprocess.run(
+            [stamp[0], "auth", "status"],
+            timeout=3,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    raw = (proc.stdout or "").strip()
+    if not raw.startswith("{"):
+        return True
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return True
+    if isinstance(data, dict) and data.get("loggedIn") is False:
+        return False
+    return True
+
+
+def is_claude_cli_logged_in(claude_bin: str | None = None) -> bool:
+    """Fast 0-token check returning False ONLY when `claude auth status` reports `loggedIn: false` and no API key is set."""
+    if (os.environ.get("ANTHROPIC_API_KEY") or "").strip():
+        return True
+    raw_bin = (claude_bin or "claude").strip()
+    resolved = raw_bin if ("/" in raw_bin and Path(raw_bin).is_file()) else shutil.which(raw_bin)
+    if not resolved:
+        return False
+    try:
+        st = Path(resolved).stat()
+        stamp = (os.path.abspath(resolved), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return False
+    return _probe_claude_logged_in(stamp, (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip())
 
 
 _HELP_REQUIRED = {

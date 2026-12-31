@@ -405,9 +405,107 @@ class ClaudeEngine(ReviewEngine):
 # Antigravity (agy) Read-Only Verifier Engine
 # ============================================================
 
+_AGY_READONLY_GUARD = (
+    "\n\n---\n\n"
+    "**【Antigravity (`agy --print`) Read-Only Headless Constraints — MANDATORY】**\n"
+    "You are running in non-interactive headless read-only `--mode plan --print` mode:\n"
+    "- Shell/terminal `command` (`Bash`) execution cannot prompt for approval in headless mode and WILL BE AUTO-DENIED.\n"
+    "- **NEVER** call any shell, terminal, or Bash command tool (`git`, `rg`, `pytest`, `python`, etc.).\n"
+    "- Inspect the mounted read-only checkout files exclusively using your built-in read-only file & search tools "
+    "(`read_file`, `grep_search`, `find_by_name`, `list_dir`) together with any unified diff context included below.\n"
+    "- Return your final structured verdict matching the JSON schema.\n"
+)
+
+_MOUNTED_REPO_BLOCK_RE = re.compile(
+    r"### Repo `[^`]+`\s*\n- Path: `([^`]+)`\s*\n- Base SHA: `([0-9a-fA-F]{7,40})`\s*\n- Candidate SHA: `([0-9a-fA-F]{7,40})`"
+)
+_AGY_TIERED_MODEL_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+
+
+def _render_agy_diff_context(focus_text: str, *, max_chars: int = 48_000) -> str:
+    """Pre-compute unified git diff context so headless `agy --mode plan` never needs shell `git diff`."""
+    matches = list(_MOUNTED_REPO_BLOCK_RE.finditer(focus_text or ""))
+    if not matches:
+        return ""
+    per_repo_budget = max(8_000, max_chars // max(1, len(matches)))
+    sections: list[str] = []
+    for m in matches:
+        checkout_path, base_sha, cand_sha = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+        if not checkout_path or base_sha == cand_sha or not Path(checkout_path).is_dir():
+            continue
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-C",
+                    checkout_path,
+                    "diff",
+                    "--no-ext-diff",
+                    "--unified=3",
+                    f"{base_sha}..{cand_sha}",
+                ],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            continue
+        diff_txt = proc.stdout
+        truncated_note = ""
+        if len(diff_txt) > per_repo_budget:
+            diff_txt = diff_txt[:per_repo_budget]
+            truncated_note = (
+                f"\n... [diff truncated at {per_repo_budget} chars; use `read_file` / `grep_search` on `{checkout_path}` for full file context]"
+            )
+        sections.append(
+            f"### Unified Diff (`{checkout_path}`, `{base_sha[:12]}..{cand_sha[:12]}`)\n"
+            f"```diff\n{diff_txt.rstrip()}{truncated_note}\n```"
+        )
+    if not sections:
+        return ""
+    return "\n\n## Pre-Computed Unified Diff (Read-Only Reference)\n\n" + "\n\n".join(sections)
+
+
+def _unwrap_agy_json_output(raw_text: str) -> tuple[dict[str, object] | None, str | None]:
+    """Unwrap `agy --output-format json` envelope (`structured_output` / `response`) or direct review JSON."""
+    block = extract_json_object(raw_text)
+    if block is None:
+        return None, "failed to extract JSON object from agy stdout"
+    try:
+        parsed = json.loads(block)
+    except json.JSONDecodeError as exc:
+        return None, f"json.loads failed on agy block: {exc}"
+    if not isinstance(parsed, dict):
+        return None, "agy JSON output is not an object"
+    if "verdict" in parsed:
+        return parsed, None
+    # Real `agy --output-format json --json-schema` envelope
+    structured = parsed.get("structured_output")
+    if isinstance(structured, dict):
+        return structured, None
+    resp_text = parsed.get("response")
+    if isinstance(resp_text, str) and resp_text.strip():
+        inner_block = extract_json_object(resp_text)
+        if inner_block is not None:
+            try:
+                inner_obj = json.loads(inner_block)
+                if isinstance(inner_obj, dict) and "verdict" in inner_obj:
+                    return inner_obj, None
+            except json.JSONDecodeError:
+                pass
+    denied = parsed.get("denied_actions")
+    status = parsed.get("status")
+    return None, f"Missing AGY structured output (status={status!r}, denied_actions={denied!r})"
+
 
 class AgyEngine(ReviewEngine):
-    """``agy --mode plan --sandbox --print`` read-only verifier engine (Google Gemini family)."""
+    """``agy --mode plan --sandbox --output-format json --print <prompt>`` read-only verifier engine."""
 
     name = "agy"
 
@@ -423,8 +521,30 @@ class AgyEngine(ReviewEngine):
         self.reasoning_effort = reasoning_effort
 
     def run(self, inputs: ReviewRunInputs) -> int:
-        prompt = ClaudeEngine._compose_prompt(inputs.focus_text, inputs.schema_path)
+        diff_block = _render_agy_diff_context(inputs.focus_text)
+        base_prompt = ClaudeEngine._compose_prompt(inputs.focus_text + diff_block, inputs.schema_path)
+        full_prompt = base_prompt + _AGY_READONLY_GUARD
         effort = self.reasoning_effort if self.reasoning_effort in ("low", "medium", "high") else "medium"
+
+        inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
+        inputs.events_out.parent.mkdir(parents=True, exist_ok=True)
+
+        extra_dirs = list(inputs.extra_dirs)
+        prompt_file: Path | None = None
+        if len(full_prompt.encode("utf-8", errors="replace")) > 96_000:
+            # Avoid Linux 128 KiB MAX_ARG_STRLEN E2BIG on large prompts by staging in review_out.parent
+            prompt_file = (inputs.review_out.parent / f"{inputs.review_out.stem}.agy-prompt.md").resolve()
+            prompt_file.write_text(full_prompt, encoding="utf-8")
+            if prompt_file.parent not in extra_dirs:
+                extra_dirs.append(prompt_file.parent)
+            cli_prompt = (
+                f"Read the complete review instructions and diff context from `{prompt_file}` using `read_file` "
+                "(do NOT invoke any shell/terminal/Bash commands), inspect the mounted read-only checkout files, "
+                "and output ONLY the final JSON verdict matching `--json-schema`."
+            )
+        else:
+            cli_prompt = full_prompt
+
         cmd: list[str] = [
             str(inputs.portable_timeout),
             str(inputs.timeout_sec),
@@ -433,21 +553,23 @@ class AgyEngine(ReviewEngine):
             "plan",
             "--sandbox",
             "--disable-slash-commands",
-            "--effort",
-            effort,
+        ]
+        # Tiered AGY model IDs (e.g. `gemini-4-neon-high`, `claude-opus-5-5-high`) embed their
+        # effort level and fail with `rc=1: --model ... conflicts with --effort=...` if `--effort` is passed.
+        if not (self.model and _AGY_TIERED_MODEL_RE.search(self.model.strip())):
+            cmd += ["--effort", effort]
+        cmd += [
             "--output-format",
-            "text",
+            "json",
             "--json-schema",
             str(inputs.schema_path),
         ]
         if self.model:
             cmd += ["--model", self.model]
-        for extra_dir in inputs.extra_dirs:
+        for extra_dir in extra_dirs:
             cmd += ["--add-dir", str(extra_dir)]
-        cmd.append("--print")
+        cmd += ["--print", cli_prompt]
 
-        inputs.review_out.parent.mkdir(parents=True, exist_ok=True)
-        inputs.events_out.parent.mkdir(parents=True, exist_ok=True)
         empirical_scratch = inputs.empirical_scratch.resolve() if inputs.empirical_scratch is not None else None
         run_env = _scrubbed_review_env(
             "agy",
@@ -455,39 +577,37 @@ class AgyEngine(ReviewEngine):
             readonly_runtime=inputs.readonly_runtime,
         )
 
-        with inputs.events_out.open("wb") as ev:
-            ev.write(b"# agy --mode plan --print invocation\n")
-            ev.write(("# cmd: " + " ".join(cmd) + "\n").encode("utf-8"))
-            ev.flush()
-            proc = subprocess.run(
-                cmd,
-                cwd=str(inputs.repo_root),
-                input=prompt.encode("utf-8"),
-                stdout=subprocess.PIPE,
-                stderr=ev,
-                env=run_env,
-                check=False,
-            )
-            stdout_bytes = proc.stdout or b""
-            ev.write(stdout_bytes)
+        try:
+            with inputs.events_out.open("wb") as ev:
+                ev.write(b"# agy --mode plan --print invocation\n")
+                ev.write(("# cmd: " + " ".join(cmd[:-1]) + " <prompt>\n").encode("utf-8"))
+                ev.flush()
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(inputs.repo_root),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=ev,
+                    env=run_env,
+                    check=False,
+                )
+                stdout_bytes = proc.stdout or b""
+                ev.write(stdout_bytes)
+        finally:
+            if prompt_file is not None:
+                prompt_file.unlink(missing_ok=True)
 
         if proc.returncode != 0:
             return proc.returncode
 
         text = stdout_bytes.decode("utf-8", errors="replace")
-        block = extract_json_object(text)
-        if block is None:
+        unwrapped, err_detail = _unwrap_agy_json_output(text)
+        if unwrapped is None:
             with inputs.events_out.open("ab") as ev:
-                ev.write(b"\n# ERROR: failed to extract JSON object from agy stdout\n")
-            return CLAUDE_JSON_EXTRACT_FAILED_RC
-        try:
-            parsed = json.loads(block)
-        except json.JSONDecodeError as exc:
-            with inputs.events_out.open("ab") as ev:
-                ev.write(f"\n# ERROR: json.loads failed on agy block: {exc}\n".encode("utf-8"))
+                ev.write(f"\n# ERROR: {err_detail}\n".encode("utf-8"))
             return CLAUDE_JSON_EXTRACT_FAILED_RC
         inputs.review_out.write_text(
-            json.dumps(parsed, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(unwrapped, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         return 0

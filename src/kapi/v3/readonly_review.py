@@ -712,7 +712,9 @@ def filter_readonly_findings(
     if escalation:
         return "reject", blocking, non_blocking, noise, escalation, "unanchored_critical_escalation"
     if raw_verdict == "reject":
-        if valid_rows > 0 and (deferred_remediation > 0 or len(noise) >= valid_rows):
+        if valid_rows > 0 and valid_rows == len(raw_findings) and (
+            deferred_remediation > 0 or (len(non_blocking) + len(noise)) >= valid_rows
+        ):
             return "approve", blocking, non_blocking, noise, escalation, None
         return "reject", blocking, non_blocking, noise, escalation, "readonly_review_rejected"
     return "approve", blocking, non_blocking, noise, escalation, None

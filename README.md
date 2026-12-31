@@ -10,7 +10,7 @@ Kapi is an open-source **zero-trust Meta-Harness & Verification Kernel** for AI 
 
 <p>
   <a href="https://github.com/cmzz/kapi/actions/workflows/ci.yml"><img src="https://github.com/cmzz/kapi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/cmzz/kapi/releases/tag/v3.6.2"><img src="https://img.shields.io/badge/version-3.6.2-2563eb" alt="Version"></a>
+  <a href="https://github.com/cmzz/kapi/releases/tag/v3.6.3"><img src="https://img.shields.io/badge/version-3.6.3-2563eb" alt="Version"></a>
   <a href="#whats-new-in-v30-the-zero-trust-verification--convergence-kernel"><img src="https://img.shields.io/badge/Verification-E0--E4%20Heterogeneous%20Panel-dc2626" alt="E0-E4 Panel"></a>
   <a href="#how-kapi-collaborates-with-claude-code-antigravity--codex"><img src="https://img.shields.io/badge/Native%20Clients-7%20First--Class-0ea5e9" alt="7 Native Clients"></a>
   <a href="#dual-mode-execution-host-native-ui--24x7-control-plane"><img src="https://img.shields.io/badge/Always--On-0%20external%20deps-0f766e" alt="0 External Deps"></a>
@@ -544,7 +544,7 @@ Instead of dumping prose lessons into prompts and hoping an LLM remembers them, 
 | Host plugins & durable goal playbook | [plugins/kapi/README.md](plugins/kapi/README.md) · [kapi-goal](plugins/kapi/commands/kapi-goal.md) |
 | Orca multi-harness runtime spec | [openspec/changes/orca-runtime/proposal.md](openspec/changes/orca-runtime/proposal.md) |
 | Collaboration probes (`solo/relay/swarm`) | [docs/collaboration.md](docs/collaboration.md) |
-| Releases and roadmap | [GitHub Releases (v3.6.2)](https://github.com/cmzz/kapi/releases/tag/v3.6.2) · [docs/roadmap.md](docs/roadmap.md) |
+| Releases and roadmap | [GitHub Releases (v3.6.3)](https://github.com/cmzz/kapi/releases/tag/v3.6.3) · [docs/roadmap.md](docs/roadmap.md) |
 
 ## Development
 

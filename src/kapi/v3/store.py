@@ -5735,6 +5735,43 @@ class KapiStore:
             END
             """
         )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_outbox_approval_supersede
+            AFTER UPDATE OF status ON human_approvals
+            WHEN OLD.status = 'pending' AND NEW.status != 'pending'
+            BEGIN
+                UPDATE notification_outbox
+                SET status = 'superseded',
+                    lease_token = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = COALESCE(NEW.decided_at, NEW.created_at)
+                WHERE approval_id = NEW.approval_id
+                  AND status = 'pending';
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_outbox_goal_phase_supersede
+            AFTER UPDATE OF phase ON goals
+            WHEN NEW.phase != OLD.phase
+             AND NEW.phase IN ('active', 'verified', 'aborted')
+            BEGIN
+                UPDATE notification_outbox
+                SET status = 'superseded',
+                    lease_token = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = NEW.updated_at
+                WHERE goal_id = NEW.goal_id
+                  AND status = 'pending'
+                  AND (
+                      event_kind IN ('goal.needs_human', 'goal.paused_budget', 'goal.blocked', 'goal.awaiting_coordinator')
+                      OR (NEW.phase IN ('verified', 'aborted') AND event_kind = 'approval.pending')
+                  );
+            END
+            """
+        )
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version == policy.WRITER_VERSION:
             check = _legacy.SQL_WRITER_FN
@@ -5752,6 +5789,36 @@ class KapiStore:
                         BEFORE {op} ON {tbl} WHEN {check}() != {version}
                         BEGIN SELECT RAISE(ABORT,'requires Kapi writer {version}'); END"""
                 )
+        # Reconcile any pre-existing orphaned pending notifications on DB open/migration.
+        conn.execute(
+            """
+            UPDATE notification_outbox
+            SET status = 'superseded',
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                updated_at = COALESCE(
+                    (SELECT ha.decided_at FROM human_approvals ha WHERE ha.approval_id = notification_outbox.approval_id),
+                    updated_at
+                )
+            WHERE status = 'pending'
+              AND (
+                  (approval_id IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM human_approvals ha
+                      WHERE ha.approval_id = notification_outbox.approval_id AND ha.status != 'pending'
+                  ))
+                  OR (event_kind IN ('goal.needs_human', 'goal.paused_budget', 'goal.blocked', 'goal.awaiting_coordinator')
+                      AND EXISTS (
+                          SELECT 1 FROM goals g
+                          WHERE g.goal_id = notification_outbox.goal_id AND g.phase IN ('active', 'verified', 'aborted')
+                      ))
+                  OR (event_kind = 'approval.pending'
+                      AND EXISTS (
+                          SELECT 1 FROM goals g
+                          WHERE g.goal_id = notification_outbox.goal_id AND g.phase IN ('verified', 'aborted')
+                      ))
+              )
+            """
+        )
 
     def claim_due_notifications(
         self,

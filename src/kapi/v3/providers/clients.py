@@ -178,10 +178,16 @@ class AntigravityWorker(_BaseCliNativeWorker):
 
     def _common_flags(self, req: NativeRunRequest) -> list[str]:
         cmd = [self.binary, "--mode", "auto", "--sandbox", "--output-format", "stream-json"]
+        model_tier = ""
         if req.model:
             cmd += ["--model", req.model]
+            m_low = req.model.strip().lower()
+            for suffix in ("none", "low", "medium", "high", "xhigh", "max"):
+                if m_low.endswith(f"-{suffix}"):
+                    model_tier = suffix
+                    break
         eff = _normalize_effort(req.effort)
-        if eff:
+        if eff and (not model_tier or eff == model_tier):
             cmd += ["--effort", eff]
         if req.json_schema is not None:
             cmd += ["--json-schema", json.dumps(req.json_schema, separators=(",", ":"))]

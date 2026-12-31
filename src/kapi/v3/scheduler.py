@@ -923,6 +923,7 @@ def run_async_scheduler_loop(
     inflight_futures: dict[str, Future] = {}
     future_meta: dict[str, dict[str, Any]] = {}
     goal_cooldown_until: dict[str, float] = {}
+    terminal_goal_block: dict[str, Any] | None = None
     ticks = 0
     rr_cursor = 0
 
@@ -960,6 +961,7 @@ def run_async_scheduler_loop(
 
     def _reap_completed() -> tuple[int, bool, bool]:
         """Collect all finished futures. Returns (reaped_count, made_progress, has_retry)."""
+        nonlocal terminal_goal_block
         reaped = 0
         made_progress = False
         has_retry = False
@@ -998,10 +1000,16 @@ def run_async_scheduler_loop(
             if act in _PROGRESS_ACTIONS:
                 made_progress = True
                 goal_cooldown_until.pop(gid_m, None)
+                if goal_id is not None and gid_m == goal_id:
+                    terminal_goal_block = None
             elif act in _RETRY_ACTIONS:
                 has_retry = True
                 goal_cooldown_until.pop(gid_m, None)
+                if goal_id is not None and gid_m == goal_id:
+                    terminal_goal_block = None
             else:
+                if goal_id is not None and gid_m == goal_id and act in _daemon._TERMINAL_TICK_BLOCK_ACTIONS:
+                    terminal_goal_block = res
                 # Idle / blocked / non-progress tick -> back off this goal for poll_sec without blocking siblings.
                 if gid_m:
                     goal_cooldown_until[gid_m] = time.monotonic() + eff_poll_sec
@@ -1080,6 +1088,24 @@ def run_async_scheduler_loop(
                             "phase": cur_goal["phase"],
                             "blocked": True,
                             "blocked_code": cur_goal.get("blocked_code"),
+                            "exit_code": 3,
+                            "ticks": ticks,
+                            "results": list(results),
+                        }
+                        break
+                    if exit_on_block and terminal_goal_block is not None:
+                        blocked_code = str(
+                            terminal_goal_block.get("error")
+                            or terminal_goal_block.get("reason")
+                            or terminal_goal_block.get("action")
+                            or "config_error"
+                        )
+                        blocked_result = {
+                            "ok": False,
+                            "goal_id": goal_id,
+                            "phase": cur_goal["phase"],
+                            "blocked": True,
+                            "blocked_code": blocked_code,
                             "exit_code": 3,
                             "ticks": ticks,
                             "results": list(results),

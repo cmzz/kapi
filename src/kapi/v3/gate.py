@@ -286,6 +286,7 @@ def run_gate(
     gate_db_path: Path | None = None,
     record_session: bool = True,
     session_repo_root: Path | None = None,
+    allow_unreviewed: bool = False,
 ) -> dict[str, Any]:
     """Execute one-shot zero-trust verification on committed HEAD (or ephemeral --preflight snapshot)."""
     t0 = time.monotonic()
@@ -1264,6 +1265,23 @@ def run_gate(
                     mutation_res["ratchet_hardening_candidates"] = _mutation_mod.draft_ratchet_candidates_from_mutants(mutation_res)
 
             is_advisory = bool(preflight or review_only)
+            prior_review_fail: dict[str, Any] | None = None
+            if (
+                passed
+                and not is_advisory
+                and ver_prof is None
+                and record_session
+                and not allow_unreviewed
+            ):
+                prior_review_fail = _gate_session.session_has_unresolved_review_failure(
+                    repo_root=sess_repo,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    db_path=gate_db_path,
+                )
+                if prior_review_fail is not None:
+                    passed = False
+                    rej_reason = "review_required_after_prior_review_failure"
             verify_src = (
                 "review-only"
                 if review_only
@@ -1344,6 +1362,7 @@ def run_gate(
                 "checks": checks_summary,
                 "deps": oracle_res.get("deps"),
                 "review": review_out,
+                **({"prior_review_failure": prior_review_fail} if prior_review_fail is not None else {}),
                 **({"test_adjudication": test_adjudication} if test_adjudication else {}),
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             }
@@ -1388,11 +1407,21 @@ def run_gate(
                             if result.get("rejection_reason")
                             else None
                         )
+                        canon_proj_name = sess_repo.name
+                        try:
+                            from . import lifecycle as _lc_tel
+
+                            topo_tel = _lc_tel._resolve_repo_topology(sess_repo)
+                            mw = topo_tel.get("main_wt")
+                            if isinstance(mw, Path) and mw.name:
+                                canon_proj_name = mw.name
+                        except Exception:
+                            pass
                         _telemetry.emit_event(
                             {
                                 "kind": "gate.run",
-                                "proj_key": sess_repo.name,
-                                "canonical_proj_key": sess_repo.name,
+                                "proj_key": canon_proj_name,
+                                "canonical_proj_key": canon_proj_name,
                                 "session_id": result.get("session_id"),
                                 "run_id": result.get("run_id"),
                                 "passed": bool(passed),

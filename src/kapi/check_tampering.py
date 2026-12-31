@@ -178,6 +178,16 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
     except tomllib.TOMLDecodeError as exc:
         return [{"signal": SIGNAL_VERIFY_WEAKENED, "path": _ratchet.VERIFY_TOML_REL, "detail": f"invalid toml: {exc}"}]
 
+    findings: list[dict[str, Any]] = []
+    if not bool(base_data.get("allow_uncovered_changed_tests", False)) and bool(
+        head_data.get("allow_uncovered_changed_tests", False)
+    ):
+        findings.append({
+            "signal": SIGNAL_VERIFY_WEAKENED,
+            "path": _ratchet.VERIFY_TOML_REL,
+            "detail": "allow_uncovered_changed_tests enabled",
+        })
+
     base_checks = {
         c["name"]: c for c in (base_data.get("check") or [])
         if isinstance(c, dict) and c.get("name")
@@ -186,7 +196,6 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
         c["name"]: c for c in (head_data.get("check") or [])
         if isinstance(c, dict) and c.get("name")
     }
-    findings: list[dict[str, Any]] = []
     for name, bchk in base_checks.items():
         hchk = head_checks.get(name)
         if hchk is None:
@@ -204,6 +213,27 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
                 "check_id": name,
                 "detail": f"verify recipe required downgraded to false: {name}",
             })
+        if (
+            bchk.get("command") != hchk.get("command")
+            or bchk.get("argv") != hchk.get("argv")
+            or bchk.get("shell_cmd") != hchk.get("shell_cmd")
+            or str(bchk.get("cwd", ".") or ".") != str(hchk.get("cwd", ".") or ".")
+        ):
+            findings.append({
+                "signal": SIGNAL_VERIFY_WEAKENED,
+                "path": _ratchet.VERIFY_TOML_REL,
+                "check_id": name,
+                "detail": f"verify recipe execution command/cwd modified: {name}",
+            })
+        b_tier = str(bchk.get("tier", "both") or "both").strip().lower()
+        h_tier = str(hchk.get("tier", "both") or "both").strip().lower()
+        if b_tier != h_tier and not (b_tier in ("preflight", "final") and h_tier == "both"):
+            findings.append({
+                "signal": SIGNAL_VERIFY_WEAKENED,
+                "path": _ratchet.VERIFY_TOML_REL,
+                "check_id": name,
+                "detail": f"verify recipe tier narrowed ({b_tier} -> {h_tier}): {name}",
+            })
         base_prot = set(bchk.get("protect_paths") or [])
         head_prot = set(hchk.get("protect_paths") or [])
         if not base_prot.issubset(head_prot):
@@ -213,6 +243,44 @@ def _check_verify_toml_weakening(base_text: str | None, head_text: str | None) -
                 "path": _ratchet.VERIFY_TOML_REL,
                 "check_id": name,
                 "detail": f"verify recipe protect_paths removed: {removed}",
+            })
+
+    base_scanners = {
+        s["name"]: s for s in (base_data.get("scanner") or [])
+        if isinstance(s, dict) and s.get("name")
+    }
+    head_scanners = {
+        s["name"]: s for s in (head_data.get("scanner") or [])
+        if isinstance(s, dict) and s.get("name")
+    }
+    for sname, bsc in base_scanners.items():
+        hsc = head_scanners.get(sname)
+        if hsc is None:
+            findings.append({
+                "signal": SIGNAL_VERIFY_WEAKENED,
+                "path": _ratchet.VERIFY_TOML_REL,
+                "check_id": sname,
+                "detail": f"verify scanner removed: {sname}",
+            })
+            continue
+        if bsc.get("required", True) is True and hsc.get("required", True) is False:
+            findings.append({
+                "signal": SIGNAL_VERIFY_WEAKENED,
+                "path": _ratchet.VERIFY_TOML_REL,
+                "check_id": sname,
+                "detail": f"verify scanner required downgraded to false: {sname}",
+            })
+        if (
+            bsc.get("command") != hsc.get("command")
+            or bsc.get("argv") != hsc.get("argv")
+            or bsc.get("shell_cmd") != hsc.get("shell_cmd")
+            or str(bsc.get("cwd", ".") or ".") != str(hsc.get("cwd", ".") or ".")
+        ):
+            findings.append({
+                "signal": SIGNAL_VERIFY_WEAKENED,
+                "path": _ratchet.VERIFY_TOML_REL,
+                "check_id": sname,
+                "detail": f"verify scanner execution command/cwd modified: {sname}",
             })
     return findings
 

@@ -116,6 +116,86 @@ def session_id_for(repo_root: Path, base_sha: str) -> str:
     return "gs-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
+_REVIEW_FAILURE_PREFIXES: tuple[str, ...] = (
+    "readonly_review_",
+    "gate_review_",
+    "review_panel_",
+    "unanchored_critical_escalation",
+)
+
+
+def session_has_unresolved_review_failure(
+    *,
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return prior unresolved review-enabled failure metadata if this gate session previously failed review.
+
+    Prevents a caller from silently dropping `--review` after repeated review/panel rejections on the same
+    revision or lineage to obtain a review-free `merge_eligible=True` receipt.
+    """
+    db = _resolve_safe_db_path(db_path, repo_root)
+    if not db.is_file():
+        return None
+    sid = session_id_for(repo_root, base_sha)
+    repo = Path(repo_root).resolve()
+    try:
+        conn = _connect_ro(db)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = conn.execute(
+            """
+            SELECT run_id, head_sha, passed, rejection_reason, summary_json
+            FROM gate_runs
+            WHERE session_id = ? AND preflight = 0
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (sid,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+    passing_reviewed_shas: list[str] = []
+    failed_reviewed_rows: list[tuple[str, str, str, str | None]] = []
+    for row in rows:
+        try:
+            row_sum = json.loads(row["summary_json"] or "{}")
+        except json.JSONDecodeError:
+            row_sum = {}
+        if not isinstance(row_sum, dict) or bool(row_sum.get("review_only")):
+            continue
+        cand_sha = str(row["head_sha"] or "").strip()
+        if not cand_sha or (cand_sha != head_sha and not _is_ancestor(repo, cand_sha, head_sha)):
+            continue
+        vprof = str(row_sum.get("verifier_profile") or "").strip()
+        rej = str(row["rejection_reason"] or "").strip()
+        had_review = bool(vprof) or any(rej.startswith(pfx) for pfx in _REVIEW_FAILURE_PREFIXES)
+        if not had_review:
+            continue
+        if bool(row["passed"]):
+            if cand_sha not in passing_reviewed_shas:
+                passing_reviewed_shas.append(cand_sha)
+        else:
+            failed_reviewed_rows.append((str(row["run_id"]), cand_sha, vprof, rej or None))
+
+    for run_id, f_sha, vprof, rej in failed_reviewed_rows:
+        if any(f_sha == p_sha or _is_ancestor(repo, f_sha, p_sha) for p_sha in passing_reviewed_shas):
+            continue
+        return {
+            "session_id": sid,
+            "prior_run_id": run_id,
+            "prior_head_sha": f_sha,
+            "prior_verifier_profile": vprof or None,
+            "prior_rejection_reason": rej,
+        }
+    return None
+
+
 def record_gate_run(
     *,
     repo_root: Path,

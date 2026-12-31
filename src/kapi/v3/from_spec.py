@@ -592,29 +592,57 @@ def _effective_profiles(
     generator: str | None,
     verifier: str | None,
     execution_runtime: str,
+    caller_host: str | None = None,
 ) -> tuple[str, str, dict[str, router.ModelProfile]]:
     profiles = router.load_goal_profiles(repo_root)
     if generator and verifier:
         return (router.resolve_profile(generator, profiles).name, router.resolve_profile(verifier, profiles).name, profiles)
-    has_claude = bool(shutil.which("claude"))
-    has_codex = bool(shutil.which("codex"))
+    claude_bin = (profiles["claude"].cli_bin if "claude" in profiles else None) or "claude"
+    codex_bin = (profiles["codex"].cli_bin if "codex" in profiles else None) or "codex"
+    agy_bin = (profiles["agy"].cli_bin if "agy" in profiles else None) or "agy"
+    has_claude = bool(shutil.which(claude_bin))
+    claude_ready = bool(has_claude and "claude" in profiles and router.is_claude_cli_logged_in(claude_bin))
+    has_codex = bool(shutil.which(codex_bin))
+    has_agy = bool("agy" in profiles and shutil.which(agy_bin))
 
     if generator:
         gen = router.resolve_profile(generator, profiles).name
     elif execution_runtime == "orca":
-        gen = "claude" if (has_claude and "claude" in profiles) else ("codex" if "codex" in profiles else "claude")
+        if claude_ready:
+            gen = "claude"
+        elif has_agy:
+            gen = "agy"
+        else:
+            gen = "claude" if (has_claude and "claude" in profiles) else ("codex" if "codex" in profiles else "claude")
     else:
-        gen = "claude" if (has_claude and "claude" in profiles) else "deepseek"
+        if caller_host == "agy" and has_agy:
+            gen = "agy"
+        elif claude_ready:
+            gen = "claude"
+        elif has_agy:
+            gen = "agy"
+        else:
+            gen = "claude" if (has_claude and "claude" in profiles) else "deepseek"
 
     if verifier:
         ver = router.resolve_profile(verifier, profiles).name
     else:
-        ver = "codex" if (has_codex and "codex" in profiles) else ("claude" if "claude" in profiles else "codex")
+        if has_codex and "codex" in profiles:
+            ver = "codex"
+        elif claude_ready:
+            ver = "claude"
+        elif has_agy:
+            ver = "agy"
+        else:
+            ver = "claude" if "claude" in profiles else "codex"
 
     gen_p = router.resolve_profile(gen, profiles)
     ver_p = router.resolve_profile(ver, profiles)
     if router.identities_conflict(router.canonical_profile_identity(gen_p), ver_p):
-        ver = "claude" if router.infer_underlying_vendor(gen_p) == "openai" else "codex"
+        if router.infer_underlying_vendor(gen_p) == "openai":
+            ver = "agy" if (has_agy and not claude_ready) else "claude"
+        else:
+            ver = "codex"
     return gen, ver, profiles
 
 
@@ -794,9 +822,15 @@ def launch_from_spec(
         env_probe = host.detect_environment()
         eff_rt, runtime_resolution = _lease_policy.resolve_runtime_with_reason(execution_runtime, env_probe)
         eff_conc = max_concurrency if max_concurrency is not None else 4
-        eff_gen, eff_ver, profiles = _effective_profiles(inspect_root, generator=generator, verifier=verifier, execution_runtime=eff_rt)
-        roles, readiness = host.routing(eff_gen, eff_ver, None, store_review_mode, budget_policy, profiles, execution_runtime=eff_rt, coverage_mode="command_gate")
         resolved_caller = host.resolve_caller_host(caller_host)
+        eff_gen, eff_ver, profiles = _effective_profiles(
+            inspect_root,
+            generator=generator,
+            verifier=verifier,
+            execution_runtime=eff_rt,
+            caller_host=resolved_caller,
+        )
+        roles, readiness = host.routing(eff_gen, eff_ver, None, store_review_mode, budget_policy, profiles, execution_runtime=eff_rt, coverage_mode="command_gate")
         policy = {
             "title": change,
             "objective": f"Implement and verify OpenSpec change `{change}`",

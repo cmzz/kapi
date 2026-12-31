@@ -73,8 +73,14 @@ def _is_profile_runnable(profile: _router.ModelProfile, which_fn: Callable[[str]
     if not raw_bin:
         return False
     if "/" in raw_bin:
-        return Path(raw_bin).is_file()
-    return which_fn(raw_bin) is not None
+        resolved = raw_bin if Path(raw_bin).is_file() else None
+    else:
+        resolved = which_fn(raw_bin)
+    if resolved is None:
+        return False
+    if which_fn is shutil.which and Path(resolved).name == "claude":
+        return _router.is_claude_cli_logged_in(resolved)
+    return True
 
 
 def select_panel_verifiers(

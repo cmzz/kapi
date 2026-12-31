@@ -338,6 +338,19 @@ def _js_title_tokens(title: str) -> set[str]:
     }
 
 
+_JS_BODY_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_JS_BODY_STOPWORDS = frozenset({
+    "const", "let", "var", "async", "await", "function", "return",
+    "expect", "assert", "tobe", "toequal", "tostrictequal", "tobedefined",
+    "tobenull", "tobetruthy", "tobefalsy", "tocontain", "tomatch",
+    "tomatchobject", "tohavebeen", "tohavebeencalled", "tohavebeencalledwith",
+    "tohavelength", "tohaveproperty", "tothrow", "resolves", "rejects",
+    "true", "false", "null", "undefined", "new", "for", "while", "this",
+    "from", "import", "export", "typeof", "instanceof", "void", "delete",
+    "string", "number", "boolean", "object", "record", "promise",
+})
+
+
 def _js_body_assert_counts(body: str | None) -> tuple[int, int] | None:
     if body is None:
         return None
@@ -345,6 +358,17 @@ def _js_body_assert_counts(body: str | None) -> tuple[int, int] | None:
     total = len(_JS_ASSERT_RE.findall(code_only))
     triv = len(_JS_TRIVIAL_ASSERT_RE.findall(code_only))
     return (max(0, total - triv), triv)
+
+
+def _js_body_domain_tokens(body: str | None) -> set[str]:
+    if not body:
+        return set()
+    no_comments = _strip_js_comments(body, blank_strings=False)
+    return {
+        tok.lower()
+        for tok in _JS_BODY_TOKEN_RE.findall(no_comments)
+        if tok.lower() not in _JS_BODY_STOPWORDS
+    }
 
 
 def _match_js_title_refinements(
@@ -358,6 +382,7 @@ def _match_js_title_refinements(
     """
     if not vanished or not added:
         return set()
+    added_body_tokens = [_js_body_domain_tokens(a_body) for _at_str, a_body in added]
     scored: list[tuple[float, int, int]] = []
     for vi, (vt_str, v_body) in enumerate(vanished):
         v_counts = _js_body_assert_counts(v_body)
@@ -368,6 +393,7 @@ def _match_js_title_refinements(
         v_pol = vt & _JS_POLARITY_TOKENS
         if len(vt) < 2:
             continue
+        v_body_toks = _js_body_domain_tokens(v_body)
         for ai, (at_str, a_body) in enumerate(added):
             a_counts = _js_body_assert_counts(a_body)
             if a_counts is None:
@@ -389,6 +415,11 @@ def _match_js_title_refinements(
             jaccard = len(inter) / len(vt | at)
             if overlap >= 0.5 and jaccard >= 0.35:
                 scored.append((jaccard, vi, ai))
+            elif overlap >= 0.33 and len(v_body_toks) >= 6:
+                a_body_toks = added_body_tokens[ai]
+                body_retention = len(v_body_toks & a_body_toks) / len(v_body_toks)
+                if body_retention >= 0.60:
+                    scored.append((0.5 * overlap + 0.5 * body_retention, vi, ai))
     scored.sort(key=lambda x: (-x[0], x[1], x[2]))
     matched_vi: set[int] = set()
     used_ai: set[int] = set()

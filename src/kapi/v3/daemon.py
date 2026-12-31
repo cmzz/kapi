@@ -34,6 +34,9 @@ from typing import Any, Callable, Iterator, NamedTuple
 _GOAL_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _GOAL_THREAD_LOCKS_GUARD = threading.Lock()
 _MEM_PENDING_VIOLATIONS: dict[tuple[int, str], list[dict[str, Any]]] = {}
+_TERMINAL_TICK_BLOCK_ACTIONS: frozenset[str] = frozenset(
+    {"config_error", "provider_not_ready", "isolated_worktree_required", "handoff_required"}
+)
 
 
 def _finite_nonneg_usd(val: Any, fallback: float) -> float:
@@ -656,7 +659,7 @@ def _cleanup_worktree(
                     p_res.rmdir()
         except OSError:
             pass
-    if attempt_branch and attempt_branch.startswith("kapi-v3/"):
+    if attempt_branch and attempt_branch.startswith("kapi-v3-att/"):
         _git(["branch", "-D", attempt_branch], repo_root)
 
 
@@ -2261,6 +2264,25 @@ def _build_worker_prompt(
                 for ef in (rev_proj.get("escalation_findings") or [])[:4]:
                     loc = f"{ef.get('file') or '?'}:{ef.get('line') or '?'}"
                     lines.append(f"  - Escalation `{loc}`: {ef.get('issue', '')}")
+            raw_rec = att.get("oracle_receipt")
+            if raw_rec is None and isinstance(att.get("oracle_receipt_json"), str) and att["oracle_receipt_json"].strip():
+                try:
+                    raw_rec = json.loads(att["oracle_receipt_json"])
+                except json.JSONDecodeError:
+                    raw_rec = None
+            tamper_cands = (raw_rec.get("test_tampering_candidates") if isinstance(raw_rec, dict) else None) or []
+            if reason == "test_tampering_detected" or tamper_cands:
+                for tc in tamper_cands[:5]:
+                    if isinstance(tc, dict):
+                        t_path = tc.get("path") or "?"
+                        t_id = tc.get("qualified_id") or tc.get("detail") or ""
+                        t_sigs = ", ".join(str(s) for s in (tc.get("signals") or []))
+                        lines.append(f"  - Test-Tampering Candidate `{t_path}` ({t_sigs or 'flagged'}): {t_id}")
+                lines.append(
+                    "  - Actionable Fix: Restore original baseline test names and assertion strength, OR if legitimately "
+                    "consolidating/renaming tests while preserving full coverage, include a `Kapi-Test-Refactor: <reason>` "
+                    "trailer in your commit message for cross-vendor Verifier adjudication."
+                )
 
     if falsified_routes:
         lines.append("")
@@ -5102,6 +5124,7 @@ def run_daemon(
 
         made_progress = False
         has_pending_retry = False
+        terminal_block_seen = False
         for gid in target_ids:
             try:
                 res = run_tick(
@@ -5123,6 +5146,8 @@ def run_daemon(
                 made_progress = True
             elif act in ("verification_deferred", "branch_reconcile_retry", "git_lookup_retry"):
                 has_pending_retry = True
+            elif goal_id and act in _TERMINAL_TICK_BLOCK_ACTIONS:
+                terminal_block_seen = True
 
         _pump_notifications_and_heartbeat()
         if goal_id and (max_ticks is None or exit_on_block):
@@ -5131,6 +5156,8 @@ def run_daemon(
             except NotFoundError:
                 break
             if max_ticks is None and cur_goal["phase"] in ("verified", "aborted"):
+                break
+            if exit_on_block and terminal_block_seen:
                 break
             if (
                 exit_on_block

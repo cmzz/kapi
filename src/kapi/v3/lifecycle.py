@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -208,7 +209,23 @@ def _branch_behind_ahead(repo: Path, base_branch: str, remote: str = "origin") -
     }
 
 
-_EPHEMERAL_IGNORED_NAMES = frozenset({".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+_EPHEMERAL_IGNORED_NAMES = frozenset({
+    ".DS_Store",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "node_modules",
+    ".pnpm-store",
+    ".turbo",
+    ".parcel-cache",
+    ".vite",
+    ".code-review-graph",
+    ".coverage",
+    "htmlcov",
+    ".tox",
+    ".nox",
+})
 _IN_PROGRESS_GIT_SENTINELS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "SQUASH_MSG")
 
 
@@ -219,25 +236,63 @@ def _worktree_dirty_files(wt_path: Path) -> list[str]:
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
+def _iter_worktree_ignored_relpaths(wt_path: Path) -> tuple[bool, list[str]]:
+    """Return `(ok, ignored_relpaths)` from NUL-delimited `git status --ignored=matching`."""
+    proc = _git(wt_path, ["status", "--porcelain=v1", "-z", "--ignored=matching"], read_only=True)
+    if proc.returncode != 0:
+        return False, []
+    rels: list[str] = []
+    for entry in (proc.stdout or "").split("\0"):
+        if not entry.startswith("!! "):
+            continue
+        rel = entry[3:].rstrip("/")
+        if rel:
+            rels.append(rel)
+    return True, rels
+
+
+def _is_ephemeral_ignored_relpath(rel: str) -> bool:
+    parts = Path(rel).parts
+    return bool(parts) and any(p in _EPHEMERAL_IGNORED_NAMES for p in parts)
+
+
 def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
-    """List ignored files/directories in `wt_path` excluding harmless cache/OS artifacts."""
-    rc, out, _ = _git_out(wt_path, ["status", "--porcelain=v1", "--ignored=traditional"], read_only=True)
-    if rc != 0:
+    """List ignored files/directories in `wt_path` excluding harmless cache/OS/dependency artifacts."""
+    ok, rels = _iter_worktree_ignored_relpaths(wt_path)
+    if not ok:
         return [f"<ignored_status_error:{wt_path}>"]
-    found: list[str] = []
-    for ln in out.splitlines():
-        if not ln.startswith("!! "):
+    return [rel for rel in rels if not _is_ephemeral_ignored_relpath(rel)]
+
+
+def _purge_ephemeral_ignored_entries(wt_path: Path) -> None:
+    """Safely remove verified ephemeral ignored cache/dependency entries inside `wt_path` without following symlinks."""
+    wt_resolved = wt_path.resolve()
+    ok, rels = _iter_worktree_ignored_relpaths(wt_resolved)
+    if not ok:
+        return
+    for rel in rels:
+        if not _is_ephemeral_ignored_relpath(rel):
             continue
-        rel = ln[3:].strip().rstrip("/")
-        if not rel:
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
             continue
-        parts = Path(rel).parts
-        if parts and all(p in _EPHEMERAL_IGNORED_NAMES for p in parts):
+        cand = wt_resolved / rel_path
+        try:
+            if not cand.parent.resolve().is_relative_to(wt_resolved):
+                continue
+            if cand.is_symlink() or cand.is_file():
+                cand.unlink(missing_ok=True)
+            elif cand.is_dir():
+                shutil.rmtree(cand)
+            parent = cand.parent
+            while parent != wt_resolved and parent.is_relative_to(wt_resolved):
+                try:
+                    parent.rmdir()  # OS-atomic: succeeds ONLY if directory is 100% empty
+                except OSError:
+                    break
+                parent = parent.parent
+        except OSError:
             continue
-        if parts and parts[-1] in _EPHEMERAL_IGNORED_NAMES and len(parts) == 1:
-            continue
-        found.append(rel)
-    return found
 
 
 def _worktree_in_progress_ops(wt_path: Path) -> list[str]:
@@ -1187,6 +1242,8 @@ def land_branch(
                 f"worktree_remove_skipped_ignored_files:{', '.join(ignored_user[:8])}"
             )
         else:
+            if target_wt.is_dir():
+                _purge_ephemeral_ignored_entries(target_wt)
             try:
                 cur_cwd = Path.cwd().resolve()
                 if cur_cwd == target_wt or cur_cwd.is_relative_to(target_wt):
@@ -1236,6 +1293,7 @@ def land_branch(
             "branch_deleted": branch_deleted,
             "pushed": pushed,
             "gate_verified": bool(gate_receipt),
+            **({"cleanup_warnings": cleanup_warnings[:8]} if cleanup_warnings else {}),
         },
         gate_db_path=gate_db_path,
     )

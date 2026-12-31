@@ -681,6 +681,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_gate.add_argument("--author-vendor", default=None, help="Author vendor name (enforces cross-vendor orthogonality when --review is enabled)")
     p_gate.add_argument("--protected-path", action="append", default=[], help="Extra protected path(s) that must not be modified in base..HEAD")
     p_gate.add_argument("--allow-kapi-source-edits", action="store_true", help="Allow edits to src/kapi/**")
+    p_gate.add_argument("--allow-unreviewed", action="store_true", help="Explicitly waive independent review even after a prior review failure in the same gate session")
     p_gate.set_defaults(handler=cmd_gate, _cmd_path="gate")
 
     # ===== converge (Explicit Bounded Verify -> Fix -> Re-Verify Loop, v3.0.0 → v3.1.0) =====
@@ -1700,6 +1701,7 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
             cur = store.get_goal(args.goal_id)
         except NotFoundError:
             cur = None
+        last_tick_block = results[-1] if (results and results[-1].get("action") in _daemon._TERMINAL_TICK_BLOCK_ACTIONS) else None
         if (cur is not None and cur["phase"] in ("needs_human", "paused", "paused_budget", "blocked") and not cur.get("wake_at")):
             _io.emit({
                 "ok": False,
@@ -1709,6 +1711,20 @@ def cmd_daemon_run(args: argparse.Namespace) -> None:
                 "blocked_code": cur.get("blocked_code"),
                 "blocked_message": cur.get("blocked_message"),
                 "pending_approvals": store.list_approvals(args.goal_id, status="pending"),
+                "failure_count": failures,
+                "ticks": results,
+            })
+            raise SystemExit(3)
+        if last_tick_block is not None:
+            bcode = str(last_tick_block.get("error") or last_tick_block.get("reason") or last_tick_block.get("action"))
+            _io.emit({
+                "ok": False,
+                "exit_reason": "blocked",
+                "goal_id": args.goal_id,
+                "phase": cur["phase"] if cur is not None else "unknown",
+                "blocked_code": bcode,
+                "blocked_message": bcode,
+                "pending_approvals": store.list_approvals(args.goal_id, status="pending") if cur is not None else [],
                 "failure_count": failures,
                 "ticks": results,
             })
@@ -2199,6 +2215,7 @@ def cmd_gate(args: argparse.Namespace) -> None:
             secret_scan=not bool(getattr(args, "no_secret_scan", False)),
             mutate_mode=str(getattr(args, "mutate_mode", "off") or "off"),
             mutant_budget=int(getattr(args, "mutant_budget", 12) or 12),
+            allow_unreviewed=bool(getattr(args, "allow_unreviewed", False)),
         )
         if str(getattr(args, "output_format", "json") or "json") == "markdown":
             print(_gate_format.format_gate_markdown(res), end="")
