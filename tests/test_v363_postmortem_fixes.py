@@ -611,15 +611,44 @@ def test_verify_toml_check_tampering_blocks_command_weakening_and_allows_monoton
     cands_dis = _check_tampering.detect_weakening(repo, base_sha, "HEAD")
     assert any("scanner disabled" in c["detail"] for c in cands_dis)
 
-    # 4. Monotonically promoting `tier = "stage" -> "both"` and adding a new check MUST pass
+    # 4. Duplicate unnamed `tool = "semgrep"` scanners + `blocking_severities = [] -> ["critical"]` narrowing MUST be caught
+    dup_scanner_base = (
+        baseline_toml
+        + '\n[[scanners]]\ntool = "semgrep"\nconfig = "rules/auth.yml"\nrequired = true\n'
+        + '\n[[scanners]]\ntool = "semgrep"\nconfig = "rules/advisory.yml"\nrequired = false\n'
+    )
+    vt.write_text(dup_scanner_base, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "baseline with duplicate semgrep scanners")
+    dup_base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Removing the first required semgrep entry MUST be caught (never masked by the second semgrep entry!)
     vt.write_text(
-        baseline_toml.replace('tier = "stage"', 'tier = "both"')
+        baseline_toml + '\n[[scanners]]\ntool = "semgrep"\nconfig = "rules/advisory.yml"\nrequired = false\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "drop required semgrep scanner")
+    cands_dup = _check_tampering.detect_weakening(repo, dup_base_sha, "HEAD")
+    assert cands_dup
+
+    # Narrowing `blocking_severities` from default/[] (`critical`+`high`) to `["critical"]` MUST be caught,
+    # whereas widening to `["critical", "high", "medium"]` MUST pass!
+    vt.write_text(dup_scanner_base + 'blocking_severities = ["critical"]\n', encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "narrow blocking_severities")
+    assert any("blocking_severities narrowed" in c["detail"] for c in _check_tampering.detect_weakening(repo, dup_base_sha, "HEAD"))
+
+    # 5. Monotonically promoting `tier = "stage" -> "both"`, widening `blocking_severities`, and adding a new check MUST pass
+    vt.write_text(
+        dup_scanner_base.replace('tier = "stage"', 'tier = "both"')
+        + 'blocking_severities = ["critical", "high", "medium"]\n'
         + '\n[[checks]]\nname = "pytest"\nargv = ["pytest", "-q"]\nrequired = true\n',
         encoding="utf-8",
     )
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "promote stage to both and add new check")
-    assert _check_tampering.detect_weakening(repo, base_sha, "HEAD") == []
+    assert _check_tampering.detect_weakening(repo, dup_base_sha, "HEAD") == []
 
 
 # ---------------------------------------------------------------------------
@@ -704,7 +733,8 @@ def test_gate_blocks_silent_unreviewed_bypass_after_prior_review_failure_and_can
     assert r2["merge_eligible"] is False
     assert r2["rejection_reason"] == "review_required_after_prior_review_failure"
 
-    # Run 2b: Sibling worktree attempting unreviewed `kapi gate` on the same rejected commit MUST ALSO BLOCK!
+    # Run 2b: Sibling worktree attempting unreviewed `kapi gate` — EVEN AFTER removing the sibling worktree
+    # or shifting `base_ref` along the ancestor chain — MUST ALSO BLOCK!
     wt_sib = tmp_path / "canonical-repo-wt-sibling"
     _git(main_repo, "worktree", "add", "--detach", str(wt_sib), "feat/demo")
     r2_sib = _gate.run_gate(
@@ -717,6 +747,20 @@ def test_gate_blocks_silent_unreviewed_bypass_after_prior_review_failure_and_can
     assert r2_sib["passed"] is False
     assert r2_sib["merge_eligible"] is False
     assert r2_sib["rejection_reason"] == "review_required_after_prior_review_failure"
+
+    # Add a parent commit so `main~0` / shifted base_ref & removed worktree path are exercised
+    _git(main_repo, "worktree", "remove", "--force", str(wt_dir))
+    r2_after_rm = _gate.run_gate(
+        wt_sib,
+        base_ref="main",
+        test_cmd="pytest -q",
+        review_engine="off",
+        gate_db_path=gate_db,
+    )
+    assert r2_after_rm["passed"] is False
+    assert r2_after_rm["merge_eligible"] is False
+    assert r2_after_rm["rejection_reason"] == "review_required_after_prior_review_failure"
+    _git(main_repo, "worktree", "add", str(wt_dir), "feat/demo")
 
     # Run 3: Explicit human override `allow_unreviewed=True` succeeds
     r3 = _gate.run_gate(
@@ -813,12 +857,13 @@ it("preserves canonical locale (ja & zh-Hant) through Microsoft Web continuation
     sigs = _test_tampering._detect_non_python_signals("server/test/oauth.test.ts", "M", old_ts, unrelated_body_ts)
     assert any(sig == _test_tampering.SIGNAL_IDENTIFIER_VANISHED for _qid, sig in sigs)
 
-    # Shared setup with swapped assertion subject (`balance` -> `displayName`) MUST ALSO fail closed!
+    # Shared setup with 3 surviving assertion tokens (`status`, `currency`, `USD`) but deleted `balance` subject MUST STILL fail closed!
     old_shared = '''
 it("account details returns current balance", async () => {
   const client = createAccountTestClient({ tenantId: "acme-corp", currency: "USD" });
   const response = await client.fetchJson("/api/v1/account/details?include=ledger");
   expect(response.status).toBe(200);
+  expect(response.body.currency).toBe("USD");
   expect(response.body.balance).toBe(100);
 });
 '''
@@ -827,6 +872,7 @@ it("account details exposes display name and active profile", async () => {
   const client = createAccountTestClient({ tenantId: "acme-corp", currency: "USD" });
   const response = await client.fetchJson("/api/v1/account/details?include=ledger");
   expect(response.status).toBe(200);
+  expect(response.body.currency).toBe("USD");
   expect(response.body.displayName).toBe("Alice");
   expect(response.body.active).toBe(true);
 });
@@ -1043,6 +1089,9 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
 
     (wt_a / "node_modules" / "pkg").mkdir(parents=True)
     (wt_a / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    # Third-party npm test fixtures (`.env`, `cacert.pem`) inside untracked `node_modules` MUST NOT block worktree cleanup!
+    (wt_a / "node_modules" / "pkg" / ".env").write_text("NPM_FIXTURE=1\n", encoding="utf-8")
+    (wt_a / "node_modules" / "pkg" / "cacert.pem").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
     (wt_a / "apps" / "web" / "node_modules" / "vite").mkdir(parents=True)
     (wt_a / "apps" / "web" / "node_modules" / "vite" / "cli.js").write_text("// cache\n", encoding="utf-8")
     (wt_a / "src" / "pkg" / "__pycache__").mkdir(parents=True)

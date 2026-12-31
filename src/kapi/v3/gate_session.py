@@ -124,61 +124,73 @@ _REVIEW_FAILURE_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _candidate_session_ids_for_repo(repo_root: Path, base_sha: str) -> list[str]:
-    """Return deterministic session IDs for `repo_root` AND all sibling git worktrees sharing the same repo."""
+def _active_worktree_paths_for_repo(repo_root: Path) -> set[str]:
+    """Return normalized paths of `repo_root` and all active sibling worktrees sharing the same repository."""
     resolved = Path(repo_root).resolve()
-    paths: set[Path] = {resolved}
-    try:
-        from . import lifecycle as _lifecycle
+    paths: set[str] = {str(resolved)}
+    from . import lifecycle as _lifecycle
 
-        topo = _lifecycle._resolve_repo_topology(resolved)
-        mw = topo.get("main_wt")
-        if isinstance(mw, Path):
-            paths.add(mw.resolve())
-        for wt in topo.get("worktrees") or ():
-            if isinstance(wt, dict) and wt.get("path"):
-                paths.add(Path(wt["path"]).resolve())
-    except Exception:
-        pass
-    seen: list[str] = []
-    for p in sorted(paths, key=str):
-        sid = session_id_for(p, base_sha)
-        if sid not in seen:
-            seen.append(sid)
-    return seen
+    topo = _lifecycle._resolve_repo_topology(resolved)
+    mw = topo.get("main_wt")
+    if isinstance(mw, Path):
+        paths.add(str(mw.resolve()))
+    for wt in topo.get("worktrees") or ():
+        if isinstance(wt, dict) and wt.get("path"):
+            paths.add(str(Path(wt["path"]).resolve()))
+    return paths
 
 
 def _find_unresolved_review_failure_in_conn(
     conn: sqlite3.Connection,
     *,
     repo: Path,
-    session_ids: list[str],
+    active_wt_paths: set[str],
+    base_sha: str,
     head_sha: str,
 ) -> dict[str, Any] | None:
-    """Evaluate all full-gate reviewed runs across sibling worktree sessions in strict chronological order."""
-    if not session_ids:
-        return None
-    placeholders = ", ".join("?" for _ in session_ids)
+    """Evaluate all full-gate reviewed runs for this repo's base..head lineage in strict chronological order.
+
+    Matches `lifecycle._find_passing_gate_receipt` scope: includes active sibling worktrees, removed
+    ephemeral worktrees whose `base_sha` and `head_sha` belong to this repo's DAG, and ancestor/descendant
+    `base_sha` shifts (e.g. `base_ref="main~1"`) so callers cannot evade a prior review rejection.
+    """
     rows = conn.execute(
-        f"""
-        SELECT session_id, run_id, head_sha, passed, rejection_reason, summary_json
-        FROM gate_runs
-        WHERE session_id IN ({placeholders}) AND preflight = 0
-        ORDER BY created_at ASC, rowid ASC
-        """,
-        tuple(session_ids),
+        """
+        SELECT r.session_id, r.run_id, s.repo_root, s.base_sha, r.head_sha,
+               r.passed, r.rejection_reason, r.summary_json
+        FROM gate_runs r
+        JOIN gate_sessions s ON s.session_id = r.session_id
+        WHERE r.preflight = 0
+        ORDER BY r.created_at ASC, r.rowid ASC
+        """
     ).fetchall()
 
     unresolved_by_sha: dict[str, dict[str, Any]] = {}
     for row in rows:
         try:
-            row_sum = json.loads(row["summary_json"] or "{}")
+            raw_sum = json.loads(row["summary_json"] or "{}")
         except json.JSONDecodeError:
-            row_sum = {}
-        if not isinstance(row_sum, dict) or bool(row_sum.get("review_only")):
+            raw_sum = {}
+        if isinstance(raw_sum, dict) and bool(raw_sum.get("review_only")):
             continue
+        row_sum: dict[str, Any] = raw_sum if isinstance(raw_sum, dict) else {}
         cand_sha = str(row["head_sha"] or "").strip()
         if not cand_sha or (cand_sha != head_sha and not _is_ancestor(repo, cand_sha, head_sha)):
+            continue
+        sess_base = str(row["base_sha"] or "").strip()
+        if not sess_base:
+            continue
+        if not (
+            sess_base == base_sha
+            or _is_ancestor(repo, sess_base, base_sha)
+            or _is_ancestor(repo, base_sha, sess_base)
+        ):
+            continue
+        raw_root = str(row["repo_root"] or "").strip()
+        row_root = str(Path(raw_root).resolve()) if raw_root else ""
+        in_active_wts = row_root in active_wt_paths
+        is_removed_wt = bool(row_root) and not Path(row_root).exists()
+        if not in_active_wts and not is_removed_wt:
             continue
         vprof = str(row_sum.get("verifier_profile") or "").strip()
         rej = str(row["rejection_reason"] or "").strip()
@@ -212,15 +224,24 @@ def session_has_unresolved_review_failure(
 ) -> dict[str, Any] | None:
     """Return prior unresolved review-enabled failure metadata if this repo+base previously failed review.
 
-    Enforces strict chronological ordering on same-SHA re-runs, checks across all sibling git worktrees
-    sharing the same repository, and fails closed if an existing session database cannot be read.
+    Enforces strict chronological ordering on same-SHA re-runs, checks across active and removed sibling
+    git worktrees and shifted base refs, and fails closed if an existing session database cannot be read.
     """
     db = _resolve_safe_db_path(db_path, repo_root)
     if not db.exists():
         return None
     sid = session_id_for(repo_root, base_sha)
     repo = Path(repo_root).resolve()
-    sids = _candidate_session_ids_for_repo(repo, base_sha)
+    try:
+        active_wt_paths = _active_worktree_paths_for_repo(repo)
+    except Exception as exc:
+        return {
+            "session_id": sid,
+            "prior_run_id": None,
+            "prior_head_sha": head_sha,
+            "prior_verifier_profile": None,
+            "prior_rejection_reason": f"gate_session_topology_failed:{exc}",
+        }
     try:
         conn = _connect_ro(db)
     except (sqlite3.Error, OSError) as exc:
@@ -233,7 +254,11 @@ def session_has_unresolved_review_failure(
         }
     try:
         return _find_unresolved_review_failure_in_conn(
-            conn, repo=repo, session_ids=sids, head_sha=head_sha
+            conn,
+            repo=repo,
+            active_wt_paths=active_wt_paths,
+            base_sha=base_sha,
+            head_sha=head_sha,
         )
     except sqlite3.Error as exc:
         return {
@@ -261,7 +286,7 @@ def record_gate_run(
     db = _resolve_safe_db_path(db_path, repo_root)
     repo = Path(repo_root).resolve()
     sid = session_id_for(repo, base_sha)
-    sids = _candidate_session_ids_for_repo(repo, base_sha) if enforce_no_unresolved_review_failure else [sid]
+    active_wt_paths = _active_worktree_paths_for_repo(repo) if enforce_no_unresolved_review_failure else {str(repo)}
     run_id = f"gr-{uuid.uuid4().hex[:12]}"
     now = time.time()
     rev_raw = result.get("review")
@@ -297,7 +322,11 @@ def record_gate_run(
                 and bool(result.get("passed"))
             ):
                 prior_fail = _find_unresolved_review_failure_in_conn(
-                    conn, repo=repo, session_ids=sids, head_sha=head_sha
+                    conn,
+                    repo=repo,
+                    active_wt_paths=active_wt_paths,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
                 )
                 if prior_fail is not None:
                     result["ok"] = False

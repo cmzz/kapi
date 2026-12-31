@@ -1390,12 +1390,12 @@ def run_gate(
                     result["run_count"] = sess_meta["run_count"]
                     passed = bool(result["passed"])
                 except Exception as exc:
-                    if must_enforce_review_guard and bool(result.get("passed")):
+                    if not is_advisory:
                         passed = False
                         result["ok"] = False
                         result["passed"] = False
                         result["merge_eligible"] = False
-                        result["rejection_reason"] = f"gate_session_record_failed:{exc}"
+                        result["rejection_reason"] = result.get("rejection_reason") or f"gate_session_record_failed:{exc}"
                 # Best-effort unified telemetry stream (`events.ndjson`) ONLY for explicit test overrides
                 # or real non-ephemeral, non-mocked CLI/MCP runs (never pollute user telemetry from tests).
                 from . import hub as _hub

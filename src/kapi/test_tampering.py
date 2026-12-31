@@ -421,6 +421,51 @@ def _js_assertion_domain_tokens(body: str | None) -> set[str]:
     }
 
 
+def _js_assertion_subject_tokens(body: str | None) -> set[str]:
+    """Extract domain tokens strictly from the primary assertion subject (`expect(<subject>)` / `assert*(<subject>, ...)`)."""
+    if not body:
+        return set()
+    no_comments = _strip_js_comments(body, blank_strings=False)
+    n = len(no_comments)
+    subj_spans: list[str] = []
+    for m in _JS_ASSERT_START_RE.finditer(no_comments):
+        arg_start = m.end()
+        i = arg_start
+        depth = 1
+        in_q: str | None = None
+        esc = False
+        while i < n and depth > 0:
+            ch = no_comments[i]
+            if in_q is not None:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == in_q:
+                    in_q = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_q = ch
+            elif ch in ("(", "[", "{"):
+                depth += 1
+            elif ch in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    subj_spans.append(no_comments[arg_start:i])
+                    break
+            elif ch == "," and depth == 1:
+                subj_spans.append(no_comments[arg_start:i])
+                break
+            i += 1
+    joined = "\n".join(subj_spans)
+    return {
+        tok.lower()
+        for tok in _JS_BODY_TOKEN_RE.findall(joined)
+        if tok.lower() not in _JS_BODY_STOPWORDS and tok.lower() not in _JS_ASSERT_WRAPPER_STOPWORDS
+    }
+
+
 def _match_js_title_refinements(
     vanished: list[tuple[str, str | None]],
     added: list[tuple[str, str | None]],
@@ -434,6 +479,7 @@ def _match_js_title_refinements(
         return set()
     added_body_tokens = [_js_body_domain_tokens(a_body) for _at_str, a_body in added]
     added_assert_tokens = [_js_assertion_domain_tokens(a_body) for _at_str, a_body in added]
+    added_subj_tokens = [_js_assertion_subject_tokens(a_body) for _at_str, a_body in added]
     scored: list[tuple[float, int, int]] = []
     for vi, (vt_str, v_body) in enumerate(vanished):
         v_counts = _js_body_assert_counts(v_body)
@@ -446,6 +492,7 @@ def _match_js_title_refinements(
             continue
         v_body_toks = _js_body_domain_tokens(v_body)
         v_assert_toks = _js_assertion_domain_tokens(v_body)
+        v_subj_toks = _js_assertion_subject_tokens(v_body)
         for ai, (at_str, a_body) in enumerate(added):
             a_counts = _js_body_assert_counts(a_body)
             if a_counts is None:
@@ -473,6 +520,8 @@ def _match_js_title_refinements(
                 and a_nc > v_nc
                 and len(v_body_toks) >= 6
                 and len(v_assert_toks) >= 2
+                and len(v_subj_toks) >= 1
+                and v_subj_toks.issubset(added_subj_tokens[ai])
             ):
                 a_body_toks = added_body_tokens[ai]
                 a_assert_toks = added_assert_tokens[ai]

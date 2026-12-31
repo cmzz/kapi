@@ -251,11 +251,14 @@ def _iter_worktree_ignored_relpaths(wt_path: Path) -> tuple[bool, list[str]]:
     return True, rels
 
 
-_PROTECTED_IGNORED_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx")
-
-
 def _is_ephemeral_ignored_relpath(rel: str) -> bool:
-    """Match ONLY when the ignored leaf itself is an ephemeral cache/OS/dependency entry."""
+    """Match ONLY when the ignored leaf itself is an ephemeral cache/OS/dependency entry.
+
+    With `git status -z --ignored=matching`, any directory containing tracked files (such as
+    `fixtures/node_modules/demo/package.json`) is never collapsed by Git, so an ignored user file
+    like `fixtures/node_modules/demo/.env.local` has leaf `.env.local` and stays protected without
+    recursively `os.walk`-ing 100k+ third-party files inside `node_modules` or `.tox`.
+    """
     parts = Path(rel).parts
     if not parts or ".." in parts:
         return False
@@ -271,28 +274,6 @@ def _has_symlink_ancestor_under(wt_resolved: Path, rel_path: Path) -> bool:
     return False
 
 
-def _find_nested_user_secrets_in_ephemeral_dir(wt_resolved: Path, rel: str) -> list[str]:
-    """Detect user `.env*` or private-key files accidentally placed inside a collapsed ignored cache directory."""
-    rel_path = Path(rel)
-    if _has_symlink_ancestor_under(wt_resolved, rel_path):
-        return [rel]
-    target = wt_resolved / rel_path
-    if target.is_symlink() or not target.is_dir():
-        return []
-    found: list[str] = []
-    for root, _dirs, files in os.walk(target, followlinks=False):
-        for fname in files:
-            low = fname.lower()
-            if low == ".env" or low.startswith(".env.") or low.endswith(_PROTECTED_IGNORED_SECRET_SUFFIXES):
-                try:
-                    found.append(str((Path(root) / fname).relative_to(wt_resolved)))
-                except ValueError:
-                    found.append(f"{rel}/{fname}")
-                if len(found) >= 8:
-                    return found
-    return found
-
-
 def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
     """List ignored files/directories in `wt_path` excluding harmless cache/OS/dependency artifacts."""
     ok, rels = _iter_worktree_ignored_relpaths(wt_path)
@@ -304,7 +285,8 @@ def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
         if not _is_ephemeral_ignored_relpath(rel):
             user_files.append(rel)
             continue
-        user_files.extend(_find_nested_user_secrets_in_ephemeral_dir(wt_resolved, rel))
+        if _has_symlink_ancestor_under(wt_resolved, Path(rel)):
+            user_files.append(rel)
     return user_files
 
 
@@ -321,8 +303,6 @@ def _purge_ephemeral_ignored_entries(wt_path: Path) -> None:
         if rel_path.is_absolute() or ".." in rel_path.parts:
             continue
         if _has_symlink_ancestor_under(wt_resolved, rel_path):
-            continue
-        if _find_nested_user_secrets_in_ephemeral_dir(wt_resolved, rel):
             continue
         cand = wt_resolved / rel_path
         try:
