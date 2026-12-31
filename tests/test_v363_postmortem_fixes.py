@@ -1160,6 +1160,10 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
     (wt_a / "src" / ".DS_Store").write_bytes(b"\x00")
     (wt_a / ".code-review-graph").mkdir(parents=True)
     (wt_a / ".code-review-graph" / "graph.db").write_bytes(b"sqlite")
+    # Self-ignoring CACHEDIR tool directory (`.ruff_cache/.gitignore` with `*`, NOT listed in repo `.gitignore`)
+    (wt_a / ".ruff_cache" / "0.17.8").mkdir(parents=True)
+    (wt_a / ".ruff_cache" / ".gitignore").write_text("# Automatically created by ruff.\n*\n", encoding="utf-8")
+    (wt_a / ".ruff_cache" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8")
 
     gate_db = tmp_path / "land-gate.db"
     g_a = _gate.run_gate(wt_a, base_ref="main", test_cmd="pytest -q", gate_db_path=gate_db)

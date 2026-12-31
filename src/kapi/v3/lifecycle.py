@@ -255,12 +255,33 @@ _PROTECTED_NESTED_EXACT_NAMES = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "
 _PROTECTED_NESTED_SUFFIXES = (".key", ".p12", ".pfx", ".kdbx")
 
 
-def _is_ephemeral_ignored_relpath(rel: str) -> bool:
-    """Match ONLY when the ignored leaf itself is an ephemeral cache/OS/dependency entry."""
+def _resolve_ephemeral_cache_root(
+    wt_resolved: Path,
+    rel: str,
+    tracked_cache: dict[str, bool],
+) -> str | None:
+    """Return the disposable ephemeral root relative path for `rel`, or `None` if `rel` is a user path.
+
+    Handles both repo-gitignored directories (`!! apps/web/node_modules/`) and self-ignoring CACHEDIR
+    tool caches (`!! .ruff_cache/.gitignore`, `!! .ruff_cache/CACHEDIR.TAG` where `.ruff_cache/.gitignore`
+    contains `*`), while refusing any ancestor directory that contains tracked repository files (such as
+    `fixtures/node_modules/demo/package.json`).
+    """
     parts = Path(rel).parts
     if not parts or ".." in parts:
-        return False
-    return parts[-1] in _EPHEMERAL_IGNORED_NAMES
+        return None
+    if parts[-1] in _EPHEMERAL_IGNORED_NAMES:
+        return rel
+    for idx, part in enumerate(parts[:-1]):
+        if part in _EPHEMERAL_IGNORED_NAMES:
+            root_rel = Path(*parts[: idx + 1]).as_posix()
+            has_tracked = tracked_cache.get(root_rel)
+            if has_tracked is None:
+                proc = _git(wt_resolved, ["ls-files", "-z", "--", root_rel], read_only=True)
+                has_tracked = proc.returncode != 0 or bool(proc.stdout)
+                tracked_cache[root_rel] = has_tracked
+            return None if has_tracked else root_rel
+    return None
 
 
 def _has_symlink_ancestor_under(wt_resolved: Path, rel_path: Path) -> bool:
@@ -333,12 +354,17 @@ def _worktree_ignored_user_files(wt_path: Path) -> list[str]:
     if not ok:
         return [f"<ignored_status_error:{wt_path}>"]
     wt_resolved = wt_path.resolve()
+    tracked_cache: dict[str, bool] = {}
+    checked_roots: set[str] = set()
     user_files: list[str] = []
     for rel in rels:
-        if not _is_ephemeral_ignored_relpath(rel):
+        ephem_root = _resolve_ephemeral_cache_root(wt_resolved, rel, tracked_cache)
+        if ephem_root is None:
             user_files.append(rel)
             continue
-        user_files.extend(_find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved, rel))
+        if ephem_root not in checked_roots:
+            checked_roots.add(ephem_root)
+            user_files.extend(_find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved, ephem_root))
     return user_files
 
 
@@ -348,13 +374,17 @@ def _purge_ephemeral_ignored_entries(wt_path: Path) -> None:
     ok, rels = _iter_worktree_ignored_relpaths(wt_resolved)
     if not ok:
         return
+    tracked_cache: dict[str, bool] = {}
+    purged_roots: set[str] = set()
     for rel in rels:
-        if not _is_ephemeral_ignored_relpath(rel):
+        ephem_root = _resolve_ephemeral_cache_root(wt_resolved, rel, tracked_cache)
+        if ephem_root is None or ephem_root in purged_roots:
             continue
-        rel_path = Path(rel)
+        purged_roots.add(ephem_root)
+        rel_path = Path(ephem_root)
         if rel_path.is_absolute() or ".." in rel_path.parts:
             continue
-        if _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved, rel):
+        if _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved, ephem_root):
             continue
         cand = wt_resolved / rel_path
         try:
