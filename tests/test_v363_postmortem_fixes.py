@@ -1281,6 +1281,16 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
     _lifecycle._purge_ephemeral_ignored_entries(wt_d)
     assert (wt_d / "node_modules" / "pkg" / "__tests__" / ".env.local").is_file()
 
+    # Case F: `.envrc.local` as the sole protected file inside collapsed `node_modules/` MUST survive both guards!
+    wt_f = tmp_path / "repo-land-wt-envrc-local"
+    _git(repo, "worktree", "add", "-b", "feat/preserve-envrc-local", str(wt_f), "main")
+    only_envrc_local = wt_f / "node_modules" / "pkg" / "__tests__" / ".envrc.local"
+    only_envrc_local.parent.mkdir(parents=True, exist_ok=True)
+    only_envrc_local.write_text("export LOCAL_OVERRIDE=1\n", encoding="utf-8")
+    assert "node_modules/pkg/__tests__/.envrc.local" in _lifecycle._worktree_ignored_user_files(wt_f)
+    _lifecycle._purge_ephemeral_ignored_entries(wt_f)
+    assert only_envrc_local.is_file()
+
     # `workspace.landed` telemetry records `cleanup_warnings` when worktree/branch cleanup is skipped
     events_ndjson = telemetry_dir / "events.ndjson"
     assert events_ndjson.is_file()

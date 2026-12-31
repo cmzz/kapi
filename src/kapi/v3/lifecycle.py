@@ -251,8 +251,7 @@ def _iter_worktree_ignored_relpaths(wt_path: Path) -> tuple[bool, list[str]]:
     return True, rels
 
 
-_PROTECTED_NESTED_EXACT_NAMES = frozenset({".env", ".envrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
-_PROTECTED_NESTED_PREFIXES = (".env.", ".env-", ".env_")
+_PROTECTED_NESTED_EXACT_NAMES = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
 _PROTECTED_NESTED_SUFFIXES = (".key", ".p12", ".pfx", ".kdbx")
 
 
@@ -312,13 +311,11 @@ def _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved: Path, rel
             low = fname.lower()
             fpath = root_p / fname
             is_protected = False
-            if low.endswith(".pem"):
+            if low.startswith(".env"):
+                is_protected = True
+            elif low.endswith(".pem"):
                 is_protected = not _is_verified_public_cert_pem(fpath)
-            elif (
-                low in _PROTECTED_NESTED_EXACT_NAMES
-                or low.startswith(_PROTECTED_NESTED_PREFIXES)
-                or low.endswith(_PROTECTED_NESTED_SUFFIXES)
-            ):
+            elif low in _PROTECTED_NESTED_EXACT_NAMES or low.endswith(_PROTECTED_NESTED_SUFFIXES):
                 is_protected = True
             if is_protected:
                 try:
