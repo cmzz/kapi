@@ -290,73 +290,8 @@ def _is_verified_public_cert_pem(file_path: Path) -> bool:
     return b"-----BEGIN CERTIFICATE-----" in upper
 
 
-def _is_verified_third_party_npm_fixture_env(
-    file_path: Path,
-    *,
-    collapsed_root: Path,
-    pkg_cache: dict[Path, bool],
-) -> bool:
-    """Return True ONLY for harmless dummy `.env*` test fixtures inside a verified installed npm package."""
-    if collapsed_root.name not in ("node_modules", ".pnpm-store"):
-        return False
-    fname_low = file_path.name.lower()
-    if fname_low == ".envrc":
-        return False
-    try:
-        if file_path.is_symlink():
-            return False
-        rel_inside = file_path.parent.relative_to(collapsed_root)
-    except ValueError:
-        return False
-    if "__tests__" not in rel_inside.parts:
-        return False
-
-    # Require an ancestor inside `collapsed_root` with a valid installed `package.json` (`name` + `version` + `dist`/`scripts`/`main`/`files`)
-    cur = file_path.parent
-    has_installed_pkg = False
-    while cur != collapsed_root and cur.is_relative_to(collapsed_root):
-        cached = pkg_cache.get(cur)
-        if cached is None:
-            pj = cur / "package.json"
-            ok_pkg = False
-            try:
-                if pj.is_file() and not pj.is_symlink() and pj.stat().st_size <= 262_144:
-                    pdata = json.loads(pj.read_text(encoding="utf-8", errors="replace"))
-                    ok_pkg = (
-                        isinstance(pdata, dict)
-                        and isinstance(pdata.get("name"), str)
-                        and bool(pdata["name"].strip())
-                        and isinstance(pdata.get("version"), str)
-                        and bool(pdata["version"].strip())
-                    )
-            except (OSError, json.JSONDecodeError):
-                ok_pkg = False
-            pkg_cache[cur] = ok_pkg
-            cached = ok_pkg
-        if cached:
-            has_installed_pkg = True
-            break
-        cur = cur.parent
-    if not has_installed_pkg:
-        return False
-
-    try:
-        st = file_path.stat()
-        if st.st_size > 4096:
-            return False
-        text = file_path.read_text(encoding="utf-8", errors="strict")
-    except (OSError, UnicodeDecodeError):
-        return False
-    from . import scanner_evidence as _se
-
-    lines_map = {idx: ln for idx, ln in enumerate(text.splitlines(), 1)}
-    if lines_map and _se.scan_diff_secrets_builtin({"check.env": lines_map}):
-        return False
-    return True
-
-
 def _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved: Path, rel: str) -> list[str]:
-    """Inspect full collapsed ephemeral trees for user `.env*`, `.envrc`, or private keys (never skipping subtrees)."""
+    """Inspect full collapsed ephemeral trees and unconditionally preserve any `.env*`, `.envrc`, or private key."""
     rel_path = Path(rel)
     if _has_symlink_ancestor_under(wt_resolved, rel_path):
         return [rel]
@@ -368,7 +303,6 @@ def _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved: Path, rel
     def _on_err(_exc: OSError) -> None:
         walk_errors.append(rel)
 
-    pkg_cache: dict[Path, bool] = {}
     found: list[str] = []
     for root, _dirs, files in os.walk(target, topdown=True, followlinks=False, onerror=_on_err):
         if walk_errors:
@@ -385,12 +319,7 @@ def _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved: Path, rel
                 or low.startswith(_PROTECTED_NESTED_PREFIXES)
                 or low.endswith(_PROTECTED_NESTED_SUFFIXES)
             ):
-                if (low == ".env" or low.startswith(_PROTECTED_NESTED_PREFIXES)) and _is_verified_third_party_npm_fixture_env(
-                    fpath, collapsed_root=target, pkg_cache=pkg_cache
-                ):
-                    is_protected = False
-                else:
-                    is_protected = True
+                is_protected = True
             if is_protected:
                 try:
                     found.append(str(fpath.relative_to(wt_resolved)))

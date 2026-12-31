@@ -1149,11 +1149,7 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
 
     (wt_a / "node_modules" / "pkg").mkdir(parents=True)
     (wt_a / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
-    # Verified installed npm package `__tests__/.env` dummy fixture and public `cacert.pem` MUST allow cleanup!
-    taro_pkg = wt_a / "node_modules" / ".pnpm" / "taro" / "node_modules" / "@tarojs" / "cli"
-    (taro_pkg / "src" / "__tests__").mkdir(parents=True)
-    (taro_pkg / "package.json").write_text('{"name":"@tarojs/cli","version":"4.2.0"}\n', encoding="utf-8")
-    (taro_pkg / "src" / "__tests__" / ".env").write_text("NPM_FIXTURE=1\n", encoding="utf-8")
+    # Public certificate bundle (`cacert.pem`) inside untracked `node_modules` MUST allow cleanup!
     (wt_a / "node_modules" / "pkg" / "cacert.pem").write_text(
         "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8"
     )
@@ -1262,9 +1258,11 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
     # Case E: Private PEM (`private.pem`), `node_modules/pkg/tests/.env.local`, `node_modules/pkg/fixtures/id_rsa`,
     # and `.pnpm/.../.envrc` MUST ALL be detected and preserved (never skipped by subtree pruning)!
     pem_tag = "PRIVATE" + " KEY"
+    (wt_d / "node_modules" / "pkg" / "package.json").write_text('{"name":"pkg","version":"1.0.0"}\n', encoding="utf-8")
     for sub_rel, payload in (
         ("node_modules/pkg/private.pem", f"-----BEGIN {pem_tag}-----\nMIIE\n-----END {pem_tag}-----\n"),
         ("node_modules/pkg/tests/.env.local", "USER_TEST_ENV=1\n"),
+        ("node_modules/pkg/__tests__/.env.local", "DB_PASSWORD=local-only-value\n"),
         ("node_modules/pkg/fixtures/id_rsa", "SSH_KEY_STUB\n"),
         ("node_modules/.pnpm/pkg/node_modules/pkg/.envrc", "export TOKEN=1\n"),
     ):
@@ -1275,10 +1273,13 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
     for expected_rel in (
         "node_modules/pkg/private.pem",
         "node_modules/pkg/tests/.env.local",
+        "node_modules/pkg/__tests__/.env.local",
         "node_modules/pkg/fixtures/id_rsa",
         "node_modules/.pnpm/pkg/node_modules/pkg/.envrc",
     ):
         assert expected_rel in detected_e
+    _lifecycle._purge_ephemeral_ignored_entries(wt_d)
+    assert (wt_d / "node_modules" / "pkg" / "__tests__" / ".env.local").is_file()
 
     # `workspace.landed` telemetry records `cleanup_warnings` when worktree/branch cleanup is skipped
     events_ndjson = telemetry_dir / "events.ndjson"
