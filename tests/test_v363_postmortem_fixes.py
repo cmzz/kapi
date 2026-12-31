@@ -1149,10 +1149,14 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
 
     (wt_a / "node_modules" / "pkg").mkdir(parents=True)
     (wt_a / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
-    # Third-party npm/Python fixtures (`.pnpm/.../__tests__/.env`, `cacert.pem`) inside untracked `node_modules` MUST NOT block worktree cleanup!
-    (wt_a / "node_modules" / ".pnpm" / "taro" / "__tests__").mkdir(parents=True)
-    (wt_a / "node_modules" / ".pnpm" / "taro" / "__tests__" / ".env").write_text("NPM_FIXTURE=1\n", encoding="utf-8")
-    (wt_a / "node_modules" / "pkg" / "cacert.pem").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    # Verified installed npm package `__tests__/.env` dummy fixture and public `cacert.pem` MUST allow cleanup!
+    taro_pkg = wt_a / "node_modules" / ".pnpm" / "taro" / "node_modules" / "@tarojs" / "cli"
+    (taro_pkg / "src" / "__tests__").mkdir(parents=True)
+    (taro_pkg / "package.json").write_text('{"name":"@tarojs/cli","version":"4.2.0"}\n', encoding="utf-8")
+    (taro_pkg / "src" / "__tests__" / ".env").write_text("NPM_FIXTURE=1\n", encoding="utf-8")
+    (wt_a / "node_modules" / "pkg" / "cacert.pem").write_text(
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8"
+    )
     (wt_a / "apps" / "web" / "node_modules" / "vite").mkdir(parents=True)
     (wt_a / "apps" / "web" / "node_modules" / "vite" / "cli.js").write_text("// cache\n", encoding="utf-8")
     (wt_a / "src" / "pkg" / "__pycache__").mkdir(parents=True)
@@ -1254,6 +1258,27 @@ def test_land_branch_removes_worktree_with_nested_ephemeral_caches_and_preserves
     assert land_d["worktree_removed"] is None
     assert collapsed_envrc.is_file()
     assert any("node_modules/pkg/.envrc" in w for w in land_d.get("warnings", []))
+
+    # Case E: Private PEM (`private.pem`), `node_modules/pkg/tests/.env.local`, `node_modules/pkg/fixtures/id_rsa`,
+    # and `.pnpm/.../.envrc` MUST ALL be detected and preserved (never skipped by subtree pruning)!
+    pem_tag = "PRIVATE" + " KEY"
+    for sub_rel, payload in (
+        ("node_modules/pkg/private.pem", f"-----BEGIN {pem_tag}-----\nMIIE\n-----END {pem_tag}-----\n"),
+        ("node_modules/pkg/tests/.env.local", "USER_TEST_ENV=1\n"),
+        ("node_modules/pkg/fixtures/id_rsa", "SSH_KEY_STUB\n"),
+        ("node_modules/.pnpm/pkg/node_modules/pkg/.envrc", "export TOKEN=1\n"),
+    ):
+        p_chk = wt_d / sub_rel
+        p_chk.parent.mkdir(parents=True, exist_ok=True)
+        p_chk.write_text(payload, encoding="utf-8")
+    detected_e = _lifecycle._worktree_ignored_user_files(wt_d)
+    for expected_rel in (
+        "node_modules/pkg/private.pem",
+        "node_modules/pkg/tests/.env.local",
+        "node_modules/pkg/fixtures/id_rsa",
+        "node_modules/.pnpm/pkg/node_modules/pkg/.envrc",
+    ):
+        assert expected_rel in detected_e
 
     # `workspace.landed` telemetry records `cleanup_warnings` when worktree/branch cleanup is skipped
     events_ndjson = telemetry_dir / "events.ndjson"

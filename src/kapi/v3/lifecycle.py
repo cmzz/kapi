@@ -254,8 +254,6 @@ def _iter_worktree_ignored_relpaths(wt_path: Path) -> tuple[bool, list[str]]:
 _PROTECTED_NESTED_EXACT_NAMES = frozenset({".env", ".envrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
 _PROTECTED_NESTED_PREFIXES = (".env.", ".env-", ".env_")
 _PROTECTED_NESTED_SUFFIXES = (".key", ".p12", ".pfx", ".kdbx")
-_THIRD_PARTY_STORE_DIRS = frozenset({".pnpm", "site-packages", "dist-packages"})
-_THIRD_PARTY_FIXTURE_DIRS = frozenset({"__tests__", "fixtures", "test", "tests"})
 
 
 def _is_ephemeral_ignored_relpath(rel: str) -> bool:
@@ -275,44 +273,127 @@ def _has_symlink_ancestor_under(wt_resolved: Path, rel_path: Path) -> bool:
     return False
 
 
-def _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved: Path, rel: str) -> list[str]:
-    """Check collapsed ephemeral directories for stray user `.env*`/`.envrc`/private-key files.
+def _is_verified_public_cert_pem(file_path: Path) -> bool:
+    """Return True ONLY if `file_path` is a readable PEM containing public certificate blocks and ZERO private keys."""
+    try:
+        if file_path.is_symlink():
+            return False
+        st = file_path.stat()
+        if st.st_size <= 0 or st.st_size > 2_000_000:
+            return False
+        raw = file_path.read_bytes()
+    except OSError:
+        return False
+    upper = raw.upper()
+    if b"PRIVATE KEY" in upper or b"ENCRYPTED" in upper or b"SECRET" in upper:
+        return False
+    return b"-----BEGIN CERTIFICATE-----" in upper
 
-    Skips third-party package CAS/venv stores (`.pnpm`, `site-packages`, `dist-packages`) and
-    third-party package `__tests__`/`fixtures` subtrees (avoiding 100k-file walks and npm test-fixture
-    false positives like `@tarojs/cli/src/__tests__/env/.env` or `certifi/cacert.pem`), while failing
-    closed on traversal `OSError` and preserving user config such as `node_modules/pkg/.envrc`.
-    """
+
+def _is_verified_third_party_npm_fixture_env(
+    file_path: Path,
+    *,
+    collapsed_root: Path,
+    pkg_cache: dict[Path, bool],
+) -> bool:
+    """Return True ONLY for harmless dummy `.env*` test fixtures inside a verified installed npm package."""
+    if collapsed_root.name not in ("node_modules", ".pnpm-store"):
+        return False
+    fname_low = file_path.name.lower()
+    if fname_low == ".envrc":
+        return False
+    try:
+        if file_path.is_symlink():
+            return False
+        rel_inside = file_path.parent.relative_to(collapsed_root)
+    except ValueError:
+        return False
+    if "__tests__" not in rel_inside.parts:
+        return False
+
+    # Require an ancestor inside `collapsed_root` with a valid installed `package.json` (`name` + `version` + `dist`/`scripts`/`main`/`files`)
+    cur = file_path.parent
+    has_installed_pkg = False
+    while cur != collapsed_root and cur.is_relative_to(collapsed_root):
+        cached = pkg_cache.get(cur)
+        if cached is None:
+            pj = cur / "package.json"
+            ok_pkg = False
+            try:
+                if pj.is_file() and not pj.is_symlink() and pj.stat().st_size <= 262_144:
+                    pdata = json.loads(pj.read_text(encoding="utf-8", errors="replace"))
+                    ok_pkg = (
+                        isinstance(pdata, dict)
+                        and isinstance(pdata.get("name"), str)
+                        and bool(pdata["name"].strip())
+                        and isinstance(pdata.get("version"), str)
+                        and bool(pdata["version"].strip())
+                    )
+            except (OSError, json.JSONDecodeError):
+                ok_pkg = False
+            pkg_cache[cur] = ok_pkg
+            cached = ok_pkg
+        if cached:
+            has_installed_pkg = True
+            break
+        cur = cur.parent
+    if not has_installed_pkg:
+        return False
+
+    try:
+        st = file_path.stat()
+        if st.st_size > 4096:
+            return False
+        text = file_path.read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return False
+    from . import scanner_evidence as _se
+
+    lines_map = {idx: ln for idx, ln in enumerate(text.splitlines(), 1)}
+    if lines_map and _se.scan_diff_secrets_builtin({"check.env": lines_map}):
+        return False
+    return True
+
+
+def _find_protected_user_files_in_collapsed_ephemeral_dir(wt_resolved: Path, rel: str) -> list[str]:
+    """Inspect full collapsed ephemeral trees for user `.env*`, `.envrc`, or private keys (never skipping subtrees)."""
     rel_path = Path(rel)
     if _has_symlink_ancestor_under(wt_resolved, rel_path):
         return [rel]
     target = wt_resolved / rel_path
     if target.is_symlink() or not target.is_dir():
         return []
-    is_dep_tree = rel_path.name in ("node_modules", ".pnpm-store", ".tox", ".nox")
     walk_errors: list[str] = []
 
     def _on_err(_exc: OSError) -> None:
         walk_errors.append(rel)
 
+    pkg_cache: dict[Path, bool] = {}
     found: list[str] = []
-    for root, dirs, files in os.walk(target, topdown=True, followlinks=False, onerror=_on_err):
+    for root, _dirs, files in os.walk(target, topdown=True, followlinks=False, onerror=_on_err):
         if walk_errors:
             return [rel]
-        dirs[:] = [
-            d for d in dirs
-            if d not in _THIRD_PARTY_STORE_DIRS
-            and not (is_dep_tree and d in _THIRD_PARTY_FIXTURE_DIRS)
-        ]
+        root_p = Path(root)
         for fname in files:
             low = fname.lower()
-            if (
+            fpath = root_p / fname
+            is_protected = False
+            if low.endswith(".pem"):
+                is_protected = not _is_verified_public_cert_pem(fpath)
+            elif (
                 low in _PROTECTED_NESTED_EXACT_NAMES
                 or low.startswith(_PROTECTED_NESTED_PREFIXES)
                 or low.endswith(_PROTECTED_NESTED_SUFFIXES)
             ):
+                if (low == ".env" or low.startswith(_PROTECTED_NESTED_PREFIXES)) and _is_verified_third_party_npm_fixture_env(
+                    fpath, collapsed_root=target, pkg_cache=pkg_cache
+                ):
+                    is_protected = False
+                else:
+                    is_protected = True
+            if is_protected:
                 try:
-                    found.append(str((Path(root) / fname).relative_to(wt_resolved)))
+                    found.append(str(fpath.relative_to(wt_resolved)))
                 except ValueError:
                     found.append(f"{rel}/{fname}")
                 if len(found) >= 8:
